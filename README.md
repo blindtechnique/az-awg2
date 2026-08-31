@@ -157,6 +157,13 @@ awg-client add  guest antizapret --ttl 6h # временный (30m / 6h / 7d �
 awg-client del  ivan antizapret
 awg-client list antizapret
 
+# заморозка: отобрать доступ, НЕ отбирая конфиг
+awg-client freeze   ivan antizapret       # доступа нет, файлы и адрес за ним
+awg-client unfreeze ivan antizapret       # доступ вернулся ТЕМ ЖЕ конфигом
+awg-client frozen   antizapret            # кто заморожен
+awg-client freeze-sync                    # привести сервер к меткам заморозки
+awg-client add gost antizapret --ttl 30d --on-expiry freeze   # по сроку — заморозить
+
 # AmneziaWG 3.0 (тот же скрипт, сервисы с суффиксом 3)
 awg-client add  ivan antizapret3          # 3.0, split-routing
 awg-client add  ivan vpn3                 # 3.0, полный туннель
@@ -199,6 +206,14 @@ awg-backup restore файл.tar.gz            # .enc распознаётся и
 > пропала бы вместе с ним.
 
 > Вызовы `client.sh` из бота сериализуются через `flock`, чтобы не конфликтовать с админ-панелью, которая пишет в те же файлы.
+
+> **Заморозка** отбирает доступ, не отбирая конфиг: `[Peer]` снимается с сервера
+> и из ядра, а `.conf`, QR и `vpn://` остаются нетронутыми. Разморозка возвращает
+> доступ **тем же самым файлом** — человеку не нужно ничего переимпортировать.
+> Адрес всё это время остаётся за ним: его держит метка в
+> `/opt/antizapret-awg/clients/<сервис>/.frozen/`, и её читает выдача адресов.
+> Заморозка видна в `awg-doctor` отдельной строкой; бот о ней пока не знает и
+> покажет замороженного клиента как обычного.
 
 ## Telegram-бот
 
