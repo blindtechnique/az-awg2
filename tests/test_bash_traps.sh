@@ -144,19 +144,48 @@ head_ "4. Занятый IP не выдаётся второму клиенту"
 # и поведенчески он покраснеть НЕ может — за него отвечает статическая проверка
 # в разделе 6. Здесь проверяется, что переписанная логика считает правильно.
 NEXT="$(sed -n '/^next_ip()/,/^}$/p' overlay/bin/client-awg.sh)"
-if [ -z "$NEXT" ]; then
-    bad "не нашли next_ip" "мерить нечего"
+# next_ip опирается на трёх помощников: без них стенд мерил бы «команда не
+# найдена», а не логику выбора адреса.
+HELP="$(sed -n '/^frozen_dir()/,/^}$/p;/^marker_get()/,/^}$/p;/^frozen_names()/,/^}$/p' \
+    overlay/bin/client-awg.sh)"
+nextip() {  # nextip <каталог клиентов> → что вернул next_ip
+    bash -c "set -euo pipefail
+        SUBNET=10.29.9; SERVER_CONF='$conf'; CLIENT_DIR='$1'; SVC=antizapret
+        die() { printf 'DIE %s\n' \"\$*\"; exit 1; }
+        $HELP
+        $NEXT
+        next_ip" 2>&1 || printf 'ОТКАЗ:%s' "$?"
+}
+if [ -z "$NEXT" ] || [ -z "$HELP" ]; then
+    bad "не нашли next_ip или его помощников" "мерить нечего"
 else
     conf="$WORK/server.conf"
     : > "$conf"
     for i in $(seq 2 200); do echo "AllowedIPs = 10.29.9.$i/32" >> "$conf"; done
-    out="$(bash -c "set -euo pipefail
-        SUBNET=10.29.9; SERVER_CONF='$conf'
-        die() { printf 'DIE %s\n' \"\$*\"; exit 1; }
-        $NEXT
-        next_ip" 2>&1)" || out="ОТКАЗ:$?"
+    out="$(nextip "$WORK/clients")"
     [ "$out" = "10.29.9.201" ] && ok "выдан первый действительно свободный адрес" \
         || bad "выдан занятый или неверный адрес" "вернулось «$out»"
+
+    # Заморозка снимает [Peer] с сервера — то есть единственный след, по
+    # которому раньше считалась занятость. Без второго источника адрес
+    # замороженного немедленно уехал бы следующему покупателю, а разморозка
+    # посадила бы двух пиров на один /32: маршрут достался бы одному из них
+    # наугад, и пострадали бы оба заплативших.
+    mkdir -p "$WORK/clients/antizapret/.frozen"
+    printf 'name=frosty\nsvc=antizapret\naddress=10.29.9.201\npubkey=X\nstate=frozen\n' \
+        > "$WORK/clients/antizapret/.frozen/frosty"
+    out="$(nextip "$WORK/clients")"
+    [ "$out" = "10.29.9.202" ] && ok "адрес замороженного клиента не выдаётся заново" \
+        || bad "адрес замороженного клиента ушёл следующему" "вернулось «$out», ждали 10.29.9.202"
+
+    # Метка с чужим префиксом — это след прежней подсети сервиса, а не бронь в
+    # нынешней. Считать её занятой значило бы терять адрес на каждой смене
+    # подсети, и терять молча.
+    printf 'name=old\nsvc=antizapret\naddress=10.28.8.202\npubkey=X\nstate=frozen\n' \
+        > "$WORK/clients/antizapret/.frozen/old"
+    out="$(nextip "$WORK/clients")"
+    [ "$out" = "10.29.9.202" ] && ok "метка из чужой подсети занятость не подделывает" \
+        || bad "чужая подсеть повлияла на выдачу" "вернулось «$out»"
 fi
 
 # ═══════════════════════════════════════════════════════════════════════════

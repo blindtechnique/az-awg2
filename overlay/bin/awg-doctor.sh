@@ -450,7 +450,12 @@ check_plan() {  # check_plan <включён ли> <имя интерфейса>
     [ -f "$AWG_DIR/${iface}.conf" ] && what="$what конфиг"
     [ -f "$AWG_DIR/${iface}.env" ] && what="$what .env"
     [ -f "$AWG_DIR/${iface}.v3" ] && what="$what .v3"
-    [ -n "$(ls -A "$cldir" 2>/dev/null || true)" ] && what="$what каталог клиентов"
+    # `ls -A` видит скрытое, а рядом с клиентами живёт служебный каталог меток
+    # заморозки. Опустев, он остаётся на диске — и снятый слой выглядел бы
+    # снятым не до конца из-за пустого каталога, в котором нет ничего. Меток
+    # внутри он при этом не прячет: их find видит.
+    [ -n "$(find "$cldir" -mindepth 1 ! -name .frozen -print -quit 2>/dev/null || true)" ] \
+        && what="$what каталог клиентов"
     [ -n "$what" ] || return 0
     # Шапка печатается только при находке — как у check_marks. Иначе пустой
     # раздел висел бы на каждом исправном сервере.
@@ -472,6 +477,12 @@ check_peers() {  # check_peers <серверный конфиг> <каталог
     peers="$(sed -n 's/^PublicKey *= *//p' "$conf" 2>/dev/null | tr '\n' ' ' || true)"
 
     local n=0 lost=0 lost_s="" wrongsrv=0 wrongsrv_s="" seen="" dup=0 dup_s="" matched=""
+    # Замороженный клиент — это клиент БЕЗ пира, и без этой поправки каждый из
+    # них считался бы потерянным. Совет у потерянного — «заведи клиентов
+    # заново», то есть уничтожить ровно то, ради сохранения чего заморозка и
+    # делается. Сервис — последний элемент пути каталога клиентов.
+    local svcname frozen=0 cname
+    svcname="$(basename "$cldir")"
     for f in "$cldir"/*-am.conf; do
         [ -f "$f" ] || continue
         cpriv="$(sed -n 's/^PrivateKey *= *//p' "$f" 2>/dev/null | head -1 || true)"
@@ -479,9 +490,20 @@ check_peers() {  # check_peers <серверный конфиг> <каталог
         cpub="$(printf '%s' "$cpriv" | awg pubkey 2>/dev/null || true)"
         [ -n "$cpub" ] || continue           # ключ не выводится — молчим, доказать нечем
         n=$((n + 1))
+        # Проверяем НАЛИЧИЕ ФАЙЛА метки, а не вхождение в список имён: имена с
+        # прежних версий бывают с пробелами, и множество, собранное словами,
+        # разорвало бы такое имя надвое, а совпадение искало бы половину.
+        cname="$(basename "$f")"; cname="${cname#"$svcname"-}"; cname="${cname%-am.conf}"
         case " $peers " in
             *" $cpub "*) matched="$matched $cpub" ;;
-            *) lost=$((lost + 1)); [ -n "$lost_s" ] || lost_s="$(basename "$f")" ;;
+            *) if [ -f "$cldir/.frozen/$cname" ]; then
+                   # Пира нет намеренно. Что заморозка при этом сделана
+                   # ПОЛНОСТЬЮ, проверяет check_frozen — здесь мы только не
+                   # выдаём её за беду.
+                   frozen=$((frozen + 1))
+               else
+                   lost=$((lost + 1)); [ -n "$lost_s" ] || lost_s="$(basename "$f")"
+               fi ;;
         esac
         # Ключ сервера в [Peer] клиента: несовпадение делает handshake
         # невозможным, и законного состояния у него нет.
@@ -507,7 +529,14 @@ check_peers() {  # check_peers <серверный конфиг> <каталог
     # просто пропускаются, когда клиентов нет.
     if [ "$n" != 0 ]; then
     if [ "$lost" = 0 ]; then
-        ok "$label: все $n клиентов есть среди пиров сервера"
+        # Знаменатель называем вслух. «Все N клиентов есть среди пиров» при
+        # трёх замороженных — правда, которая читается как «у всех есть
+        # доступ», а это уже неправда.
+        if [ "$frozen" = 0 ]; then
+            ok "$label: все $n клиентов есть среди пиров сервера"
+        else
+            ok "$label: $((n - frozen)) из $n клиентов есть среди пиров, $frozen заморожены"
+        fi
     else
         bad "$label: у $lost из $n клиентов ключа нет среди пиров ($lost_s)" \
             "эти конфиги выданы, но сервер их не примет — заведи клиентов заново"
@@ -534,6 +563,94 @@ check_peers() {  # check_peers <серверный конфиг> <каталог
             "доступ у людей на руках, отозвать его по имени нечем — так выглядит восстановление из архива без клиентских ключей"
     elif [ "$orphan" != 0 ]; then
         warn "$label: $orphan пиров без клиентского файла — доступ есть, отозвать по имени нечем"
+    fi
+}
+
+# ── заморозка: метка против сервера и против ядра ───────────────────────────
+# Заморозка отбирает доступ, оставляя клиенту его файлы. Наблюдаемо это тот же
+# самый вид, что и «пир потерян бедой», поэтому у заморозки есть собственный
+# свидетель — метка в <каталог клиентов>/.frozen/<имя>. Здесь проверяется, что
+# свидетель не врёт, и проверяется в ОБЕ стороны.
+#
+# Главная из проверок — по ядру. Заморозка правит серверный конфиг сама, и
+# спрашивать её же файл значит спрашивать подозреваемого: `awg set … remove`
+# глушится, и пир может остаться жить в интерфейсе, раздавая доступ до
+# ближайшего перезапуска. Такую заморозку видно только из ядра.
+check_frozen() {  # check_frozen <серверный конфиг> <каталог клиентов> <метка>
+    local conf="$1" cldir="$2" label="$3" fdir="$2/.frozen"
+    [ -d "$fdir" ] || return 0
+    local m name addr pub st cconf
+    local n=0 bad_state=0 bad_state_s="" noconf=0 noconf_s=""
+    local alive=0 alive_s="" kernel=0 kernel_s="" drift=0 drift_s="" nokey=0 nokey_s=""
+    local live_peers=""
+    if command -v awg >/dev/null 2>&1 && ip link show "$label" >/dev/null 2>&1; then
+        live_peers="$(awg show "$label" peers 2>/dev/null | tr '\n' ' ' || true)"
+    fi
+    for m in "$fdir"/*; do
+        [ -f "$m" ] || continue
+        n=$((n + 1))
+        name="$(basename "$m")"
+        addr="$(sed -n 's/^address=//p' "$m" 2>/dev/null | head -1 || true)"
+        pub="$(sed -n 's/^pubkey=//p' "$m" 2>/dev/null | head -1 || true)"
+        st="$(sed -n 's/^state=//p' "$m" 2>/dev/null | head -1 || true)"
+        [ "$st" = frozen ] || { bad_state=$((bad_state + 1)); [ -n "$bad_state_s" ] || bad_state_s="$name"; }
+        cconf="$cldir/$(basename "$cldir")-${name}-am.conf"
+        if [ ! -f "$cconf" ]; then
+            noconf=$((noconf + 1)); [ -n "$noconf_s" ] || noconf_s="$name"
+        else
+            # Метка держит адрес, клиентский файл его несёт. Разойтись им
+            # нельзя: по метке считается занятость подсети, а по файлу человек
+            # подключается — расхождение выдаст адрес двоим.
+            local fa
+            fa="$(sed -n 's/^Address *= *//p' "$cconf" 2>/dev/null | head -1 || true)"
+            fa="${fa%%,*}"; fa="${fa%%/*}"; fa="$(printf '%s' "$fa" | tr -d ' \t')"
+            if [ -n "$addr" ] && [ -n "$fa" ] && [ "$addr" != "$fa" ]; then
+                drift=$((drift + 1)); [ -n "$drift_s" ] || drift_s="$name"
+            fi
+        fi
+        if [ -z "$pub" ]; then
+            nokey=$((nokey + 1)); [ -n "$nokey_s" ] || nokey_s="$name"
+            continue
+        fi
+        if grep -qF "PublicKey = $pub" "$conf" 2>/dev/null; then
+            alive=$((alive + 1)); [ -n "$alive_s" ] || alive_s="$name"
+        fi
+        case " $live_peers " in
+            *" $pub "*) kernel=$((kernel + 1)); [ -n "$kernel_s" ] || kernel_s="$name" ;;
+        esac
+    done
+    [ "$n" != 0 ] || return 0
+
+    if [ "$alive" != 0 ]; then
+        bad "$label: у $alive из $n замороженных пир снова в конфиге ($alive_s)" \
+            "доступ у них есть, хотя не должен: awg-client freeze-sync $(basename "$cldir")"
+    fi
+    if [ "$kernel" != 0 ]; then
+        bad "$label: у $kernel из $n замороженных пир ЖИВ в интерфейсе ($kernel_s)" \
+            "заморозка бумажная — доступ работает прямо сейчас: awg-client freeze-sync $(basename "$cldir")"
+    fi
+    if [ "$noconf" != 0 ]; then
+        bad "$label: у $noconf из $n замороженных нет клиентского конфига ($noconf_s)" \
+            "метка держит адрес, а размораживать нечего — удали клиента насовсем: awg-client del <имя> $(basename "$cldir")"
+    fi
+    if [ "$drift" != 0 ]; then
+        bad "$label: у $drift из $n замороженных адрес в метке и в конфиге разный ($drift_s)" \
+            "занятость подсети считается по метке, а человек подключается по конфигу — адрес уедет двоим"
+    fi
+    if [ "$nokey" != 0 ]; then
+        bad "$label: у $nokey из $n меток заморозки нет ключа ($nokey_s)" \
+            "проверить отзыв доступа по такой метке нечем: awg-client freeze-sync $(basename "$cldir")"
+    fi
+    if [ "$bad_state" != 0 ]; then
+        bad "$label: $bad_state из $n заморозок оборваны на полпути ($bad_state_s)" \
+            "довести до конца: awg-client freeze-sync $(basename "$cldir")"
+    fi
+    # Безусловная строка. Молчание на исправной заморозке означало бы, что
+    # отобранный у людей доступ нигде не виден, — а он и есть то, о чём
+    # владелец обязан знать, глядя на диагностику.
+    if [ "$alive" = 0 ] && [ "$kernel" = 0 ] && [ "$noconf" = 0 ] \
+       && [ "$drift" = 0 ] && [ "$nokey" = 0 ] && [ "$bad_state" = 0 ]; then
+        ok "$label: $n клиентов заморожены — доступ отозван, файлы и адреса сохранены"
     fi
 }
 
@@ -585,7 +702,9 @@ if [ "$LAYER2" = 1 ]; then
     check_client_hosts "$AZ_HOST" "$DEST/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
     check_client_hosts "$AZ_HOST" "$DEST/clients/vpn" "${VPN_IFACE:-vpn-awg}"
     check_peers "$AWG_DIR/${AZ_IFACE:-antizapret-awg}.conf" "$DEST/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
+    check_frozen "$AWG_DIR/${AZ_IFACE:-antizapret-awg}.conf" "$DEST/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
     check_peers "$AWG_DIR/${VPN_IFACE:-vpn-awg}.conf" "$DEST/clients/vpn" "${VPN_IFACE:-vpn-awg}"
+    check_frozen "$AWG_DIR/${VPN_IFACE:-vpn-awg}.conf" "$DEST/clients/vpn" "${VPN_IFACE:-vpn-awg}"
     check_client_mtu "${MTU:-}" "$DEST/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
     check_client_mtu "${MTU:-}" "$DEST/clients/vpn" "${VPN_IFACE:-vpn-awg}"
 fi
@@ -605,7 +724,9 @@ if [ "$LAYER3" = 1 ]; then
     check_client_hosts "$AZ_HOST" "$DEST/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
     check_client_hosts "$AZ_HOST" "$DEST/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
     check_peers "$AWG_DIR/${AZ3_IFACE:-antizapret-awg3}.conf" "$DEST/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
+    check_frozen "$AWG_DIR/${AZ3_IFACE:-antizapret-awg3}.conf" "$DEST/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
     check_peers "$AWG_DIR/${VPN3_IFACE:-vpn-awg3}.conf" "$DEST/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
+    check_frozen "$AWG_DIR/${VPN3_IFACE:-vpn-awg3}.conf" "$DEST/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
     check_client_mtu "${MTU3:-}" "$DEST/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
     check_client_mtu "${MTU3:-}" "$DEST/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
     # Параметры 3.0 живут только в памяти демона — спрашиваем через UAPI.
