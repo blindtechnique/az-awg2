@@ -304,6 +304,14 @@ grep -q $'temp2\tantizapret\t[0-9]*\tfreeze$' "$EXP" \
 out="$(awgc add temp3 antizapret --on-expiry freeze)"; rcn=$?
 [ "$rcn" != 0 ] && ok "--on-expiry без --ttl отвергнуто" || bad "обещана заморозка, которая не наступит" "$out"
 
+# Строка, у которой срок ЕЩЁ НЕ наступил, переписывается на каждом тике
+# таймера. Потеряв на ней четвёртую колонку, слой удалил бы клиента вместо
+# заморозки — и удалил бы через пять минут после первого же тика.
+awgc expire-check >/dev/null
+grep -q $'temp2\tantizapret\t[0-9]*\tfreeze$' "$EXP" \
+    && ok "тик таймера не стёр просьбу заморозить" \
+    || bad "четвёртая колонка стёрта на первом же тике" "$(cat "$EXP")"
+
 # сроки в прошлое — и прогон таймера
 awk -F'\t' 'BEGIN{OFS="\t"} {$3=1; print}' "$EXP" > "$EXP.t" && mv -f "$EXP.t" "$EXP"
 T1PUB="$(pub_of "$CLD/antizapret-temp1-am.conf")"
