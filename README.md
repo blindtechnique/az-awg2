@@ -48,7 +48,26 @@
 
 ### Почему 3.0 — отдельный слой, а не замена
 
-Раньше причина была простой: kernel-модуль не знал параметров 3.0. Сейчас знает — апстрим влил [PR #192](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/pull/192) в `master` 30 июля 2026. Но переезд **отложен**: на модуле открыты [kmod #215](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/issues/215) и [amnezia-client #3043](https://github.com/amnezia-vpn/amnezia-client/issues/3043) — обе «хендшейк проходит, трафика нет», обе без ответа мейнтейнеров, и #3043 прямо сообщает, что userspace 3.1 и kernel-модуль 3.1 ведут себя одинаково. Чистого тега модуля тоже нет: в `v3.0.20260805` use-after-free в `send.c`, а исправление попало только внутрь `v3.1.20260812`, где и живёт регрессия.
+Раньше причина была простой: kernel-модуль не знал параметров 3.0. Сейчас знает, и знает давно: merge-коммит [PR #192](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/pull/192) — это и есть тег **`v3.0.20260730`**, то есть код лежит в выпущенном теге с 30 июля 2026 и едет в `ppa:amnezia/ppa`. Утилиты тоже готовы: `awg` задаёт все параметры 3.0 по netlink с того же тега. Готовности не хватает не им.
+
+Переезд **отложен из-за качества**. На 22 сентября 2026 в модуле открыты восемь дефектов, и ни в одном нет ответа сопровождающих:
+
+| issue | что сломано |
+|---|---|
+| [#215](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/issues/215) | хендшейк проходит, данные не идут; окно регрессии — ровно переход 3.0 → 3.1 |
+| [#222](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/issues/222) | ядерный клиент не сходится с сервером на `amneziawg-go` при `HeaderProtectionKey` |
+| [#225](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/issues/225) | переполнение кучи при `Jmin > Jmax`, use-after-free на ispec, паддинг считается от неверного потолка |
+| [#226](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/issues/226) | длинные транспортные пакеты уходят в проверки хендшейка и молча теряются |
+| [#227](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/issues/227) | `RejectAfterTime` игнорируется на путях данных, таймеры 3.x несогласованы с `amneziawg-go` |
+| [#228](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/issues/228) | `wg_get_device_dump` зацикливается, если первый пир не влез в сообщение |
+| [#233](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/issues/233) | размеры `<r>` / `<rc>` / `<rd>` разбираются, но не проверяются |
+| [#253](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/issues/253) | `down_read()` в атомарном контексте на пути header protection — «BUG: sleeping function called from invalid context» |
+
+Слой использует `HeaderProtectionKey`, `ContentPaddingAddition`, все четыре диапазона таймеров и размеченные `I1`/`I2` — то есть под вопросом каждый параметр, ради которого 3.0 и существует. 12 сентября симптом #215 воспроизвели на **самом свежем** теге `v3.1.20260906`: последним релизом регрессия не закрылась. 14 сентября сторонний участник выложил 16 pull request, чинящих пять из восьми, — все висят без ревью.
+
+Чистого тега тоже нет: серия 3.0 кончается на `v3.0.20260805`, всё новее — уже 3.1 с этой регрессией.
+
+Про [amnezia-client #3043](https://github.com/amnezia-vpn/amnezia-client/issues/3043), на которую здесь раньше ссылались как на доказательство: она открыта, но она про **3.1**, а не про 3.0; «userspace и ядро ведут себя одинаково» — слова репортёра, мейнтейнерами не подтверждённые; и в треде появились две конкурирующие внеядерные причины — зашитый MTU 1376 в десктопном клиенте (#3064) и умолчания установщика с пустым `I1` (#3082). Как основание она не годится.
 
 Поэтому 3.0 поднимается userspace-демоном `amneziawg-go` из юнита `awg3@`, пин — **`v3.0.20260805`**, последний тег серии 3.0. Параметры 3.0 применяются напрямую через UAPI-сокет демона. Слои независимы: клиентам со свежими приложениями выдаёшь 3.0, всем остальным — 2.0, и ничего не ломается.
 
