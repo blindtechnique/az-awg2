@@ -27,3 +27,5 @@ patches/antizapret-awg-integration.sh :: pipe-fallible :: sha="$(curl -fsSL 'htt
 # исключена проверкой [ -r /dev/tty ] прямо перед exec.
 install.sh :: exec-unbraced :: exec < /dev/tty :: ограждено [ -r /dev/tty ] выше по условию; вечное перенаправление stdin здесь и есть цель
 install.sh :: exec-unbraced :: [ -r /dev/tty ] && exec < /dev/tty :: проверка стоит в той же строке; перенаправление нужно на весь диалог удаления
+overlay/bin/awg-upstream-check.sh :: pipe-predicate :: if printf '%s' "$hdr" | grep -q WGDEVICE_A_HEADER_PROTECTION_KEY; then :: producer это printf одной переменной с заголовочным файлом апстрима (десятки КБ) — меньше 64 КБ буфера трубы, SIGPIPE не наступает
+overlay/bin/awg-upstream-check.sh :: pipe-predicate :: if printf '%s' "$hdr" | grep -q WGDEVICE_A_RANDOM_TRAILERS; then :: producer это printf одной переменной с заголовочным файлом апстрима (десятки КБ) — меньше 64 КБ буфера трубы, SIGPIPE не наступает
