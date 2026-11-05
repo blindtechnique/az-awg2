@@ -556,6 +556,49 @@ check_peers() {  # check_peers <серверный конфиг> <каталог
     fi
 }
 
+# ── kernel-модуль слоя 2.0 ──────────────────────────────────────────────────
+# Описывает состояние самой машины, а не копию значения, поэтому в таблице
+# модели согласованности его нет — он в явном списке исключений
+# NOT_IN_TABLE (tests/test_consistency_doc.sh), рядом с check_iface.
+#
+# Прежняя проверка умела одно: «модуль недоступен — dkms status». Этого мало.
+# Она отправляла владельца сравнивать список ядер с `uname -r` руками, а
+# разница между «не собрался ни разу» и «собран, но не под ЭТО ядро»
+# существенная: второе случается после обычного обновления ядра, корень — в
+# отсутствии заголовков текущего ядра, и лечится пересборкой, а не переустановкой.
+#
+# Измерено на боевом сервере: модуль собран для 6.8.0-146, 6.8.0-147 и
+# 7.0.0-28, загружено 7.0.0-38, `modinfo` его не находит, оба юнита слоя
+# failed, 62 клиента без связи. Ваниль при этом работала — ей нужен штатный
+# wireguard, — поэтому беда читалась как «сломался только AmneziaWG», и на её
+# поиск ушло полчаса переписки вместо одной строки диагностики.
+#
+# Ядра берём по файлам модуля на диске, а не из `dkms status`: так проверка
+# верна и там, где модуль собирается из исходников обычным make и dkms о нём
+# ничего не знает.
+check_kmod() {
+    local cur; cur="$(uname -r)"
+    if modinfo amneziawg >/dev/null 2>&1; then
+        ok "модуль amneziawg собран"
+        return 0
+    fi
+    # `|| true` обязателен: без единого файла find отдаёт ненулевой код, и под
+    # pipefail подстановка унесла бы его наружу — а «модуля нет нигде» это
+    # законное состояние, ради которого ветка ниже и написана.
+    local built
+    built="$(find /lib/modules -maxdepth 4 -name 'amneziawg.ko*' -printf '%h\n' 2>/dev/null \
+        | sed 's#^/lib/modules/##; s#/.*##' | sort -u | tr '\n' ' ' || true)"
+    local hdr="есть"
+    [ -d "/lib/modules/$cur/build" ] || hdr="НЕТ"
+    if [ -n "$built" ]; then
+        bad "модуль amneziawg собран для ${built}— а загружено $cur" \
+            "слой 2.0 не поднимется: это kernel-модуль. Заголовки текущего ядра: $hdr. Поставить их и пересобрать модуль под $cur (dkms autoinstall -k $cur, либо переустановкой слоя, если модуль собирается из исходников)"
+    else
+        bad "модуль amneziawg не собран ни для одного ядра" \
+            "заголовки текущего ядра: $hdr. Смотри dkms status и /var/lib/dkms/amneziawg/*/build/make.log"
+    fi
+}
+
 check_iface() {  # check_iface <имя> <порт> <слой>
     local i="$1" p="$2" layer="$3" unit
     [ "$layer" = 3 ] && unit="awg3@$i" || unit="awg-quick@$i"
@@ -588,8 +631,7 @@ check_plan "$LAYER3" "${AZ3_IFACE:-antizapret-awg3}" "$DEST/clients/antizapret3"
 check_plan "$LAYER3" "${VPN3_IFACE:-vpn-awg3}" "$DEST/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
 if [ "$LAYER2" = 1 ]; then
     head_ "Слой AmneziaWG 2.0 (kernel-модуль)"
-    if modinfo amneziawg >/dev/null 2>&1; then ok "модуль amneziawg собран"
-    else bad "модуль amneziawg недоступен — dkms status"; fi
+    check_kmod
     check_iface "${AZ_IFACE:-antizapret-awg}" "${AZ_PORT:-0}" 2
     check_iface "${VPN_IFACE:-vpn-awg}" "${VPN_PORT:-0}" 2
     check_live "${AZ_IFACE:-antizapret-awg}" "$AWG_DIR/${AZ_IFACE:-antizapret-awg}.conf"

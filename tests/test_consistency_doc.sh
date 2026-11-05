@@ -64,7 +64,9 @@ head_ "2. Каждая проверка из доктора описана в т
 # check_iface и check_endpoint описывают не копию значения, а состояние самой
 # машины (поднят ли интерфейс, резолвится ли домен) — их перечисляем явно,
 # чтобы исключение было видно, а не растворилось в шаблоне.
-NOT_IN_TABLE="check_iface"
+# check_kmod — тоже про машину: собран ли kernel-модуль под работающее ядро.
+# Копии значения он не сверяет, и строка в таблице модели только засорила бы её.
+NOT_IN_TABLE="check_iface check_kmod"
 for f in $defined; do
     case " $NOT_IN_TABLE " in *" $f "*) continue ;; esac
     if printf '%s\n' "$named" | grep -qx "$f"; then
