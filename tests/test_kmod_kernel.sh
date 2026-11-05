@@ -31,7 +31,10 @@ bad() { printf '  ✘ %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "$2"; fail=
 head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
 DOC=overlay/bin/awg-doctor.sh
+# Вырезаем ОБЕ функции: check_kmod зовёт kmod_generation, и без неё стенд
+# падал бы на «command not found», а не проверял поведение.
 FN="$(sed -n '/^check_kmod()/,/^}$/p' "$DOC")"
+GEN="$(sed -n '/^kmod_generation()/,/^}$/p' "$DOC")"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -42,7 +45,11 @@ if [ -z "$FN" ]; then
     bad "не нашли check_kmod в $DOC" "доктор по-прежнему не различает два состояния"
     printf '\n'; exit 1
 fi
-ok "check_kmod вырезана из настоящего файла"
+if [ -z "$GEN" ]; then
+    bad "не нашли kmod_generation в $DOC" "доктор снова не называет поколение модуля"
+    printf '\n'; exit 1
+fi
+ok "check_kmod и kmod_generation вырезаны из настоящего файла"
 
 # Заглушки: ядро, наличие модуля и список собранных — всё задаётся снаружи.
 cat > "$S/uname" <<'EOF'
@@ -51,7 +58,24 @@ cat > "$S/uname" <<'EOF'
 EOF
 cat > "$S/modinfo" <<'EOF'
 #!/bin/bash
+# С -F <поле> отдаём заданное снаружи значение, без -F — только код возврата.
+if [ "${1:-}" = -F ]; then
+    [ "${STUB_MODINFO_OK:-0}" = 1 ] || exit 1
+    case "${2:-}" in
+        version)    printf '%s\n' "${STUB_MOD_VERSION:-}" ;;
+        srcversion) printf '%s\n' "${STUB_MOD_SRCVERSION:-}" ;;
+    esac
+    exit 0
+fi
 [ "${STUB_MODINFO_OK:-0}" = 1 ] && exit 0 || exit 1
+EOF
+# Пакетный модуль из PPA. Для этого слоя ветка «пакет PPA» — основная: модуль
+# здесь всегда приходит пакетом. Без заглушки dpkg-query рассказал бы про
+# машину с тестами, и проверка меняла бы смысл от машины к машине.
+cat > "$S/dpkg-query" <<'EOF'
+#!/bin/bash
+[ -n "${STUB_PKG_VERSION:-}" ] || exit 1
+printf '%s' "$STUB_PKG_VERSION"
 EOF
 # find подменяем целиком: путь /lib/modules в функции абсолютный, и настоящий
 # find на этой машине показал бы её собственные модули, а не наш стенд.
@@ -60,13 +84,14 @@ cat > "$S/find" <<'EOF'
 for k in ${STUB_BUILT:-}; do printf '/lib/modules/%s/updates/dkms\n' "$k"; done
 exit 0
 EOF
-chmod +x "$S/uname" "$S/modinfo" "$S/find"
+chmod +x "$S/uname" "$S/modinfo" "$S/find" "$S/dpkg-query"
 
 kmod() {  # kmod <ядро> <modinfo ок: 0|1> <собранные ядра через пробел>
     ( PATH="$S:$PATH"
       export STUB_KERNEL="$1" STUB_MODINFO_OK="$2" STUB_BUILT="${3:-}"
       ok()  { printf 'OK %s\n' "$*"; }
       bad() { printf 'BAD %s | %s\n' "$1" "${2:-}"; }
+      eval "$GEN"
       eval "$FN"
       check_kmod )
 }
@@ -120,6 +145,60 @@ esac
 case "$OUT" in
     *"а загружено"*) bad "сообщение о чужих ядрах протекло в пустой случай" "$OUT" ;;
     *) ok "и про чужие ядра не придумано ничего" ;;
+esac
+
+# ═══════════════════════════════════════════════════════════════════════════
+head_ "4. Поколение модуля названо, и названо с источником"
+# Для этого слоя вопрос острее, чем для awg3: модуль приходит пакетом из PPA,
+# пина нет и быть не может (PPA держит только текущую сборку), значит поколение
+# меняется само. «Модуль собран» на вопрос КАКОЙ не отвечает, а разница дорогая:
+# 4680320 — ревизия из #215, не собравшаяся на боевом ядре; 4569c4c несёт пять
+# влитых фиксов.
+
+head_ "4а. Есть метка установщика — она и есть ответ"
+STAMP="$WORK/kmod.ref"
+printf '1.0.0-0~202609140848+4569c4c~ubuntu26.04.1\t4569c4c\t7.0.0-38-generic\n' > "$STAMP"
+OUT="$(AWG_KMOD_STAMP="$STAMP" kmod 7.0.0-38-generic 1 "7.0.0-38-generic")"
+case "$OUT" in
+    *4569c4c*) ok "ревизия из метки названа" ;;
+    *) bad "ревизия из метки не названа" "владелец не отличит 4569c4c от 4680320: $OUT" ;;
+esac
+case "$OUT" in
+    *"по метке установщика"*) ok "и сказано, откуда показание" ;;
+    *) bad "источник показания не назван" "$OUT" ;;
+esac
+
+head_ "4б. Метки нет, модуль пакетный — отвечает версия пакета"
+OUT="$(AWG_KMOD_STAMP="$WORK/нет-такого" STUB_PKG_VERSION='1.0.0-0~202608140352+4680320~ubuntu24.04.1' \
+       kmod 7.0.0-38-generic 1 "7.0.0-38-generic")"
+case "$OUT" in
+    *'+4680320~'*) ok "названа версия пакета, в ней видна ревизия" ;;
+    *) bad "версия пакета не названа" "$OUT" ;;
+esac
+case "$OUT" in
+    *"метке установщика"*) bad "соврал про метку, которой нет" "$OUT" ;;
+    *) ok "и про метку не соврал" ;;
+esac
+
+head_ "4в. Ни метки, ни пакета — честно сказано, что version не отвечает"
+# Главный факт раздела, измеренный в треде #215: modinfo version у 4569c4c и у
+# 4680320 ОДИНАКОВ (оба 3.1.20260812). Если доктор выдаст version за поколение,
+# он будет врать уверенно — ровно там, где на него смотрят после аварии.
+OUT="$(AWG_KMOD_STAMP="$WORK/нет-такого" STUB_MOD_VERSION='3.1.20260812' \
+       STUB_MOD_SRCVERSION='A1B2C3D4E5F60718' \
+       kmod 7.0.0-38-generic 1 "7.0.0-38-generic")"
+case "$OUT" in
+    *3.1.20260812*) ok "version показана" ;;
+    *) bad "version не показана" "$OUT" ;;
+esac
+case "$OUT" in
+    *A1B2C3D4E5F60718*) ok "и srcversion — то, что РАЗЛИЧАЕТ сборки" ;;
+    *) bad "srcversion не показана" "без неё 4569c4c и 4680320 неразличимы: $OUT" ;;
+esac
+case "$OUT" in
+    *"НЕ определяется"*) ok "и сказано прямо, что по version поколение не определить" ;;
+    *) bad "version выдана за поколение" \
+          "4680320 и 4569c4c сообщают одно и то же — это утверждение обязано звучать: $OUT" ;;
 esac
 
 printf '\n'
