@@ -149,7 +149,9 @@ kmod3_report() {
         echo "  Решение от этого не меняется: слой 3.0 остаётся на amneziawg-go."
     fi
     if [ "$KMOD3_STATE" = v31 ]; then
-        echo "  В master апстрима уже 3.1 (RandomTrailers, DisableCookies) — не берём."
+        echo "  Модуль в master — серии 3.1 (RandomTrailers, DisableCookies), и слой"
+        echo "  2.0 на ней же и стоит. Сама серия переезду не мешает — мешают"
+        echo "  блокеры выше."
     fi
 }
 
@@ -170,12 +172,13 @@ add_row() {  # add_row <что> <установлено> <доступно> <е�
 
 # ── amneziawg-go: только если стоит слой 3.0 ────────────────────────────────
 if command -v amneziawg-go >/dev/null 2>&1; then
-    # Сравниваем с ПИНОМ установщика, а не с последним тегом апстрима. Проект
-    # намеренно держится серии 3.0, апстрим ушёл на 3.1 — при сравнении с
-    # последним тегом «есть обновление» горело бы вечно: бот слал бы
-    # уведомления, --update ничего бы не менял, и так по кругу.
-    # Значение обязано совпадать с AWG_GO_REF в patches/antizapret-awg-integration.sh.
-    PIN_GO="${AWG_GO_REF:-v3.0.20260805}"
+    # Сравниваем с ПИНОМ установщика, а не с последним тегом апстрима. Пин
+    # осознанный, апстрим уходит вперёд — при сравнении с последним тегом
+    # «есть обновление» горело бы вечно: бот слал бы уведомления, --update
+    # ничего бы не менял, и так по кругу.
+    # Значение обязано совпадать с AWG_GO_REF в patches/antizapret-awg-integration.sh;
+    # совпадение проверяется набором tests/test_upstream_pins.sh.
+    PIN_GO="${AWG_GO_REF:-v3.1.20260828}"
     cur="$(installed_go_ref)"; [ -n "$cur" ] || cur="(неизвестно)"
     if [ "$cur" != "$PIN_GO" ]; then add_row "amneziawg-go" "$cur" "$PIN_GO" 1
     else add_row "amneziawg-go" "$cur" "$PIN_GO" 0; fi
