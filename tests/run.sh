@@ -80,6 +80,8 @@ run "метка поколения модуля: порядок объявлен
     bash tests/test_kmod_stamp.sh
 run "пины апстрима: установщик и проверка говорят одно и то же" \
     bash tests/test_upstream_pins.sh
+run "патч сигнатуры setup_udp_tunnel_sock: порядок, трубы, оговорка про apt" \
+    bash tests/test_kmod_udp_sig.sh
 
 head_ "Обфускация"
 run "приоритет явных флагов над сохранённым профилем" \
