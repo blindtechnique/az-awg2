@@ -72,6 +72,8 @@ run "askyn: ответ на вопрос про бота не теряется" 
     bash tests/test_install_askyn.sh install.sh
 run "слои: раздельные пресеты и порты 2.0/3.0" \
     bash tests/test_install_layers.sh install.sh patches/antizapret-awg-integration.sh
+run "заголовки ядра: метапакет ставится безусловно" \
+    bash tests/test_kernel_headers.sh
 
 head_ "Обфускация"
 run "приоритет явных флагов над сохранённым профилем" \
