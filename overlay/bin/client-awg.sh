@@ -143,6 +143,16 @@ load_obfuscation() {
     for field in $keys; do local "AWG_$field="; done
     # shellcheck disable=SC1090
     . "$STATE_ENV"
+    # Client-only signature packets do not change the server handshake profile.
+    if [ "$LAYER" = 3 ]; then
+        local override="AWG_MIMIC${PROFILE_SUFFIX}_HOST"
+        if [ -n "${!override:-}" ]; then
+            for field in I1 I2 I3 I4 I5; do
+                override="AWG_MIMIC${PROFILE_SUFFIX}_$field"
+                printf -v "AWG_$field" '%s' "${!override:-}"
+            done
+        fi
+    fi
     AWG_OBFUSCATION=""
     for k in $keys; do
         v="AWG_${k}"; val="${!v:-}"

@@ -170,6 +170,8 @@ VPN_PORT=42345
 AWG_ENDPOINT2=two.example.org
 AWG_ENDPOINT3=three.example.org
 AWG_ENDPOINT31=parallel.example.org
+AWG_MIMIC3_HOST=mask.example.org
+AWG_MIMIC3_I1='<r 32>'
 EOS
 printf "AWG_Jc='4'\n" > "$AWG/obfuscation.env"
 printf '[Interface]\nPrivateKey = SRV_KEY\nListenPort = 41234\n' > "$AWG/antizapret-awg.conf"
@@ -266,6 +268,12 @@ grep -q 'Job failed' "$W/r2.log" && ok "причина от systemd доехал
 head_ "6. Успешное восстановление снимает метку и возвращает ноль"
 sed -i 's/example.org/changed.invalid/g' "$AWG/services.env"
 bash "$BK" restore "$W/bk.tar.gz" >"$W/r3.log" 2>&1; rc=$?
+if grep -qx 'AWG_MIMIC3_HOST=mask.example.org' "$AWG/services.env" &&
+   grep -Fqx "AWG_MIMIC3_I1='<r 32>'" "$AWG/services.env"; then
+    ok "домен и пакеты маскировки восстановлены"
+else
+    bad "настройки маскировки потеряны"
+fi
 if [ "$(grep -c '^AWG_ENDPOINT.*[.]example[.]org$' "$AWG/services.env")" = 3 ]; then
     ok "адреса выдачи всех профилей восстановлены из архива"
 else

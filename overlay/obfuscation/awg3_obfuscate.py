@@ -194,21 +194,31 @@ def mk_quic_0rtt(mtu: int, fp: str = "chrome") -> str:
 
 def mk_tls_client_hello(mtu: int, host: str = "", fp: str = "chrome") -> str:
     """Имитация TLS 1.3 ClientHello (record 0x16, version 0303, SNI-подобный размер)."""
-    host = _host("tls", host)
-    sni_len = min(len(host) + rnd(0, 6), 64)
-    body = even("0303" + rh(32) + hexpad(rnd(0, 32), 1) + rh(rnd(0, 16)))
-    rec = even("160301" + hexpad(len(body) // 2 + 2, 2) + body)
-    header_b = len(rec) // 2
+    # TLS-like UDP payload only. Encode the requested name in the SNI extension.
+    name = _host("tls", host).rstrip(".").encode("idna")
+
+    def vector(data, width=2):
+        return len(data).to_bytes(width, "big") + data
+
+    sni = b"\0\0" + vector(vector(b"\0" + vector(name)))
+    # TLS 1.2, empty session ID, RSA AES128-GCM, null compression.
+    fixed = bytes.fromhex("000002009c0100")
     lo, hi = BFP.get(fp, BFP["chrome"])["tls"]
-    target = rnd(lo, min(hi, mtu - 28))
-    pad = max(0, target - header_b - sni_len - 4)
-    return f"<b 0x{rec}>" + f"<rc {sni_len}>" + "<t>" + split_pad(pad)
+    minimum = 5 + 4 + 2 + 32 + len(fixed) + 2 + len(sni) + 4
+    limit = max(minimum, min(hi, mtu - 28))
+    target = rnd(min(lo, limit), limit)
+    # Fill the opaque session ticket and ClientHello.random at send time.
+    size = target - minimum
+    ticket = b"\0\x23" + size.to_bytes(2, "big")
+    tail = fixed + (len(sni) + 4 + size).to_bytes(2, "big") + sni + ticket
+    head = b"\x16\x03\x01" + (target - 5).to_bytes(2, "big")
+    head += b"\x01" + (target - 9).to_bytes(3, "big") + b"\x03\x03"
+    return f"<b 0x{head.hex()}><r 32><b 0x{tail.hex()}>" + split_pad(size)
 
 
 def mk_dns_query(mtu: int, host: str = "") -> str:
     """Имитация DNS-запроса (txid, flags 0100, 1 вопрос, A/AAAA)."""
-    host = _host("dns", host)
-    qname = _host("tls", "") if "." in host and not host[0].isdigit() else "www." + pick(HOSTPOOLS["tls"])
+    qname = host.rstrip(".") if host else "www." + pick(HOSTPOOLS["tls"])
     qhex = ""
     for label in qname.split("."):
         qhex += hexpad(len(label), 1) + "".join(hexpad(ord(c), 1) for c in label)
@@ -443,6 +453,9 @@ def generate(preset: str = "medium",
         h = [value.split("-", 1)[0] for value in h]
 
     profiles = TEMPLATES.get(template, p["i_profiles"]) if template else p["i_profiles"]
+    if custom_host and random_trailers == "on" and not set(profiles) & {"tls", "dns", "sip"}:
+        # QUIC/noise carry no hostname in this generator. Keep them and add a TLS packet.
+        profiles = [*profiles, "tls"]
     profiles = profiles[:5]  # максимум I1..I5
 
     out = {

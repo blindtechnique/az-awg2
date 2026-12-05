@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "obfuscation"))
 import awg3_obfuscate as gen
 import bot_upgrade
 import client_endpoints
+import client_mimic
 
 DEST = Path("/opt/antizapret-awg")
 ETC = Path("/etc/amnezia/amneziawg")
@@ -77,12 +78,28 @@ def settings(prefix, iface, port, net, old):
 
 
 
-def allocate(old, requested, layers):
+def occupied_ports(old):
     used = {int(v) for k, v in old.items() if "PORT" in k and v.isdigit()}
     # Include ports redirected by AntiZapret even when ss has no listener.
     used.update((22, 53, 80, 443, 504, 508, 540, 580, 1194, 50080, 50443, 51080, 51443, 52080, 52443))
     for line in run("ss", "-Hlun").stdout.splitlines():
         used.add(int(line.split()[-2].rsplit(":", 1)[1]))
+    return used
+
+
+def port_input(label, default, used):
+    while True:
+        raw = input(f"{label}, UDP [Enter — {default}] ").strip()
+        if not raw:
+            return default
+        if re.fullmatch(r"[1-9][0-9]{0,4}", raw) and int(raw) <= 65535:
+            if raw == default or int(raw) not in used:
+                return raw
+        print("Нужен свободный UDP-порт 1–65535. Проверьте также резерв AntiZapret.")
+
+
+def allocate(old, requested, layers, interactive=False):
+    used = occupied_ports(old)
     networks = [ipaddress.ip_network(v + ".0/24") for k, v in old.items() if "SUBNET" in k and v]
     for row in json.loads(run("ip", "-j", "-4", "route", "show", "table", "all").stdout):
         dst = row.get("dst", "default")
@@ -92,12 +109,19 @@ def allocate(old, requested, layers):
     ports = requested.split(",") if requested else ["auto"] * len(layers)
     if len(ports) != len(layers):
         raise ValueError("Нужно UDP-портов для 3.1: " + str(len(layers)))
+    if interactive and not requested:
+        print("Новые UDP-порты AWG 3.1. Enter подберёт свободный порт.")
+        for i, label in enumerate(("AntiZapret (раздельный)", "VPN (полный)")):
+            ports[i] = port_input(label, "авто", used | {int(x) for x in ports if x.isdigit()})
+            if ports[i] == "авто":
+                ports[i] = "auto"
+    reserved = {int(x) for x in ports if x.isdigit()}
     result = []
     for (svc, iface, prefix, source), raw in zip(layers, ports):
         if iface in links or iface in old.values() or Path("/run/amneziawg", iface+".sock").exists():
             raise ValueError(f"Интерфейс {iface} уже используется")
         if raw == "auto":
-            free = sorted(set(range(20000, 60000)) - used)
+            free = sorted(set(range(20000, 60000)) - used - reserved)
             if not free:
                 raise ValueError("Нет свободного UDP-порта")
             port = secrets.choice(free)
@@ -207,13 +231,13 @@ def options(args):
     host = args.host31
     if host is None and interactive:
         host = input("Адрес подключения задаётся дальше.\nДомен для мимикрии 3.1 [Enter — авто] ").strip()
-    if host and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", host):
-        raise ValueError("Укажите доменное имя без схемы и пути")
+    if host:
+        host = client_mimic.domain(host)
     return preset, "" if template == "auto" else template, fp, cookies, host or ""
 
 
 def merge_state(original, fields):
-    # Replace only unused 3.x placeholders from earlier beta installations.
+    # Preserve unrelated settings and comments, replacing only the selected fields.
     lines = [line for line in original.splitlines(keepends=True)
              if line.partition("=")[0] not in fields]
     return "".join(lines) + "\n" + "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in fields.items())
@@ -237,6 +261,173 @@ def endpoint_slot(old, etc):
     return None
 
 
+def port_rows(old, etc):
+    layers = []
+    if old.get("LAYER2", "1") == "1":
+        layers.append(("2.0", ""))
+    slot = endpoint_slot(old, etc)
+    if slot:
+        layers.append(("3.1", slot))
+    for version, suffix in layers:
+        for service, prefix in (("antizapret", "AZ"), ("vpn", "VPN")):
+            key = prefix + suffix
+            if old.get(key + "_PORT"):
+                yield version, service + suffix, key, old[key + "_PORT"]
+
+
+def port_summary(old, etc):
+    for version, service, _, number in port_rows(old, etc):
+        print(f"AWG {version} · {service} · UDP {number}")
+    print("Смена работающих портов с подтверждением — пункт 7 или install.sh --ports.")
+
+
+def replace_number(data, key, previous, new):
+    pattern = rb"(?m)^([ \t]*" + key + rb"[ \t]*=[ \t]*)(['\x22]?)([0-9]+)\2([ \t]*(?:#.*)?\r?)$"
+    matches = list(re.finditer(pattern, data))
+    if len(matches) != 1 or matches[0][3] != previous.encode():
+        raise ValueError(f"{key.decode()} расходится с services.env. Проверьте awg-doctor")
+    start, end = matches[0].span(3)
+    return data[:start] + new.encode() + data[end:]
+
+
+def live_port(iface, expected):
+    if run("awg", "show", iface, "listen-port").stdout.strip() != expected:
+        raise ValueError(f"{iface} не подтвердил UDP {expected}. Проверьте awg-doctor")
+
+
+def set_port(iface, number):
+    run("awg", "set", iface, "listen-port", number)
+    live_port(iface, number)
+
+
+def configure_ports(args, etc=ETC, dest=DEST):
+    services = etc / "services.env"
+    old = read_state(services)
+    if old.get("MODE") != "parallel" or any((etc / n).exists() for n in
+                                             (".restore-in-progress", ".migrate-in-progress")):
+        raise ValueError("Нужна завершённая установка в режиме parallel")
+    if args.plan:
+        port_summary(old, etc)
+        return
+    if not sys.stdin.isatty():
+        raise ValueError("Смена действующих портов требует подтверждения в терминале")
+    used = occupied_ports(old)
+    changes = []
+    print("Enter сохраняет текущий порт. Откройте новые UDP-порты в firewall VPS и у провайдера.")
+    for version, service, key, previous in port_rows(old, etc):
+        new = port_input(f"AWG {version} · {service}", previous, used)
+        if new == previous:
+            continue
+        used.add(int(new))
+        iface = old[key + "_IFACE"]
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", iface):
+            raise ValueError("Некорректное имя интерфейса")
+        live_port(iface, previous)
+        files = client_endpoints.client_files(dest, service)
+        changes.append((iface, key, previous, new, files))
+    if not changes:
+        print("Порты остались прежними.")
+        return
+    for iface, _, previous, new, files in changes:
+        print(f"{iface}    UDP {previous} → {new}    клиентских файлов на VPS — {len(files)}")
+    print("Старые порты перестанут принимать подключения AWG. Правила внешнего firewall останутся прежними.")
+    print("Сохранённые файлы, ссылки и QR обновятся. На устройствах смените порт или импортируйте файл заново.")
+    print("Если SSH идёт через этот VPN, используйте прямое подключение к VPS.")
+    if not bot_upgrade.yes("Переключить указанные интерфейсы и закрыть их прежние порты?"):
+        print("Изменений нет.")
+        return
+    with ExitStack() as stack:
+        fields = {}
+        for iface, key, previous, new, files in changes:
+            conf = etc / (iface + ".conf")
+            replace(stack, conf, replace_number(conf.read_bytes(), b"ListenPort", previous, new))
+            env = etc / (iface + ".env")
+            if key not in ("AZ", "VPN") or (env.is_file() and re.search(rb"(?m)^PORT\s*=", env.read_bytes())):
+                replace(stack, env, replace_number(env.read_bytes(), b"PORT", previous, new))
+            fields[key + "_PORT"] = new
+            client_endpoints.rewrite_clients(files, dest, stack, replace,
+                                             lambda data: client_endpoints.change_endpoint(data, port=new))
+        replace(stack, services, merge_state(services.read_text(), fields).encode())
+        refresh_bot_code(dest, stack)
+        # Switch only after every export succeeded. Undo even a partially failed bind.
+        for iface, _, previous, new, _ in changes:
+            live_port(iface, previous)
+            stack.callback(set_port, iface, previous)
+            set_port(iface, new)
+        stack.pop_all()
+    print("Новые порты подтверждены через awg. Запросите обновлённые файлы в Telegram.")
+
+
+def refresh_bot_code(dest, stack):
+    # Older bots show only the AntiZapret host. Refresh code without editing
+    # bot.env, administrator IDs or systemd settings.
+    script = dest / "bot/awg_bot.py"
+    if (UNITS / "awg-bot.service").is_file() and script.is_file():
+        code = (ROOT.parent / "bot/awg_bot.py").read_bytes()
+        if script.read_bytes() != code:
+            bot_upgrade.apply([(script, code, 0o755)], stack, replace, run)
+
+
+def refresh_client_tools(dest, stack):
+    # A VPS upgrading from main may still have a client generator that ignores overrides.
+    for name in ("client-awg.sh", "awg-export.py", "awg-backup.sh", "awg-doctor.sh",
+                 "awg-doctor-deep.py", "awg3-uapi.py"):
+        source = ROOT / "bin" / name
+        target = dest / name
+        if not target.exists() or target.read_bytes() != source.read_bytes():
+            replace(stack, target, source.read_bytes(), 0o755)
+
+
+def configure_mimic(args, etc=ETC, dest=DEST):
+    services = etc / "services.env"
+    old = read_state(services)
+    slot = endpoint_slot(old, etc)
+    if not slot or old.get("MODE") != "parallel" or any((etc / n).exists() for n in
+                                                        (".restore-in-progress", ".migrate-in-progress")):
+        raise ValueError("Нужна завершённая установка AWG 3.1")
+    profile = read_state(etc / f"obfuscation{slot}.env")
+    meta = read_state(etc / f"obfuscation{slot}.meta")
+    prefix = "AWG_MIMIC" + slot + "_"
+    current = old.get(prefix + "HOST")
+    print("Маскировка клиентов 3.1 — " + (current or "исходные пакеты профиля"))
+    if meta.get("META_HOST"):
+        print("При создании исходного профиля указан домен " + meta["META_HOST"])
+    print("Меняются только клиентские I-пакеты. Адрес подключения, порты и серверный профиль сохраняются.")
+    if args.plan:
+        return
+    if not sys.stdin.isatty():
+        raise ValueError("Для смены маскировки требуется подтверждение в терминале")
+    raw = input("Новый домен, auto (случайный), profile (исходные пакеты) или Enter для выхода ").strip()
+    if not raw:
+        return
+    if raw.lower() == "profile":
+        host = ""
+        values = {k: profile.get("AWG_" + k, "") for k in client_mimic.KEYS}
+        print("Вернутся исходные I-пакеты серверного профиля.")
+    else:
+        host = secrets.choice(gen.HOSTPOOLS["tls"]) if raw.lower() == "auto" else client_mimic.domain(raw)
+        print("Домен маскировки — " + host)
+        values = client_mimic.packets(profile, meta, host, int(old.get("MTU" + slot) or 1380))
+    files = [path for svc in ("antizapret", "vpn")
+             for path in client_endpoints.client_files(dest, svc + slot)]
+    update = files and bot_upgrade.yes(f"Обновить также сохранённые файлы 3.1 ({len(files)}), ссылки и QR?")
+    print("Прежние клиенты смогут подключаться. Для новой маскировки импортируйте обновлённый файл.")
+    if not bot_upgrade.yes("Применить выбор для AWG 3.1?"):
+        print("Изменений нет.")
+        return
+    fields = {prefix + "HOST": host}
+    fields.update({prefix + k: values[k] if host else "" for k in client_mimic.KEYS})
+    with ExitStack() as stack:
+        refresh_client_tools(dest, stack)
+        refresh_bot_code(dest, stack)
+        if update:
+            client_endpoints.rewrite_clients(files, dest, stack, replace,
+                                             lambda data: client_mimic.rewrite(data, values))
+        replace(stack, services, merge_state(services.read_text(), fields).encode())
+        stack.pop_all()
+    print("Маскировка для выдачи 3.1 сохранена.")
+
+
 def configure_endpoints(args, etc=ETC, dest=DEST):
     services = etc / "services.env"
     old = read_state(services)
@@ -245,6 +436,7 @@ def configure_endpoints(args, etc=ETC, dest=DEST):
     if any((etc / name).exists() for name in (".restore-in-progress", ".migrate-in-progress")):
         raise ValueError("Сначала завершите восстановление или миграцию")
     interactive = sys.stdin.isatty() and not args.defaults and not args.plan
+    port_summary(old, etc)
     fields, rewrites = client_endpoints.choose(args, old, endpoint_slot(old, etc), dest, interactive)
     if args.plan:
         print("Только план. Файлы не изменены.")
@@ -252,23 +444,11 @@ def configure_endpoints(args, etc=ETC, dest=DEST):
     if not (fields or rewrites):
         return
     with ExitStack() as stack:
-        # A VPS upgrading from main may still have a client generator that ignores overrides.
-        for name in ("client-awg.sh", "awg-export.py", "awg-backup.sh", "awg-doctor.sh",
-                     "awg-doctor-deep.py", "awg3-uapi.py"):
-            source = ROOT / "bin" / name
-            target = dest / name
-            if not target.exists() or target.read_bytes() != source.read_bytes():
-                replace(stack, target, source.read_bytes(), 0o755)
+        refresh_client_tools(dest, stack)
         if fields:
             replace(stack, services, merge_state(services.read_text(), fields).encode())
         client_endpoints.apply(rewrites, dest, stack, replace)
-        # Older bots show only the AntiZapret host. Refresh code without editing
-        # bot.env, administrator IDs or systemd settings.
-        script = dest / "bot/awg_bot.py"
-        if (UNITS / "awg-bot.service").is_file() and script.is_file():
-            code = (ROOT.parent / "bot/awg_bot.py").read_bytes()
-            if script.read_bytes() != code:
-                bot_upgrade.apply([(script, code, 0o755)], stack, replace, run)
+        refresh_bot_code(dest, stack)
         stack.pop_all()
     print("Настройки адресов сохранены. Туннели продолжают работать.")
 
@@ -293,10 +473,15 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
         old = {k: v for k, v in old.items() if not k.startswith(("AZ3_", "VPN3_"))}
     elif not existing.is_file():
         raise ValueError("Нет сохранённого профиля 3.x")
+    port_summary(old, etc)
     already = old.get("LAYER31") == "1" or (
         not primary and read_profile_flag(existing, "RandomTrailers") == "on")
     interactive = sys.stdin.isatty() and not args.defaults and not args.plan
     if already:
+        if args.ports31:
+            raise ValueError("3.1 уже работает. Для смены портов используйте install.sh --ports")
+        if args.host31 is not None:
+            raise ValueError("3.1 уже работает. Для смены маскировки используйте --mimic31")
         if old.get("LAYER31") == "1":
             if primary or not all((etc / ("obfuscation31." + ext)).is_file() for ext in ("env", "meta")):
                 raise ValueError("Неполный профиль 3.1")
@@ -314,6 +499,10 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
                 client_endpoints.apply(rewrites, dest, stack, replace)
                 bot_upgrade.apply(edits, stack, replace, run)
                 stack.pop_all()
+            if interactive and bot_upgrade.yes("Отдельно настроить домен маскировки клиентов 3.1 (пункт 8)?"):
+                configure_mimic(args, etc, dest)
+            if interactive and bot_upgrade.yes("Отдельно настроить работающие UDP-порты (пункт 7)?"):
+                configure_ports(args, etc, dest)
         return
     if any(k.startswith(("LAYER31", "IFACE31", "PORT31", "SUBNET31", "MTU31", "AZ31_", "VPN31_")) for k in old):
         raise ValueError("В services.env уже есть параметры 3.1. Проверьте состояние перед добавлением")
@@ -324,7 +513,7 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
     if not resolvers:
         raise ValueError("Нет активной службы Knot Resolver")
     layers = PRIMARY if primary else TARGETS
-    targets = allocate(old, args.ports31, layers)
+    targets = allocate(old, args.ports31, layers, interactive)
     mtu = int(old.get("MTU3") or 1380)
     state = dict(LAYER3=1, MTU3=mtu) if primary else dict(LAYER31=1, MTU31=mtu)
     profile_name = "obfuscation3" if primary else "obfuscation31"
@@ -431,6 +620,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--add31", action="store_true")
+    action.add_argument("--mimic31", action="store_true", help="изменить клиентскую маскировку 3.1")
+    action.add_argument("--ports", action="store_true", help="показать или сменить действующие UDP-порты")
     action.add_argument("--endpoints", action="store_true", help="изменить адреса выдачи без перезапуска туннелей")
     parser.add_argument("--endpoint2", help="домен, IPv4 или auto для AWG 2.0")
     parser.add_argument("--endpoint31", help="домен, IPv4 или auto для AWG 3.1")
@@ -450,7 +641,14 @@ def main():
         parser.error("--endpoints меняет только адреса подключения")
     if args.refresh_bot and (args.plan or args.endpoint2 is not None or args.endpoint31 is not None):
         parser.error("Для адресов используйте --endpoints")
-    operation = configure_endpoints if args.endpoints else install
+    operation = install
+    if args.ports or args.mimic31:
+        if any(value is not None and value is not False for name, value in vars(args).items()
+               if name not in ("ports", "mimic31", "plan")):
+            parser.error("С этой командой допускается только --plan")
+        operation = configure_ports if args.ports else configure_mimic
+    elif args.endpoints:
+        operation = configure_endpoints
     if os.geteuid():
         parser.error("Запустите от root")
     signal.signal(signal.SIGTERM, interrupted)

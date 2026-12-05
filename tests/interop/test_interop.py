@@ -3,6 +3,7 @@ import base64
 import importlib
 import json
 import os
+import socket
 import tempfile
 from pathlib import Path
 import subprocess
@@ -20,7 +21,7 @@ def request(peer, op, **kwargs):
     return peer.stdout.readline().strip()
 
 
-def check(server, client, preset, trailers=None, cookies=None, *, prefix="probe", ready=None, v2=False):
+def check(server, client, preset, trailers=None, cookies=None, *, prefix="probe", ready=None, v2=False, change=False):
     print(Path(client).name, preset, trailers, cookies, flush=True)
     params = gen.generate(preset=preset, random_trailers=trailers, disable_cookies=cookies)
     if v2:
@@ -42,6 +43,9 @@ def check(server, client, preset, trailers=None, cookies=None, *, prefix="probe"
         addresses = [p.stdout.readline().split() for p in peers]
         for i, peer in enumerate(peers):
             key, port = addresses[1-i]
+            if change and i:
+                # Client-only signature packets differ from the server profile.
+                params = dict(params, I2=gen.mk_tls_client_hello(1380, "new.example.org"))
             profile = gen.to_uapi(params)
             if tools:
                 iface = f'{prefix}{i}'
@@ -66,6 +70,21 @@ def check(server, client, preset, trailers=None, cookies=None, *, prefix="probe"
                 flags = dict(x.split('=') for x in request(peer, 'flags').split())
                 assert flags['random_trailers'] == str(int(trailers == 'on'))
                 assert flags['disable_cookies'] == str(int(cookies == 'on'))
+        if change:
+            key, old_port = addresses[0]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind(("127.0.0.1", 0))
+                new_port = probe.getsockname()[1]
+            if tools:
+                subprocess.run([tools, "set", prefix + "0", "listen-port", str(new_port)], check=True)
+                assert subprocess.check_output([tools, "show", prefix + "0", "listen-port"],
+                                               text=True).strip() == str(new_port)
+            else:
+                assert request(peers[0], "set", Config=f"listen_port={new_port}\n") == "ok"
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind(("127.0.0.1", int(old_port)))
+            assert request(peers[1], "set", Config=f"public_key={key}\nupdate_only=true\n"
+                           f"endpoint=127.0.0.1:{new_port}\n") == "ok"
         if ready is not None:
             ready.wait(timeout=15)
         first = [True, True]
@@ -107,6 +126,9 @@ if __name__ == '__main__':
     check(current, current, 'router', 'on', 'on')
     check(current, current, 'high', 'on', 'on')
     check(current, august, 'medium', 'on', 'on')
+
+    check(current, current, "medium", "on", "on", change=True)
+    check(current, august, "medium", "on", "on", change=True)
 
     # All six endpoints must be configured before the first datagram.
     # The 2.0 case exercises the wire format on Go, without a kernel module.

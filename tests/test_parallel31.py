@@ -147,7 +147,7 @@ class Independent(unittest.TestCase):
         old = self.snapshot()
         self.args.defaults = False
         self.args.preset31 = None
-        answers = ["high", "web", "firefox", "off", "example.org", "new.example.org", "", "3", "", "да", "bad", "22,33"]
+        answers = ["", "", "high", "web", "firefox", "off", "example.org", "new.example.org", "", "3", "", "да", "bad", "22,33"]
         with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", side_effect=answers):
             self.install()
         for f, data in old.items():
@@ -271,7 +271,7 @@ esac''',
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   start_new_session=True, text=True) as proc:
                 try:
-                    os.write(master, b"y\nmedium\nauto\nchrome\non\n\n1\n\n2\nnew.example.org\n\ny\n33\n")
+                    os.write(master, b"y\n52131\n52132\nmedium\nauto\nchrome\non\n\n1\n\n2\nnew.example.org\n\ny\n33\n")
                     output, _ = proc.communicate(timeout=25)
                 finally:
                     if proc.poll() is None:
@@ -282,6 +282,8 @@ esac''',
         self.assertEqual(proc.returncode, 0, output)
         self.assertNotIn("123:fake", output)
         self.assertIn("Адрес подключения", output)
+        self.assertEqual(p.read_state(self.services)["AZ3_PORT"], "52131")
+        self.assertEqual(p.read_state(self.services)["VPN3_PORT"], "52132")
         self.assertEqual(p.read_state(self.services)["AWG_ENDPOINT3"], "new.example.org")
         self.assertFalse(p.read_state(self.services).get("AWG_ENDPOINT2"))
         installed_bot = self.dest / "bot/awg_bot.py"
@@ -392,6 +394,107 @@ esac''',
         setup.write_text("WIREGUARD_HOST=changed.example.org\n")
         issue("vpn", "follow", "changed.example.org")
         issue("vpn3", "fixed", "moved.example.org")
+
+        # Mimic changes are client-only. Check cancellation, new issuance, saved
+        # exports, reset and preservation of the live server profile.
+        server = self.d / "obfuscation3.env"
+        original = server.read_bytes()
+        def mimic(*answers):
+            with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", side_effect=answers):
+                p.configure_mimic(self.args, self.d, self.dest)
+        snapshot = self.snapshot()
+        mimic("mask.example.org", "y", "")
+        self.assertEqual(self.snapshot(), snapshot)
+        mimic("mask.example.org", "", "y")
+        self.assertEqual(three.read_bytes(), snapshot[three])
+        encoded = b"mask.example.org".hex()
+        self.assertIn(encoded, issue("vpn3", "masked", "moved.example.org").read_text())
+        mimic("mask.example.org", "y", "y")
+        self.assertIn(encoded, three.read_text())
+        self.assertIn("Endpoint = moved.example.org:", three.read_text())
+        self.assertEqual(server.read_bytes(), original)
+        self.assertEqual(old.read_bytes(), snapshot[old])
+        mimic("profile", "y", "y")
+        self.assertNotIn(encoded, three.read_text())
+        self.assertNotIn(encoded, issue("vpn3", "reset", "moved.example.org").read_text())
+
+    def test_port_changes(self):
+        self.legacy()
+        self.args.ports31 = "42131,42132"
+        self.install()
+        old = p.read_state(self.services)
+        live = {old[k+"_IFACE"]: old[k+"_PORT"] for k in ("AZ", "VPN", "AZ3", "VPN3")}
+        original = live.copy()
+        for key in ("AZ", "VPN"):
+            (self.d / (old[key+"_IFACE"] + ".conf")).write_text(
+                "[Interface]\nListenPort = " + old[key+"_PORT"] + "\n[Peer]\nPublicKey = keep\n")
+        def fixture(service, port):
+            f = self.dest / "clients" / service / (service + "-new-am.conf")
+            f.parent.mkdir(exist_ok=True)
+            f.write_text("[Interface]\nPrivateKey = test\nAddress = 10.0.0.2/32\n[Peer]\n"
+                         f"PublicKey = test\nEndpoint = retained.example.org:{port}\nAllowedIPs = 0.0.0.0/0\n")
+            return f
+        two = fixture("antizapret", old["AZ_PORT"])
+        three = fixture("vpn3", "42132")
+        failure = False
+        def runtime(*a, **kw):
+            if a[:2] == ("awg", "show"):
+                return subprocess.CompletedProcess(a, 0, live[a[2]])
+            if a[:2] == ("awg", "set"):
+                live[a[2]] = a[-1]
+                if failure and a[-1] == "45132":
+                    raise ValueError("bind failed")
+                return subprocess.CompletedProcess(a, 0)
+            return self.run_command(*a, **kw)
+        def change(confirm):
+            # Reject a reserved port, an occupied one and a duplicate.
+            answers = ["51443", "32124", "45131", "", "", "45131", "45132", confirm]
+            with patch.object(p, "run", runtime), patch.object(sys.stdin, "isatty", return_value=True), \
+                    patch("builtins.input", side_effect=answers):
+                p.configure_ports(self.args, self.d, self.dest)
+        before = self.snapshot()
+        change("")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(live, original)
+        failure = True
+        with self.assertRaisesRegex(ValueError, "bind failed"):
+            change("y")
+        self.assertEqual(live, original)
+        self.assertEqual(self.snapshot(), before)
+        failure = False
+        change("да")
+        after = p.read_state(self.services)
+        for key, path, number in (("AZ", two, "45131"), ("VPN3", three, "45132")):
+            iface = old[key+"_IFACE"]
+            self.assertEqual(after[key+"_PORT"], number)
+            self.assertEqual(live[iface], number)
+            self.assertIn("ListenPort = " + number, (self.d / (iface + ".conf")).read_text())
+            self.assertEqual(path.read_bytes(), before[path].replace(old[key+"_PORT"].encode(), number.encode()))
+            uri = path.with_name(path.name[:-len("-am.conf")] + ".vpn").read_text().strip()
+            decoded = runpy.run_path(str(ROOT / "bin/awg-export.py"))["decode_vpn_uri"](uri)
+            self.assertIn("retained.example.org:" + number, decoded["containers"][0]["awg"]["last_config"])
+        self.assertEqual(p.read_state(self.d / "vpn-awg3.env")["PORT"], "45132")
+        self.assertEqual(after["AZ3_PORT"], old["AZ3_PORT"])
+        self.assertEqual(after["VPN_PORT"], old["VPN_PORT"])
+
+    def test_mimic_wire_name(self):
+        import re
+        import ssl
+        host = "mask.example.org"
+        packet = p.gen.mk_tls_client_hello(1380, host)
+        data = b"".join(bytes.fromhex(h) if h else bytes(int(n))
+                        for h, n in re.findall(r"<b 0x([0-9a-f]+)>|<r (\d+)>", packet))
+        self.assertEqual(int.from_bytes(data[3:5], "big"), len(data)-5)
+        seen = []
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.set_servername_callback(lambda sock, name, context: seen.append(name))
+        incoming = ssl.MemoryBIO()
+        incoming.write(data)
+        with self.assertRaises(ssl.SSLError):  # No certificate on this parser.
+            ctx.wrap_bio(incoming, ssl.MemoryBIO(), server_side=True).do_handshake()
+        self.assertEqual(seen, [host])
+        self.assertIn(b"\x04mask\x07example\x03org\x00".hex(), p.gen.mk_dns_query(1380, host))
+        self.assertIn(host.encode().hex(), p.gen.mk_sip(1380, host))
 
     def test_rewrite_failure_rolls_back(self):
         self.legacy()

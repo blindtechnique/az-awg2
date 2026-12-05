@@ -35,6 +35,8 @@
 #   --reconfigure      переспросить параметры заново (генерирует НОВЫЙ профиль
 #                      обфускации → клиентам нужно переимпортировать конфиги;
 #                      порты при этом НЕ меняются)
+#   --ports [--plan]   посмотреть или сменить рабочие UDP-порты с подтверждением
+#   --mimic31          сменить домен клиентской мимикрии 3.1
 #   --endpoints        выбрать адрес выдачи отдельно для 2.0 и 3.1
 #   --endpoint2 HOST / --endpoint31 HOST с --endpoints или --add31
 #                      домен, IPv4 или auto (адрес из AntiZapret)
@@ -98,7 +100,7 @@ if [ ! -f "$SELF_DIR/patches/antizapret-awg-integration.sh" ]; then
 fi
 REPO_DIR="$SELF_DIR"
 for arg in "$@"; do
-    if [ "$arg" = --add31 ] || [ "$arg" = --endpoints ]; then
+    if [ "$arg" = --add31 ] || [ "$arg" = --endpoints ] || [ "$arg" = --ports ] || [ "$arg" = --mimic31 ]; then
         export AWG_REPO_BRANCH="$REPO_BRANCH"
         exec python3 -B "$REPO_DIR/overlay/bin/parallel31.py" "$@"
     fi
@@ -173,7 +175,7 @@ port_busy() {
     busy="$(ss -lunH 2>/dev/null | awk '{print $(NF-1)}' | grep -oE '[0-9]+$' | sort -u || true)"
     case $'\n'"$busy"$'\n' in *$'\n'"$1"$'\n'*) return 0 ;; *) return 1 ;; esac
 }
-valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+valid_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
 
 # ════════════════════════════════════════════════════════════════════════════
 #  ШАГ 1 (опционально): установка базового AntiZapret (перезагружает сервер)
@@ -331,13 +333,12 @@ ask_port() {  # ask_port <подпись> <исключить> → PORT_ANSWER (
         read -rp "    Порт $label (Enter = авто/рандом): " p
         [ -z "$p" ] && { PORT_ANSWER=""; return; }
         valid_port "$p" || { echo "    Некорректный порт (1-65535)"; continue; }
-        [ "$p" = "$excl" ] && { echo "    Совпадает с другим портом AWG"; continue; }
-        if port_reserved "$p"; then
-            read -rp "    ⚠️ Порт $p зарезервирован AntiZapret (WG/OpenVPN/редиректы). Всё равно использовать? [y/N]: " a
-            case "${a:-N}" in y|Y) ;; *) continue ;; esac
-        elif port_busy "$p"; then
-            read -rp "    ⚠️ Порт $p уже слушается на сервере. Всё равно использовать? [y/N]: " a
-            case "${a:-N}" in y|Y) ;; *) continue ;; esac
+        case " $excl ${AZ_PORT_CHOICE:-} ${VPN_PORT_CHOICE:-} ${AZ3_PORT_CHOICE:-} ${VPN3_PORT_CHOICE:-} " in
+            *" $p "*) echo "    Совпадает с другим портом AWG"; continue ;;
+        esac
+        if port_reserved "$p" || port_busy "$p"; then
+            echo "    Порт занят или зарезервирован AntiZapret. Выберите другой."
+            continue
         fi
         PORT_ANSWER="$p"; return
     done
@@ -352,7 +353,7 @@ state_val() {  # state_val <имя ключа> → значение или пу�
 }
 
 collect_choices() {
-    AZ_PORT_CHOICE=""; VPN_PORT_CHOICE=""
+    AZ_PORT_CHOICE=""; VPN_PORT_CHOICE=""; AZ3_PORT_CHOICE=""; VPN3_PORT_CHOICE=""
     if [ -f "$STATE" ] && [ "$RECONFIGURE" != 1 ] && [ -z "$CLI_PRESET" ]; then
         . "$STATE"
         # порты при повторном запуске всегда берутся из services.env (закреплены) —
@@ -366,11 +367,15 @@ collect_choices() {
         # функции и печатал СТАРЫЕ порты: сухой прогон и настоящий расходились.
         if [ -n "$CLI_PORTS" ] || [ -n "$CLI_PORTS3" ]; then
             log "--awg-ports/--awg3-ports не применены: порты закреплены в services.env."
-            log "   Сменить порт: bash install.sh --reconfigure --awg-ports …"
+            log "   Сменить порт: bash install.sh --ports"
             log "   После смены конфиги придётся раздать заново — Endpoint в них старый."
         fi
         log "Использую сохранённые ответы (обфускация ${AWG_PRESET:-medium}/${AWG_TEMPLATE:-default}, бот $([ "${AWG_BOT_INSTALL:-0}" = 1 ] && echo да || echo нет)). Сброс: --reconfigure"
         return
+    fi
+    if [ -f /etc/amnezia/amneziawg/services.env ] && [ -n "$CLI_PORTS$CLI_PORTS3" ]; then
+        log "Для смены действующих портов используйте install.sh --ports"
+        exit 2
     fi
     [ -n "$CLI_PORTS" ] && parse_cli_ports
     [ -n "$CLI_PORTS3" ] && parse_cli_ports3
@@ -486,21 +491,20 @@ collect_choices() {
         read -rp "  Выбор [1]: " dm; case "${dm:-1}" in
             2) read -rp "    Домен для мимикрии, не адрес подключения (напр. yandex.ru): " HOST;; *) HOST="";;
         esac
-        if [ -z "$CLI_PORTS" ]; then
-            echo
-            echo "  UDP-порты AmneziaWG: по умолчанию выбираются РАНДОМНО из свободных"
-            echo "  (рекомендуется: не пересекаются с ванилью и хуже поддаются сканированию)"
-            echo "  и закрепляются навсегда. Можно задать свои."
-            ask_port "antizapret (split-туннель)" ""
-            AZ_PORT_CHOICE="$PORT_ANSWER"
-            ask_port "vpn (полный туннель)" "$AZ_PORT_CHOICE"
-            VPN_PORT_CHOICE="$PORT_ANSWER"
-            # У слоя 3.1 свои интерфейсы и свои порты: спрашиваем их отдельно,
-            # иначе задать их вручную было нельзя вовсе — всегда рандом.
-            if [ "$AWG_VER" != 2 ]; then
-                ask_port "antizapret3 (split, слой 3.1)" "$AZ_PORT_CHOICE"
+        if [ -f /etc/amnezia/amneziawg/services.env ]; then
+            echo "  Действующие порты сохраняются. Для смены используйте пункт 7 или --ports."
+        else
+            echo "  UDP-порты AmneziaWG. Enter подберёт свободный порт."
+            if [ "$AWG_VER" != 3 ] && [ -z "$CLI_PORTS" ]; then
+                ask_port "2.0 AntiZapret (раздельный)" ""
+                AZ_PORT_CHOICE="$PORT_ANSWER"
+                ask_port "2.0 VPN (полный)" "$AZ_PORT_CHOICE"
+                VPN_PORT_CHOICE="$PORT_ANSWER"
+            fi
+            if [ "$AWG_VER" != 2 ] && [ -z "$CLI_PORTS3" ]; then
+                ask_port "3.1 AntiZapret (раздельный)" ""
                 AZ3_PORT_CHOICE="$PORT_ANSWER"
-                ask_port "vpn3 (полный, слой 3.1)" "$AZ3_PORT_CHOICE"
+                ask_port "3.1 VPN (полный)" "$AZ3_PORT_CHOICE"
                 VPN3_PORT_CHOICE="$PORT_ANSWER"
             fi
         fi
@@ -794,8 +798,7 @@ update_layer() {
     AWG_REPO_BRANCH="$REPO_BRANCH" python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --refresh-bot
     if [ -t 0 ]; then configure_endpoints; fi
     echo
-    log "✅ Обновление завершено. Уже созданные клиенты работают как раньше —"
-    log "   переимпортировать конфиги НЕ нужно."
+    log "✅ Обновление завершено. Если меняли адрес, проверьте Endpoint на устройствах."
 }
 
 # ── миграция со старых режимов replace/keep на parallel ──────────────────────
@@ -912,6 +915,8 @@ menu_existing() {
     echo "      сохранят свои настройки  [по умолчанию]"
     echo "   5) Удалить слой полностью (ваниль останется работать)"
     echo "   6) Адрес подключения клиентов 2.0 и 3.1 (домен или IP)"
+    echo "   7) Посмотреть или сменить UDP-порты 2.0 и 3.1"
+    echo "   8) Домен маскировки клиентов 3.1"
     echo "   0) Выход"
     local m b
     read -rp "Выбор [4]: " m
@@ -950,6 +955,8 @@ menu_existing() {
             ;;
         5) remove_layer ;;
         6) configure_endpoints ;;
+        7) python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --ports ;;
+        8) python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --mimic31 ;;
         0) log "Выход" ;;
         *) update_layer ;;
     esac

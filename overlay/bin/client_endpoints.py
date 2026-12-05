@@ -89,10 +89,7 @@ def choose(args, state, slot31, dest, interactive):
         print(f"AWG {version} — " + (value or "адрес из AntiZapret при каждой выдаче"))
         clients = []
         for service in ("antizapret" + suffix, "vpn" + suffix):
-            folder = dest / "clients" / service
-            if folder.is_symlink():
-                raise ValueError(f"Проверьте ссылку {folder}")
-            clients.extend(sorted(folder.glob(service + "-*-am.conf")))
+            clients.extend(client_files(dest, service))
         if not clients:
             continue
         if interactive:
@@ -105,8 +102,15 @@ def choose(args, state, slot31, dest, interactive):
     return fields, rewrites
 
 
-def change_host(data, host):
-    """Change only the host in the single Peer endpoint. Preserve ports, keys and line endings."""
+def client_files(dest, service):
+    folder = dest / "clients" / service
+    if folder.is_symlink():
+        raise ValueError(f"Проверьте ссылку {folder}")
+    return sorted(folder.glob(service + "-*-am.conf"))
+
+
+def change_endpoint(data, host=None, port=None):
+    """Preserve untouched fields, comments and line endings."""
     section = b""
     count = 0
     lines = data.splitlines(keepends=True)
@@ -115,10 +119,12 @@ def change_host(data, host):
             section = line.strip().lower()
         if section != b"[peer]" or not re.match(rb"(?i)^\s*Endpoint\s*=", line):
             continue
-        match = re.fullmatch(rb"(?i)(\s*Endpoint\s*=\s*)(?:\[[^\]]+\]|[^:\s]+)(:\d+[ \t]*(?:#[^\r\n]*)?(?:\r?\n)?)", line)
+        match = re.fullmatch(rb"(?i)(\s*Endpoint\s*=\s*)(\[[^\]]+\]|[^:\s]+):(\d+)([ \t]*(?:#[^\r\n]*)?(?:\r?\n)?)", line)
         if not match:
             raise ValueError("Неверный Endpoint в клиентском конфиге")
-        lines[i] = match[1] + host.encode("ascii") + match[2]
+        address = host.encode("ascii") if host else match[2]
+        number = str(port).encode("ascii") if port else match[3]
+        lines[i] = match[1] + address + b":" + number + match[4]
         count += 1
     if count != 1:
         raise ValueError("Ожидался один Endpoint в секции Peer")
@@ -133,35 +139,40 @@ def apply(rewrites, dest, stack, replace):
             host = validate(result.stdout.strip())
             if not host:
                 raise ValueError("Не удалось определить адрес AntiZapret")
-        python = dest / "venv/bin/python"
-        changed = 0
-        for conf in clients:
-            if conf.is_symlink():
-                raise ValueError(f"Проверьте ссылку {conf}")
-            original = conf.read_bytes()
-            try:
-                updated = change_host(original, host)
-            except ValueError as exc:
-                raise ValueError(f"{conf}: {exc}") from exc
-            if updated == original:
-                continue
-            name = conf.name[:-len("-am.conf")]
-            with tempfile.TemporaryDirectory() as tmp:
-                staged = Path(tmp) / conf.name
-                staged.write_bytes(updated)
-                command = [BIN / "awg-export.py", staged, "--name", name, "--outdir", tmp, "--all"]
-                for interpreter in ([python, sys.executable] if python.is_file() else [sys.executable]):
-                    proc = subprocess.run([interpreter, *command], stdout=subprocess.DEVNULL)
-                    if proc.returncode != 3:
-                        proc.check_returncode()
-                        break
-                for ext in (".vpn", ".png", "-vpn.png"):
-                    source = Path(tmp) / (name + ext)
-                    target = conf.with_name(name + ext)
-                    if source.is_file():
-                        replace(stack, target, source.read_bytes())
-                    elif ext == ".vpn" or target.exists():
-                        raise ValueError(f"Не удалось обновить {target}. Проверьте экспорт и поддержку QR.")
-                replace(stack, conf, updated)
-            changed += 1
+        changed = rewrite_clients(clients, dest, stack, replace, lambda data: change_endpoint(data, host=host))
         print(f"Подготовлено конфигов на VPS для {host} — {changed}. На устройствах адрес сам не изменится.")
+
+
+def rewrite_clients(clients, dest, stack, replace, transform):
+    python = dest / "venv/bin/python"
+    changed = 0
+    for conf in clients:
+        if conf.is_symlink():
+            raise ValueError(f"Проверьте ссылку {conf}")
+        original = conf.read_bytes()
+        try:
+            updated = transform(original)
+        except ValueError as exc:
+            raise ValueError(f"{conf}: {exc}") from exc
+        if updated == original:
+            continue
+        name = conf.name[:-len("-am.conf")]
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / conf.name
+            staged.write_bytes(updated)
+            command = [BIN / "awg-export.py", staged, "--name", name, "--outdir", tmp, "--all"]
+            for interpreter in ([python, sys.executable] if python.is_file() else [sys.executable]):
+                proc = subprocess.run([interpreter, *command], stdout=subprocess.DEVNULL)
+                if proc.returncode != 3:
+                    proc.check_returncode()
+                    break
+            for ext in (".vpn", ".png", "-vpn.png"):
+                source = Path(tmp) / (name + ext)
+                target = conf.with_name(name + ext)
+                if source.is_file():
+                    replace(stack, target, source.read_bytes())
+                elif ext == ".vpn" or target.exists():
+                    raise ValueError(f"Не удалось обновить {target}. Проверьте экспорт и поддержку QR.")
+            replace(stack, conf, updated)
+        changed += 1
+    return changed

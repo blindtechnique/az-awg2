@@ -649,13 +649,13 @@ plan_services() {
         valid_port "$CLI_AZ_PORT" || { err "--az-port: некорректный порт"; exit 2; }
         AZ_PORT="$CLI_AZ_PORT"
     else
-        AZ_PORT="${pinned_az:-$(pick_random_port)}"
+        AZ_PORT="${pinned_az:-$(pick_random_port "$CLI_VPN_PORT" "$CLI_AZ3_PORT" "$CLI_VPN3_PORT")}"
     fi
     if [ -n "$CLI_VPN_PORT" ]; then
         valid_port "$CLI_VPN_PORT" || { err "--vpn-port: некорректный порт"; exit 2; }
         VPN_PORT="$CLI_VPN_PORT"
     else
-        VPN_PORT="${pinned_vpn:-$(pick_random_port "$AZ_PORT")}"
+        VPN_PORT="${pinned_vpn:-$(pick_random_port "$AZ_PORT" "$CLI_AZ3_PORT" "$CLI_VPN3_PORT")}"
     fi
     [ "$AZ_PORT" != "$VPN_PORT" ] || { err "Порты antizapret и vpn совпадают ($AZ_PORT)"; exit 2; }
 
@@ -668,7 +668,7 @@ plan_services() {
     # Порядок важен: явно заданный порт сильнее закреплённого, закреплённый —
     # сильнее случайного. Раньше порты 3.0 всегда были случайными, задать их
     # было нечем.
-    AZ3_PORT="${CLI_AZ3_PORT:-${pinned_az3:-$(pick_random_port "$AZ_PORT" "$VPN_PORT")}}"
+    AZ3_PORT="${CLI_AZ3_PORT:-${pinned_az3:-$(pick_random_port "$AZ_PORT" "$VPN_PORT" "$CLI_VPN3_PORT")}}"
     VPN3_PORT="${CLI_VPN3_PORT:-${pinned_vpn3:-$(pick_random_port "$AZ_PORT" "$VPN_PORT" "$AZ3_PORT")}}"
     if [ -f "$SERVICES" ]; then
         if [ "$AWG_VER" = 2 ] && grep -q '^LAYER31=1$' "$SERVICES"; then
@@ -704,7 +704,7 @@ write_services() {
     mkdir -p "$AWG_DIR"; umask 077
     local preserved=""
     if [ -f "$SERVICES" ]; then
-        preserved="$(grep -E '^(AWG_ENDPOINT(2|3|31)|LAYER31|MTU31|(AZ31|VPN31)_(IFACE|PORT|SUBNET|DNS|SPLIT))=' "$SERVICES" || true)"
+        preserved="$(grep -E '^(AWG_ENDPOINT(2|3|31)|AWG_MIMIC(3|31)_(HOST|I[1-5])|LAYER31|MTU31|(AZ31|VPN31)_(IFACE|PORT|SUBNET|DNS|SPLIT))=' "$SERVICES" || true)"
     fi
     cat > "$SERVICES.new" <<EOF
 # режим интеграции AmneziaWG (читается client-awg.sh и awg-reintegrate.sh)
