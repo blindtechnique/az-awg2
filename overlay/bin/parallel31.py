@@ -374,6 +374,7 @@ def configure_ports(args, etc=ETC, dest=DEST):
             client_endpoints.rewrite_clients(files, dest, stack, replace,
                                              lambda data: client_endpoints.change_endpoint(data, port=new))
         replace(stack, services, merge_state(services.read_text(), fields).encode())
+        refresh_client_tools(dest, stack)
         refresh_bot_code(dest, stack)
         # Switch only after every export succeeded. Undo even a partially failed bind.
         for iface, _, previous, new, _ in changes:
@@ -441,9 +442,9 @@ def configure_mimic(args, etc=ETC, dest=DEST):
         values = client_mimic.packets(profile, meta, host, int(old.get("MTU" + slot) or 1380))
     files = [path for svc in ("antizapret", "vpn")
              for path in client_endpoints.client_files(dest, svc + slot)]
-    regular = [path for path in files if client_testa.MARKER not in path.read_text().splitlines()]
+    regular = [path for path in files if not client_testa.saved_preset(path.read_text().splitlines())]
     if len(regular) != len(files):
-        print(f"Клиенты TestA сохранят свой I1 ({len(files) - len(regular)}).")
+        print(f"Клиенты TestA, TestB и TestC сохранят свой I1 ({len(files) - len(regular)}).")
     files = regular
     update = files and bot_upgrade.yes(f"Обновить также сохранённые файлы 3.1 ({len(files)}), ссылки и QR?")
     print("Прежние клиенты смогут подключаться. Для новой маскировки импортируйте обновлённый файл.")

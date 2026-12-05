@@ -4,8 +4,8 @@
 # интерфейс (awg set + запись в .conf) → рендер клиентского .conf → QR + vpn:// URI.
 #
 # Использование:
-#   client-awg.sh add <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31] [--ttl 2h] [--client-preset default|testa]
-#   TestA меняет только MTU, J и I нового клиента. По умолчанию используется профиль слоя.
+#   client-awg.sh add <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31] [--ttl 2h] [--client-preset default|testa|testb|testc]
+#   TestA, TestB и TestC меняют только MTU, J и I нового клиента. По умолчанию используется профиль слоя.
 #   client-awg.sh del   <name> [antizapret|vpn]    # удалить клиента
 #   client-awg.sh list  [antizapret|vpn]           # список
 #   client-awg.sh regen-all [awg2|awg3|awg31]            # пересоздать конфиги всех
@@ -230,10 +230,10 @@ add_client() {
         note=" · до $(date -d "@$when" '+%Y-%m-%d %H:%M')"
     fi
     resolve_service "$svc"; load_obfuscation
-    if [ "${4:-default}" = testa ]; then
+    if [ "${4:-default}" != default ]; then
         MTU=1280
-        AWG_OBFUSCATION="$(python3 "$(dirname "$STATE_TOOL")/client_testa.py" <<<"$AWG_OBFUSCATION")" \
-            || die "Не удалось подготовить TestA"
+        AWG_OBFUSCATION="$(python3 "$(dirname "$STATE_TOOL")/client_testa.py" "$4" <<<"$AWG_OBFUSCATION")" \
+            || die "Не удалось подготовить $4"
     fi
     # Всё, что создаётся дальше, — секрет: в .conf лежит приватный ключ клиента
     # и preshared-key, и то же самое целиком повторяется в QR-.png и в
@@ -458,11 +458,13 @@ regen_all() {
 import sys, re
 path, block = sys.argv[1], sys.argv[2]
 txt = open(path, encoding="utf-8").read().splitlines()
-testa = "# awg-client-preset = testa" in txt
-if testa:
+preset = None
+if any(line.strip().startswith("# awg-client-preset = ") for line in txt):
     sys.path.insert(0, sys.argv[3])
     import client_testa
-    block = client_testa.render(block)
+    preset = client_testa.saved_preset(txt)
+    if preset:
+        block = client_testa.render(block, preset, saved=txt)
 obf = {"Jc","Jmin","Jmax","S1","S2","S3","S4","H1","H2","H3","H4","I1","I2","I3","I4","I5",
        # ключи 3.0: их тоже вычищаем, иначе после смены профиля в конфиге
        # останется старый header protection и клиент не сойдётся с сервером
@@ -484,9 +486,9 @@ for line in txt:
             out.extend(block.splitlines()); out.append("")
         in_iface=False; out.append(line); continue
     if in_iface and key in obf: continue
-    if testa and in_iface:
+    if preset and in_iface:
         if key == "MTU": continue
-        if line == client_testa.MARKER: out.append("MTU = 1280")
+        if line.strip() == "# awg-client-preset = " + preset: out.append("MTU = 1280")
     if key in obf: continue   # вычистить obf и вне [Interface] (защита от порчи)
     out.append(line)
 open(path,"w",encoding="utf-8").write("\n".join(out)+"\n")
@@ -572,7 +574,7 @@ case "${1:-}" in
         while [ $# -gt 0 ]; do
             case "$1" in
                 --client-preset)
-                    [[ -z "$preset" && "${2:-}" =~ ^(default|testa)$ ]] || die "Укажите один --client-preset default|testa"
+                    [[ -z "$preset" && "${2:-}" =~ ^(default|testa|testb|testc)$ ]] || die "Укажите один --client-preset default|testa|testb|testc"
                     preset="$2"; shift 2 ;;
                 --ttl) [ -n "${2:-}" ] && [ -z "$ttl" ] || die "Укажите один срок --ttl"; ttl="$2"; shift 2 ;;
                 antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31) svc="$1"; shift ;;

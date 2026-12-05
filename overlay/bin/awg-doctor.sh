@@ -313,9 +313,11 @@ check_client_mtu() {  # check_client_mtu <объявленный MTU> <ката�
     for f in "$cldir"/*-am.conf; do
         [ -f "$f" ] || continue
         got="$(sed -n 's/^MTU *= *//p' "$f" 2>/dev/null | head -1 || true)"
-        if grep -Fxq '# awg-client-preset = testa' "$f"; then
+        local preset
+        preset="$(sed -nE 's/^[[:space:]]*# awg-client-preset = test([abc])[[:space:]]*$/\1/p' "$f")"
+        if [ -n "$preset" ]; then
             if [ "$got" != 1280 ]; then
-                warn "$label: TestA $(basename "$f"), ожидался MTU 1280" \
+                warn "$label: Test${preset^^} $(basename "$f"), ожидался MTU 1280" \
                      "выполни awg-client regen-all и заново импортируй профиль"
             fi
             continue

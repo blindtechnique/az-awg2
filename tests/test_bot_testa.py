@@ -18,19 +18,29 @@ os.environ.update(AWG_BOT_TOKEN="123456:AAstub", AWG_BOT_ADMINS="42",
                   AWG_SERVICES_ENV="/nonexistent/testa/services.env")
 import awg_bot as bot
 import client_testa
+import testa_original
 
 
-class TestA(unittest.TestCase):
+class ClientPresets(unittest.TestCase):
     def test_original_packet(self):
-        self.assertEqual(len(client_testa.INITIAL), 1200)
-        self.assertEqual(hashlib.sha256(client_testa.INITIAL).hexdigest(),
+        self.assertEqual(len(testa_original.INITIAL), 1200)
+        self.assertEqual(hashlib.sha256(testa_original.INITIAL).hexdigest(),
                          "06a05662b20250c3deb761ae258fb6ae84948166c6a749c09e3882248aee1222")
+
+    def test_legacy_packet_survives_without_generator(self):
+        original = "I1 = <b 0x" + testa_original.INITIAL.hex() + ">"
+        with patch.object(client_testa, "new_initial", side_effect=AssertionError):
+            block = client_testa.render("Jc = 4", "testa", saved=[original])
+            self.assertIn(original, block.splitlines())
+            with self.assertRaises(ValueError):
+                client_testa.render("", "testa", saved=[])
 
     def test_choices(self):
         for svc in bot.SVC_TITLE:
-            for ttl, preset in (("", "testa"), ("6h", "testa"), ("", "default")):
-                with self.subTest(svc=svc, ttl=ttl, preset=preset):
-                    asyncio.run(self.choose(svc, ttl, preset))
+            for ttl in ("", "6h"):
+                for preset in ("default", "testa", "testb", "testc"):
+                    with self.subTest(svc=svc, ttl=ttl, preset=preset):
+                        asyncio.run(self.choose(svc, ttl, preset))
 
     async def choose(self, svc, ttl, preset):
         msg = SimpleNamespace(chat=SimpleNamespace(id=42), message_id=1, text="phone",
@@ -53,10 +63,52 @@ class TestA(unittest.TestCase):
             cmd = [bot.CLIENT_SH, "add", "phone", svc]
             if ttl:
                 cmd += ["--ttl", ttl]
-            if preset == "testa":
+            if preset != "default":
                 cmd += ["--client-preset", preset]
             run.assert_called_once_with(cmd)
             send.assert_awaited_once_with(42, svc, "phone")
+
+    def test_legacy_and_unknown_callbacks(self):
+        async def check():
+            cb = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=42)), answer=AsyncMock())
+            with patch.object(bot, "primary_version", return_value="3.0"), \
+                    patch.object(bot, "ask_name", new_callable=AsyncMock) as ask:
+                for preset in ("testa", "testb", "testc", "invalid"):
+                    cb.data = f"awgpreset:vpn3::{preset}"
+                    await bot.on_cb(cb, AsyncMock())
+                cb.data = "awgpreset:vpn::invalid"
+                await bot.on_cb(cb, AsyncMock())
+                ask.assert_not_awaited()
+                cb.data = "awgsvc:vpn3"
+                await bot.on_cb(cb, AsyncMock())
+                self.assertEqual(ask.await_args.kwargs["preset"], "default")
+        asyncio.run(check())
+
+    def test_resend_uses_saved_marker(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(bot, "CLIENT_DIR", root), \
+                patch.object(bot.bot, "send_document", new_callable=AsyncMock) as send, \
+                patch.object(bot.bot, "send_message", new_callable=AsyncMock), patch.object(bot, "FSInputFile"):
+            path = Path(root) / "vpn/vpn-phone-am.conf"
+            path.parent.mkdir()
+            for label in ("TestA", "TestB", "TestC", ""):
+                path.write_text("# awg-client-preset = " + label.lower() if label else "[Interface]")
+                asyncio.run(bot.send_awg_files(42, "vpn", "phone"))
+                caption = send.await_args.kwargs["caption"]
+                self.assertEqual([x for x in ("TestA", "TestB", "TestC") if x in caption],
+                                 [label] if label else [])
+
+    def test_packet_shapes(self):
+        import re
+        self.assertEqual(client_testa.PACKETS["testc"], "<r 64>")
+        match = re.fullmatch(r"<r 2><b 0x([0-9a-f]+)><rc 62><b 0x([0-9a-f]+)>",
+                             client_testa.PACKETS["testb"])
+        self.assertIsNotNone(match)
+        packet = b"ID" + bytes.fromhex(match[1]) + b"a" * 62 + bytes.fromhex(match[2])
+        self.assertEqual(len(packet), 128)
+        self.assertEqual(packet[2:13].hex(), "858000010002000000003e")
+        self.assertEqual(packet[75:96], b"\x04cdns\x06icloud\x03com\0\0\1\0\1")
+        for offset in (96, 112):
+            self.assertEqual(packet[offset:offset+12].hex(), "c00c000100010000012c0004")
 
     def test_large_uri(self):
         with tempfile.TemporaryDirectory() as root, patch.object(bot, "CLIENT_DIR", root), \

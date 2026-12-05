@@ -1,12 +1,12 @@
-"""Offline verification of the bundled TestA Initial (aioquic 1.9.2)."""
+"""Offline verification of original and individual TestA Initial packets (aioquic 1.9.2)."""
 import datetime as dt
-import hashlib
 from pathlib import Path
 import sys
 
 from aioquic.buffer import Buffer
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
+from aioquic.quic.crypto import CryptoPair
 from aioquic.quic.events import ProtocolNegotiated
 from aioquic.quic.packet import pull_quic_header, QuicPacketType
 from cryptography import x509
@@ -46,19 +46,45 @@ def accepts(data, config):
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "overlay/bin"))
 import client_testa
+import testa_original
 
 
-def main():
-    data = client_testa.INITIAL
-    header = pull_quic_header(Buffer(data=data))
+def inspect(data, server):
+    buf = Buffer(data=data)
+    header = pull_quic_header(buf)
     if (len(data) != 1200 or header.packet_length != len(data) or header.version != 1
             or header.packet_type != QuicPacketType.INITIAL):
         raise SystemExit("Expected one complete 1200-byte QUIC v1 Initial")
-    server = validator()
     damaged = data[:-1] + bytes([data[-1] ^ 1])
     if not accepts(data, server) or accepts(damaged, server):
         raise SystemExit("QUIC authentication or ALPN h3 check failed")
-    print("QUIC Initial OK, ALPN h3, SHA256", hashlib.sha256(data).hexdigest())
+
+    crypto = CryptoPair()
+    crypto.setup_initial(cid=header.destination_cid, is_client=False, version=1)
+    _, payload, pn = crypto.decrypt_packet(data, buf.tell(), 0)
+    if pn != 0 or not payload.startswith(bytes.fromhex("060040eb010000e70303")):
+        raise SystemExit("Unexpected packet number or ClientHello layout")
+    key_at = payload.index(bytes.fromhex("003300260024001d0020")) + 10
+    random, share = payload[10:42], payload[key_at:key_at+32]
+    if payload.count(header.source_cid) != 1:
+        raise SystemExit("Wrong initial_source_connection_id")
+    template = payload.replace(header.source_cid, bytes(8)).replace(random, bytes(32)).replace(share, bytes(32))
+    return template, (header.destination_cid, header.source_cid, random, share)
+
+
+def main():
+    server = validator()
+    template, fields = inspect(testa_original.INITIAL, server)
+    seen = [{field} for field in fields]
+    for _ in range(32):
+        current, fields = inspect(client_testa.new_initial(), server)
+        if current != template:
+            raise SystemExit("TestA TLS or transport parameters changed")
+        for values, field in zip(seen, fields):
+            if field in values:
+                raise SystemExit("Repeated connection ID, TLS random or X25519 share")
+            values.add(field)
+    print("Legacy and 32 individual QUIC v1 Initial packets verified, ALPN h3")
 
 
 if __name__ == "__main__":

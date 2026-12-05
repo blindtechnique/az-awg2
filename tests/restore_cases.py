@@ -94,6 +94,36 @@ esac''')
     def restore(self, *args, **kw):
         return self.call("awg-backup.sh", "restore", self.file, *args, **kw)
 
+    def test_preset_archive_roundtrip_and_regeneration(self):
+        shutil.copyfile(BIN / "client_testa.py", self.d / "client_testa.py")
+        shutil.copyfile(BIN / "awg-export.py", self.d / "awg-export.py")
+        old = self.profile.read_bytes()
+        for preset in ("testa", "testb", "testc"):
+            self.call(CLI, "add", preset, self.svc, "--client-preset", preset, "--ttl", "6h")
+        self.assertEqual(self.profile.read_bytes(), old)
+        # Simulate a client issued by the original TestA release.
+        import testa_original
+        self.call(CLI, "add", "legacy", self.svc, "--client-preset", "testa")
+        legacy = self.profile.with_name(self.svc + "-legacy-am.conf")
+        lines = legacy.read_text().splitlines()
+        original = "I1 = <b 0x" + testa_original.INITIAL.hex() + ">"
+        legacy.write_text("\n".join(original if line.startswith("I1 =") else line for line in lines) + "\n")
+        self.call(CLI, "regen-all")
+        self.assertIn(original, legacy.read_text())
+        self.call("awg-backup.sh", "backup", self.file)
+        saved = {p: p.read_bytes() for p in self.profile.parent.iterdir() if p.is_file()}
+        deadlines = self.ledger.read_bytes()
+        for path in saved:
+            path.unlink()
+        self.restore("--accept-clients")
+        self.assertEqual(self.ledger.read_bytes(), deadlines)
+        for path, data in saved.items():
+            self.assertEqual(path.read_bytes(), data)
+        self.call(CLI, "regen-all")
+        for path, data in saved.items():
+            if path.suffix == ".conf" and path != self.profile:
+                self.assertEqual(path.read_bytes(), data)
+
     def test_timer_retry_and_lock(self):
         original = self.conf.read_bytes()
         for ttl in ("", "typo", "0s", "1+1h"):

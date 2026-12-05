@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'overlay' / 'obfusc
 import awg3_obfuscate as gen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'overlay' / 'bin'))
+import client_testa
 uapi = importlib.import_module('awg3-uapi')
 
 
@@ -21,7 +22,32 @@ def request(peer, op, **kwargs):
     return peer.stdout.readline().strip()
 
 
-def check(server, client, preset, trailers=None, cookies=None, *, prefix="probe", ready=None, v2=False, change=False):
+def check_initial(exe, name):
+    """Inspect the first datagram emitted by the engine, before the handshake."""
+    packet = client_testa.render("", name).split("I1 = ")[1]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(4)
+        with subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as peer:
+            try:
+                peer.stdout.readline()
+                config = (f"jc=0\ni1={packet}\npublic_key={os.urandom(32).hex()}\n"
+                          f"endpoint=127.0.0.1:{sock.getsockname()[1]}\nallowed_ip=10.0.0.2/32\n")
+                assert request(peer, 'set', Config=config) == 'ok'
+                assert request(peer, 'send', Src=1, Dst=2, Size=80) == 'ok'
+                data = sock.recv(4096)
+                assert len(data) == {"testa": 1200, "testb": 128, "testc": 64}[name]
+                if name == "testa":
+                    assert data == bytes.fromhex(packet[5:-1])
+                if name == "testb":
+                    assert data[2:13] == bytes.fromhex("858000010002000000003e")
+                    assert data[13:75].isalnum()
+                    assert data[75:].hex() == packet.split("<b 0x")[-1][:-1]
+            finally:
+                peer.kill()
+
+
+def check(server, client, preset, trailers=None, cookies=None, *, prefix="probe", ready=None, v2=False, change=False, client_preset=None):
     print(Path(client).name, preset, trailers, cookies, flush=True)
     params = gen.generate(preset=preset, random_trailers=trailers, disable_cookies=cookies)
     if v2:
@@ -46,6 +72,11 @@ def check(server, client, preset, trailers=None, cookies=None, *, prefix="probe"
             if change and i:
                 # Client-only signature packets differ from the server profile.
                 params = dict(params, I2=gen.mk_tls_client_hello(1380, "new.example.org"))
+            if i and client_preset:
+                block = client_testa.render(gen.to_interface_block(params), client_preset)
+                internal = {k: v for k, v in params.items() if k.startswith("_")}
+                params = dict(line.split(" = ", 1) for line in block.splitlines())
+                params.update(internal)
             profile = gen.to_uapi(params)
             if tools:
                 iface = f'{prefix}{i}'
@@ -118,6 +149,13 @@ if __name__ == '__main__':
     for old in (legacy, august, current):
         for preset in ('medium', 'router'):
             check(current, old, preset)
+    for name in client_testa.PRESETS:
+        print("Client preset", name, flush=True)
+        for old in (legacy, august, current):
+            check_initial(old, name)
+        check(current, legacy, 'router', v2=True, client_preset=name)
+        check(current, august, 'medium', 'on', 'on', client_preset=name)
+        check(current, current, 'medium', 'on', 'on', client_preset=name)
     for rt in ('off', 'on'):
         for dc in ('off', 'on'):
             check(current, current, 'medium', rt, dc)

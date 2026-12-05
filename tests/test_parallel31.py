@@ -377,10 +377,15 @@ esac''',
             self.assertEqual(saved["config"], conf.read_text())
             if service.startswith("antizapret"):
                 self.assertEqual(saved["allowed_ips"].count("10.29.8.1/32"), 1)
-            if "testa" in options:
+            if "--client-preset" in options:
+                preset = options[options.index("--client-preset") + 1]
+                self.assertIn("# awg-client-preset = " + preset, conf.read_text().splitlines())
                 self.assertEqual((saved["mtu"], saved["Jc"], saved["Jmin"], saved["Jmax"]),
                                  ("1280", "0", "16", "120"))
-                self.assertEqual(saved["I1"], "<b 0x" + p.client_testa.INITIAL.hex() + ">")
+                if preset == "testa":
+                    self.assertRegex(saved["I1"], r"^<b 0x[0-9a-f]{2400}>$")
+                else:
+                    self.assertEqual(saved["I1"], p.client_testa.PACKETS[preset])
                 self.assertFalse(set(saved).intersection({"I2", "I3", "I4", "I5"}))
                 if service.endswith("3"):
                     self.assertEqual(saved["RandomTrailers"], "on")
@@ -450,13 +455,17 @@ esac''',
                                                 + ("3" if svc.endswith("3") else "") + "_IFACE"]
             config = self.d / (iface + ".conf")
             previous = config.read_bytes()
-            file = issue(svc, "mobile", host, "--client-preset", "testa", "--ttl", "1h")
-            marked[file] = file.read_bytes()
+            for preset, name in (("testa", "mobile"), ("testb", "dnsphone"), ("testc", "randomphone")):
+                file = issue(svc, name, host, "--client-preset", preset, "--ttl", "1h")
+                marked[file] = file.read_bytes()
             self.assertTrue(config.read_bytes().startswith(previous + b"\n[Peer]"))
             self.assertNotIn(b"I1 =", config.read_bytes()[len(previous):])
         self.assertEqual(three.read_bytes(), regular)
         self.assertEqual(server.read_bytes(), original)
         self.assertEqual((self.d / "obfuscation.env").read_text(), "AWG_Jc=4\n")
+        initials = [next(line for line in data.splitlines() if line.startswith(b"I1 ="))
+                    for data in marked.values() if b"awg-client-preset = testa" in data]
+        self.assertEqual(len(set(initials)), 4)
         self.assertEqual((self.dest / "expiry.tsv").read_text().count("mobile\t"), 4)
         bad = subprocess.run(["bash", client, "add", "bad", "vpn", "--client-preset", "typo"],
                              cwd=self.d, env=env, capture_output=True)
@@ -645,16 +654,21 @@ esac''',
         (self.d / "server_host").write_text("example.org\n")
         for svc, iface, _, _ in p.TARGETS:
             self.assertIn("random_trailers=1", (self.d / (iface + ".v3")).read_text())
-            shell(client, "add", "new", svc, "--client-preset", "testa")
+            for preset in p.client_testa.PRESETS:
+                shell(client, "add", preset, svc, "--client-preset", preset)
         shell(ROOT / "bin/awg-obfuscation.sh", "--v31", "--regenerate", "--preset", "high", "--apply")
         shell(client, "regen-all", "awg31")
         clients = [path for path in self.d.rglob("*-am.conf") if path not in old]
-        self.assertEqual(len(clients), len(p.TARGETS))
+        self.assertEqual(len(clients), len(p.TARGETS) * 3)
         for cfg in clients:
             self.assertTrue(cfg.with_name(cfg.name.replace("-am.conf", ".vpn")).is_file())
             self.assertIn("Endpoint = separate.example.org:", cfg.read_text())
-            self.assertIn(p.client_testa.MARKER, cfg.read_text())
-            self.assertIn("I1 = <b 0x" + p.client_testa.INITIAL.hex() + ">", cfg.read_text())
+            preset = cfg.name.split("-")[1]
+            self.assertEqual(p.client_testa.saved_preset(cfg.read_text().splitlines()), preset)
+            if preset == "testa":
+                self.assertRegex(cfg.read_text(), r"I1 = <b 0x[0-9a-f]{2400}>")
+            else:
+                self.assertIn("I1 = " + p.client_testa.PACKETS[preset], cfg.read_text())
             self.assertNotIn("AWG_ENDPOINT3", p.read_state(self.services))
             self.assertIn("RandomTrailers = on", cfg.read_text())
             self.assertIn("DisableCookies = on", cfg.read_text())

@@ -542,6 +542,10 @@ for rel in json.load(sys.stdin):
 # ── 2. overlay ───────────────────────────────────────────────────────────────
 deploy_overlay() {
     log "Развёртывание overlay в $DEST"
+    if ! python3 -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' 2>/dev/null; then
+        apt-get install -y python3-cryptography || return 1
+        python3 -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' || return 1
+    fi
     mkdir -p "$DEST"
     python3 "$OVERLAY/bin/awg_state.py" protect "$DEST" || return 1
     # Права на УЖЕ выданные конфиги. До этой версии клиентские профили

@@ -66,5 +66,12 @@ jobs:
           unshare -Urm --map-root-user true && echo "unshare доступен" \
             || echo "unshare ВСЁ ЕЩЁ недоступен — наборы скажут об этом аннотацией"
 
+      - name: Проверить QUIC Initial старого и новых TestA
+        run: |
+          sudo apt-get install -y python3-cryptography python3-venv
+          python3 -m venv "$RUNNER_TEMP/testa"
+          "$RUNNER_TEMP/testa/bin/pip" install 'aioquic==1.9.2'
+          "$RUNNER_TEMP/testa/bin/python" tests/testa_quic.py
+
       - name: Приёмка
         run: bash tests/run.sh
