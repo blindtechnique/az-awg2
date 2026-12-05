@@ -43,7 +43,7 @@ class Independent(unittest.TestCase):
         self.bindir = self.d / "bin"
         self.bindir.mkdir()
         go = self.d / "amneziawg-go"
-        go.write_text("#!/bin/sh\nexit 0\n")
+        go.write_text("#!/bin/sh\necho v3.1.20261116\n")
         go.chmod(0o700)
         (self.d / "knot").write_text("view:addr('10.29.8.0/24')\nview:addr('10.28.8.0/24')\n")
         ctl = self.d / "systemctl"
@@ -54,6 +54,9 @@ class Independent(unittest.TestCase):
         env = patch.dict(os.environ, PATH=str(self.d) + ":" + os.environ["PATH"])
         env.start()
         self.addCleanup(env.stop)
+        self.engine = patch.object(p, "stage_engine")
+        self.engine.start()
+        self.addCleanup(self.engine.stop)
         self.fail = False
         stub = patch.object(p, "run", self.run_command)
         stub.start()
@@ -177,10 +180,25 @@ class Independent(unittest.TestCase):
         self.install()
         self.assertEqual(after, self.snapshot())
 
+    def test_engine_swap_rollback(self):
+        from contextlib import ExitStack
+        self.engine.stop()
+        target = self.bindir / "amneziawg-go"
+        target.write_bytes(b"old")
+        def build(args, **kw):
+            self.assertIn("--prepare-go31", args)
+            Path(kw["env"]["AWG_STAGE_ENGINE"]).write_bytes(b"new")
+        with patch.object(subprocess, "run", side_effect=build):
+            with ExitStack() as rollback:
+                p.stage_engine(rollback, self.bindir)
+                self.assertEqual(target.read_bytes(), b"new")
+            self.assertEqual(target.read_bytes(), b"old")
+
     def test_inline_bot_and_missing_engine(self):
         self.legacy(inline=True)
         self.bot_active = False
         (self.d / "amneziawg-go").unlink()
+        self.engine.stop()
         real = subprocess.run
         prepared = []
         def invoke(args, **kw):
@@ -218,7 +236,7 @@ class Independent(unittest.TestCase):
         repo = self.d / "repo"
         shutil.copytree(ROOT, repo / "overlay", ignore=shutil.ignore_patterns("__pycache__"))
         (repo / "patches").mkdir()
-        (repo / "patches/antizapret-awg-integration.sh").write_text("exit 93\n")
+        (repo / "patches/antizapret-awg-integration.sh").write_text('[[ "$1" == --prepare-go31 && -n "$AWG_STAGE_ENGINE" ]] || exit 93\n')
         (repo / "bot").mkdir()
         shutil.copy(ROOT.parent / "bot/awg_bot.py", repo / "bot")
         (self.d / "up.sh").touch()
@@ -329,6 +347,7 @@ esac''',
         setup = self.d / "setup"
         setup.write_text("WIREGUARD_HOST=base.example.org\n")
         client = self.dest / "client"
+        (client.parent / "awg_state.py").write_bytes((ROOT / "bin/awg_state.py").read_bytes())
         client.write_text((ROOT / "bin/client-awg.sh").read_text()
                           .replace("/root/antizapret/setup", str(setup))
                           .replace("/etc/amnezia/amneziawg", str(self.d)).replace(str(p.DEST), str(self.dest)))
@@ -568,6 +587,7 @@ esac''',
         for action in ("--reapply", "--regenerate"):
             shell(ROOT / "bin/awg-obfuscation.sh", "--v31", action)
         client = self.dest / "client"
+        (client.parent / "awg_state.py").write_bytes((ROOT / "bin/awg_state.py").read_bytes())
         client.write_text((ROOT / "bin/client-awg.sh").read_text().replace(
             "/etc/amnezia/amneziawg", str(self.d)).replace(str(p.DEST), str(self.dest)))
         (self.d / "server_host").write_text("example.org\n")

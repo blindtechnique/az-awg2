@@ -246,6 +246,95 @@ rebuild_kmod() {
     modprobe amneziawg 2>/dev/null
 }
 
+kernel_flavour() {
+    # Ubuntu 6.8.0-90-generic, Debian 6.12.57+deb13-cloud-amd64.
+    printf '%s\n' "$1" | sed -E 's/^[^-]+-([0-9]+-)?//'
+}
+
+header_packages() {
+    local os="$1" kernel="$2" flavour arch
+    flavour="$(kernel_flavour "$kernel")"
+    local packages
+    packages="$(dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Depends}\n' 'linux-image-*' 2>/dev/null \
+        | awk -v suffix="-$flavour" '
+            $1=="ii" && $2 ~ /^linux-image-[a-z]/ {
+                for (i=3; i<=NF; i++) {
+                    dep=$i; sub(/,$/,"",dep)
+                    if (dep ~ /^linux-image-(unsigned-)?[0-9]/ && substr(dep,length(dep)-length(suffix)+1)==suffix) {
+                        sub(/^linux-image-/,"linux-headers-",$2); print $2; break
+                    }
+                }
+            }' | sort -u || true)"
+    if [ -n "$packages" ]; then
+        printf '%s\n' "$packages"
+    elif [ "$os" = ubuntu ]; then
+        printf 'linux-headers-%s\n' "$flavour"
+    else
+        arch="$(dpkg --print-architecture)"
+        case "$kernel" in
+            *-cloud-"$arch") echo "linux-headers-cloud-$arch" ;;
+            *-rt-"$arch") echo "linux-headers-rt-$arch" ;;
+            *-"$arch") echo "linux-headers-$arch" ;;
+            *) return 1 ;;
+        esac
+    fi
+}
+
+ensure_headers() {
+    local os="$1" kernel meta packages
+    kernel="$(uname -r)"
+    if [ ! -f "/lib/modules/$kernel/build/Makefile" ]; then
+        apt-get install -y "linux-headers-$kernel" || {
+            err "Не установлены заголовки работающего ядра $kernel"
+            kernel_warning=1
+        }
+    fi
+    packages="$(header_packages "$os" "$kernel")" || packages=""
+    if [ -z "$packages" ]; then
+        err "Не определена линия заголовков для $kernel. Проверь DKMS до перезагрузки."
+        kernel_warning=1
+        return
+    fi
+    while read -r meta; do
+        if [ "$(dpkg-query -W -f='${db:Status-Status}' "$meta" 2>/dev/null || true)" != installed ]; then
+            apt-get install -y "$meta" || {
+                err "Не установлен $meta. При смене ядра модуль может не собраться."
+                kernel_warning=1
+            }
+        fi
+    done <<< "$packages"
+}
+
+check_next_kernel() {
+    local running image next
+    running="$(uname -r)"
+    for image in /boot/vmlinuz-*; do
+        [ -f "$image" ] || continue
+        next="${image#/boot/vmlinuz-}"
+        [ "$(kernel_flavour "$next")" = "$(kernel_flavour "$running")" ] || continue
+        dpkg --compare-versions "$next" gt "$running" || continue
+        if [ ! -f "/lib/modules/$next/build/Makefile" ]; then
+            apt-get install -y "linux-headers-$next" || err "Не установлены заголовки $next"
+        fi
+        if [ ! -f "/lib/modules/$next/build/Makefile" ] || ! modinfo -k "$next" amneziawg >/dev/null 2>&1; then
+            err "Не перезагружай сервер в $next до проверки заголовков и сборки amneziawg (dkms status)."
+            kernel_warning=1
+        fi
+    done
+}
+
+kernel_warning=0
+audit_kernel() {
+    local os_id
+    os_id="$(. /etc/os-release; echo "${ID:-ubuntu}")"
+    export NEEDRESTART_MODE=l
+    ensure_headers "$os_id"
+    check_next_kernel
+    if [ "$kernel_warning" = 1 ]; then
+        err "Перед перезагрузкой проверьте dkms status и заголовки нового ядра."
+    fi
+}
+
 install_awg() {
     if command -v awg >/dev/null 2>&1 && modinfo amneziawg >/dev/null 2>&1; then
         log "amneziawg уже установлен"; return
@@ -257,31 +346,7 @@ install_awg() {
     apt-get install -y ca-certificates curl gnupg2 dkms build-essential \
         python3-pip python3-venv || true
     # kernel headers: имена различаются (Debian cloud vs обычные ядра)
-    apt-get install -y "linux-headers-$(uname -r)" 2>/dev/null \
-        || apt-get install -y linux-headers-amd64 2>/dev/null \
-        || apt-get install -y linux-headers-cloud-amd64 2>/dev/null \
-        || err "kernel headers не установились — DKMS-сборка может провалиться"
-    # А теперь МЕТАПАКЕТ, отдельной командой и обязательно.
-    #
-    # Версионный пакет выше закрывает только сегодняшнюю сборку. DKMS
-    # пересобирает модуль при установке КАЖДОГО нового ядра — но лишь там, где
-    # для этого ядра есть заголовки. Без метапакета их не будет: ядро приедет с
-    # обновлением, заголовки — нет, DKMS промолчит, и на ближайшей перезагрузке
-    # слой ляжет ЦЕЛИКОМ, потому что 2.0 — это kernel-модуль.
-    #
-    # Имя метапакета в цепочке ниже уже встречалось (linux-headers-amd64), но
-    # ТОЛЬКО в хвосте `||`, то есть как замена версионному, если тот не нашёлся.
-    # На Ubuntu версионный находится всегда — значит метапакет не ставился
-    # никогда, и выглядело это как будто ставился.
-    #
-    # Измерено на боевом сервере: модуль собран для 6.8.0-146, 6.8.0-147 и
-    # 7.0.0-28, загружено 7.0.0-38, `modinfo amneziawg` его не находит, оба
-    # юнита слоя failed, 62 клиента без связи. Ваниль при этом работает — ей
-    # нужен штатный wireguard, а не наш модуль, поэтому беда выглядит как
-    # «сломался только AmneziaWG» и ищется долго.
-    apt-get install -y linux-headers-generic 2>/dev/null \
-        || apt-get install -y linux-headers-amd64 2>/dev/null \
-        || err "метапакет заголовков не установился: при обновлении ядра DKMS не пересоберёт модуль, и слой ляжет после перезагрузки"
+    ensure_headers "$os_id"
 
     if [ "$os_id" = "ubuntu" ]; then
         log "Установка amneziawg (Ubuntu PPA + DKMS)…"
@@ -378,20 +443,14 @@ EOF
 # на userspace-демоне, который приходится собирать из исходников: пакетов нет.
 # Слою 2.0 это никак не мешает — он остаётся на модуле.
 install_awg3() {
-    # Раньше здесь стояла проверка «бинарник на месте — выходим», без сверки
-    # версии. Из-за неё пин AWG_GO_REF не действовал ни на одном установленном
-    # сервере: awg-upstream-check сообщал о новой версии, обновление молча
-    # ничего не делало, и уведомление приходило снова. Сверяем ревизию
-    # исходников — она надёжнее строки версии и уже так используется в
-    # overlay/bin/awg-upstream-check.sh.
-    if command -v amneziawg-go >/dev/null 2>&1 && command -v awg >/dev/null 2>&1; then
-        local cur
-        cur="$(git -C "$SRC/amneziawg-go" describe --tags --exact-match 2>/dev/null || true)"
-        if [ "$cur" = "$AWG_GO_REF" ]; then
+    # Проверяем запущенный по PATH бинарник. Локальный checkout может быть новее.
+    local cur=""
+    if command -v amneziawg-go >/dev/null 2>&1; then
+        cur="$(amneziawg-go --version 2>&1 | grep -oE 'v[0-9][0-9.]*' | head -1 || true)"
+        if [ "$cur" = "$AWG_GO_REF" ] && command -v awg >/dev/null; then
             log "amneziawg-go $cur — актуален"
             return 0
         fi
-        log "amneziawg-go ${cur:-неизвестной версии} → $AWG_GO_REF: пересборка…"
     fi
     export DEBIAN_FRONTEND=noninteractive GOFLAGS=-buildvcs=false
     apt-get install -y -qq build-essential git make curl ca-certificates >/dev/null
@@ -404,6 +463,16 @@ install_awg3() {
     cd "$SRC/amneziawg-go"; git fetch -q --all --tags; git checkout -q "$AWG_GO_REF"
     log "Сборка amneziawg-go $AWG_GO_REF (userspace-датапас для 3.0)…"
     make >/dev/null
+    if [[ "$AWG_GO_REF" == v* ]] && ! "$SRC/amneziawg-go/amneziawg-go" --version |
+        awk -v ref="$AWG_GO_REF" 'NR==1 {ok=($2==ref)} END {exit !ok}'; then
+        err "Собранный движок не соответствует $AWG_GO_REF"
+        return 1
+    fi
+    if [ "${PREPARE_GO31:-0}" = 1 ] && [ -n "${AWG_STAGE_ENGINE:-}" ]; then
+        install -m0755 "$SRC/amneziawg-go/amneziawg-go" "$AWG_STAGE_ENGINE"
+        "$AWG_STAGE_ENGINE" --version >/dev/null
+        return
+    fi
     local dest=/usr/local/bin/amneziawg-go stage
     stage="$(mktemp -d /usr/local/bin/.awg-go.XXXXXXXX)"
     install -m0755 "$SRC/amneziawg-go/amneziawg-go" "$stage/new"
@@ -474,6 +543,7 @@ for rel in json.load(sys.stdin):
 deploy_overlay() {
     log "Развёртывание overlay в $DEST"
     mkdir -p "$DEST"
+    python3 "$OVERLAY/bin/awg_state.py" protect "$DEST" || return 1
     # Права на УЖЕ выданные конфиги. До этой версии клиентские профили
     # создавались без umask — 0644 в каталоге 0755, — и приватные ключи всех
     # клиентов читал любой локальный пользователь. Новые файлы закрыты в
@@ -490,7 +560,7 @@ deploy_overlay() {
        "$OVERLAY/bin/awg-export.py" "$OVERLAY/bin/client-awg.sh" \
        "$OVERLAY/bin/awg-backup.sh" "$OVERLAY/bin/awg-reintegrate.sh" \
        "$OVERLAY/bin/awg-knot-view.sh" "$OVERLAY/bin/az_setup_runner.py" \
-       "$OVERLAY/bin/awg_stats.py" \
+       "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" \
        "$OVERLAY/bin/awg3-datapath.sh" "$OVERLAY/bin/awg3-uapi.py" \
        "$OVERLAY/obfuscation/awg3_obfuscate.py" \
        "$OVERLAY/bin/awg-doctor.sh" "$OVERLAY/bin/awg-selftest.py" \
@@ -1269,10 +1339,10 @@ main() {
         [ "$PLAN" = 0 ] || return 0
         # Отдельный путь со старого AWG2. Не запускаем DKMS, генерацию
         # профилей, reintegrate и перезапуск существующих интерфейсов.
-        command -v amneziawg-go >/dev/null && return 0
+
         umask 022
         export NEEDRESTART_MODE=l
-        if ! command -v make >/dev/null || ! command -v gcc >/dev/null; then
+        if ! command -v amneziawg-go >/dev/null && { ! command -v make >/dev/null || ! command -v gcc >/dev/null; }; then
             apt-get update -qq
         fi
         install_awg3
@@ -1327,6 +1397,7 @@ main() {
         else
             install_awg
         fi
+        if ! grep -Eq "^LAYER2=['\"]?0" "$SERVICES"; then audit_kernel; fi
         deploy_overlay
         # Датапас слоя 3.0 раньше не обновлялся ВООБЩЕ: install_awg3 отсюда не
         # вызывался, а на полном прогоне выходил по «бинарник есть». В сумме два
@@ -1383,6 +1454,7 @@ main() {
         2|both) install_awg ;;
         3)      apt-get install -y -qq amneziawg-tools >/dev/null 2>&1 || install_awg ;;
     esac
+    case "$AWG_VER" in 2|both) audit_kernel ;; esac
     case "$AWG_VER" in 3|both) install_awg3 ;; esac
     deploy_overlay
     plan_services

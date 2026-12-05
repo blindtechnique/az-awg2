@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "obfuscation"))
 import awg3_obfuscate as gen
 import bot_upgrade
+from awg_state import protect
 import client_endpoints
 import client_mimic
 
@@ -145,10 +146,14 @@ def allocate(old, requested, layers, interactive=False):
 
 
 def deploy(stack, dest):
+    for name in ("clients", "bot.env", "install-state.env", "expiry.tsv"):
+        path = dest / name
+        if path.exists() or path.is_symlink():
+            protect(path)
     # Only management code. No package installation, kernel reload, global timers
     # or replacement of the running Go executable.
     names = [
-        "awg-backup.sh",
+        "awg_archive.py", "awg_state.py", "awg-backup.sh",
         "awg-doctor.sh",
         "awg-export.py",
         "awg-obfuscation.sh",
@@ -173,17 +178,25 @@ def deploy(stack, dest):
 
 
 def branch_name():
-    branch = os.environ.get("AWG_REPO_BRANCH") or "beta"
+    branch = os.environ.get("AWG_REPO_BRANCH") or "main"
     if not re.fullmatch(r"[A-Za-z0-9_./-]+", branch):
         raise ValueError("Недопустимое имя ветки")
     return branch
 
 
-def prepare_runtime(stack, dest, units, bindir):
-    if not shutil.which("amneziawg-go"):
-        print("Собираю amneziawg-go для 3.1. Модуль AWG2 останется загруженным.", flush=True)
+def stage_engine(stack, bindir):
+    with tempfile.TemporaryDirectory() as tmp:
+        candidate = Path(tmp) / "engine"
         subprocess.run(["bash", ROOT.parent / "patches/antizapret-awg-integration.sh",
-                        "--prepare-go31"], check=True, env=dict(os.environ, NEEDRESTART_MODE="l"))
+                        "--prepare-go31"], check=True,
+                       env=dict(os.environ, NEEDRESTART_MODE="l", AWG_STAGE_ENGINE=str(candidate)))
+        if candidate.exists():
+            replace(stack, bindir / "amneziawg-go", candidate.read_bytes(), 0o755)
+
+
+def prepare_runtime(stack, dest, units, bindir):
+    # Keep running processes intact. Roll back the binary if either new unit fails.
+    stage_engine(stack, bindir)
     template = units / "awg3@.service"
     if not template.exists():
         stack.callback(run, "systemctl", "daemon-reload")
@@ -369,8 +382,12 @@ def refresh_bot_code(dest, stack):
 
 
 def refresh_client_tools(dest, stack):
+    for name in ("clients", "bot.env", "install-state.env", "expiry.tsv"):
+        path = dest / name
+        if path.exists() or path.is_symlink():
+            protect(path)
     # A VPS upgrading from main may still have a client generator that ignores overrides.
-    for name in ("client-awg.sh", "awg-export.py", "awg-backup.sh", "awg-doctor.sh",
+    for name in ("client-awg.sh", "awg-export.py", "awg_archive.py", "awg_state.py", "awg-backup.sh", "awg-doctor.sh",
                  "awg-doctor-deep.py", "awg3-uapi.py"):
         source = ROOT / "bin" / name
         target = dest / name

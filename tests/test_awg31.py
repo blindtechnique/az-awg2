@@ -104,6 +104,7 @@ class Profiles(unittest.TestCase):
         self.assertEqual(wire.read_text(), "random_trailers=1\ndisable_cookies=0\n")
         self.assertIn("PublicKey = existing", (self.d / "az-test.conf").read_text())
         self.assertNotIn("RandomTrailers", (self.d / "az-test.conf").read_text())
+        shutil.copy(BIN / "awg_state.py", self.d)
         script = (BIN / "client-awg.sh").read_text().replace(
             'AWG_DIR="/etc/amnezia/amneziawg"', 'AWG_DIR="$PWD"').replace(
             'CLIENT_DIR="/opt/antizapret-awg/clients"', 'CLIENT_DIR="$PWD/clients"')

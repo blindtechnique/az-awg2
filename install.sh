@@ -10,10 +10,10 @@
 #
 # Использование:
 #   1) если AntiZapret ещё НЕ установлен — сначала поставь базу (она перезагрузит сервер):
-#        bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --install-base
+#        AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --install-base
 #      …сервер перезагрузится…
 #   2) затем поставь слой AmneziaWG:
-#        bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh)
+#        AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh)
 #
 # Флаги слоя AmneziaWG:
 #   --awg31                     новый слой awg3 с RandomTrailers и DisableCookies
@@ -64,7 +64,22 @@ set -euo pipefail
 REPO_URL="https://github.com/blindtechnique/az-awg2"
 # ветка beta: слой AmneziaWG 3.1, awg-doctor, самотест, шифрование бэкапа.
 # Переключиться на стабильную: AWG_REPO_BRANCH=main bash install.sh
-REPO_BRANCH="${AWG_REPO_BRANCH:-beta}"
+# An explicit channel wins. Keep the installed channel on subsequent updates.
+REPO_BRANCH="${AWG_REPO_BRANCH:-}"
+# Direct execution from a local checkout should follow that checkout.
+if [[ -z "$REPO_BRANCH" && -f "${BASH_SOURCE[0]:-}" ]]; then
+    checkout="$(dirname "${BASH_SOURCE[0]}")"
+    if [[ -e "$checkout/.git" ]]; then
+        REPO_BRANCH="$(git -C "$checkout" branch --show-current 2>/dev/null || true)"
+    fi
+fi
+if [[ -z "$REPO_BRANCH" && -s /opt/antizapret-awg/.layer-branch ]]; then
+    REPO_BRANCH="$(cat /opt/antizapret-awg/.layer-branch)"
+fi
+REPO_BRANCH="${REPO_BRANCH:-main}"
+[[ "$REPO_BRANCH" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]*$ ]] || exit 2
+export AWG_REPO_BRANCH="$REPO_BRANCH"
+echo "Канал установки: $REPO_BRANCH" >&2
 UPSTREAM_REPO="https://github.com/GubernievS/AntiZapret-VPN.git"
 DEST="/opt/antizapret-awg"
 STATE="/opt/antizapret-awg/install-state.env"
@@ -785,7 +800,9 @@ update_layer() {
         exit 1
     fi
     local dir=/etc/amnezia/amneziawg
-    if [ -t 0 ] && ! grep -q '^LAYER31=1' "$dir/services.env" &&
+    local parallel=0
+    grep -Eq "^MODE=['\"]?parallel['\"]?$" "$dir/services.env" && parallel=1
+    if [ "$parallel" = 1 ] && [ -t 0 ] && ! grep -q '^LAYER31=1' "$dir/services.env" &&
        ! grep -Eq "^AWG_RandomTrailers=['\"]?on['\"]?$" "$dir/obfuscation3.env" 2>/dev/null; then
         if ask_yn "Добавить AWG 3.1, сохранив все действующие подключения? [y/N] " n; then
             AWG_REPO_BRANCH="$REPO_BRANCH" python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --add31
@@ -796,7 +813,11 @@ update_layer() {
     AWG_REPO_BRANCH="$REPO_BRANCH" bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --update
     setup_stats
     AWG_REPO_BRANCH="$REPO_BRANCH" python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --refresh-bot
-    if [ -t 0 ]; then configure_endpoints; fi
+    if [ "$parallel" = 0 ]; then
+        log "Сохранён старый режим. Для отдельных адресов и 3.1 нужна миграция --migrate."
+    elif [ -t 0 ]; then
+        configure_endpoints
+    fi
     echo
     log "✅ Обновление завершено. Если меняли адрес, проверьте Endpoint на устройствах."
 }
@@ -847,7 +868,7 @@ remove_layer() {
     log "   • Telegram-бот, статистика, таймеры, симлинки awg-client/awg-backup;"
     log "   • ванильный AntiZapret (WireGuard/OpenVPN) продолжит работать как раньше."
     if [ -x "$DEST/awg-backup.sh" ] && ask_yn "Сделать бэкап слоя перед удалением? [Y/n]: " y; then
-        "$DEST/awg-backup.sh" || log "бэкап не удался — продолжаю"
+        "$DEST/awg-backup.sh" backup || { log "Бэкап не удался. Удаление остановлено."; return 1; }
     fi
     ask_yn "Точно удалить слой ПОЛНОСТЬЮ? [y/N]: " n || { log "Отменено"; exit 0; }
 

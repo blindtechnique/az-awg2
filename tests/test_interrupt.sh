@@ -22,7 +22,6 @@ ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 cd "$ROOT" || exit 1
 
 INTEG=patches/antizapret-awg-integration.sh
-BACKUP_SH=overlay/bin/awg-backup.sh
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -264,117 +263,7 @@ else
 fi
 
 # ═══════════════════════════════════════════════════════════════════════════
-head_ "5. Восстановление, убитое между копированием ключей и клиентов"
-# Все cp внутри do_restore идут с `|| true`, поэтому отказом команды операцию
-# не прервать — она просто поехала бы дальше. Изображаем настоящее убийство:
-# заглушка cp делает kill -9 родителю на N-м вызове. Так выглядят оборванный
-# ssh, OOM и ребут, и заодно видно, что бывает, когда trap уже не выполнится.
-# У do_restore здесь два абсолютных пути (/etc/knot-resolver и /etc/openvpn):
-# без root mkdir по ним падает, и стенд мерил бы не прерывание, а отсутствие
-# прав. Переписываем их в вырезанном куске — сам файл не трогаем.
-DR="$(sed -n '/^_restore_part()/,/^}$/p;/^do_restore()/,/^}$/p' "$BACKUP_SH" \
-      | sed "s#/etc/knot-resolver#$WORK/knot#g; s#/etc/openvpn#$WORK/openvpn#g")"
-mkdir -p "$WORK/knot" "$WORK/openvpn"
-if [ -z "$DR" ]; then
-    bad "не нашли do_restore" "мерить нечего"
-else
-    R="$WORK/restore"
-    mkdir -p "$R/stage/amneziawg" "$R/stage/client" "$R/stage/awgstate" \
-             "$R/etc" "$R/az/client"
-    echo backup > "$R/stage/MANIFEST"
-    printf 'PrivateKey = ИЗ_БЭКАПА\n' > "$R/stage/amneziawg/antizapret-awg.conf"
-    printf 'PrivateKey = КЛИЕНТ_ИЗ_БЭКАПА\n' > "$R/stage/client/c1-am.conf"
-    # Настоящий архив всегда несёт эти три вещи, и восстановление теперь вслух
-    # жалуется на их отсутствие. Стенд мерит прерывание, а не полноту архива,
-    # поэтому обставляем его как настоящий — иначе он мерил бы жалобу.
-    printf 'LAYER2=1\nAZ_IFACE=antizapret\nVPN_IFACE=vpn\n' \
-        > "$R/stage/amneziawg/services.env"
-    printf 'stats\n' > "$R/stage/awgstate/stats.db"
-    printf '#!/bin/bash\nexit 0\n' > "$R/az/doall.sh"
-    ( cd "$R/stage" && tar -czf "$R/bk.tar.gz" . )
-
-    # живое состояние делаем заведомо ДРУГИМ, чтобы отличать восстановленное
-    printf 'PrivateKey = ЖИВОЙ\n' > "$R/etc/antizapret-awg.conf"
-    printf 'PrivateKey = ЖИВОЙ_КЛИЕНТ\n' > "$R/az/client/c1-am.conf"
-
-    CPSTUB="$WORK/cpstub"; mkdir -p "$CPSTUB"
-    {
-        echo '#!/bin/bash'
-        echo 'n=$(( $(cat "$CP_COUNT" 2>/dev/null || echo 0) + 1 ))'
-        echo 'echo "$n" > "$CP_COUNT"'
-        echo '[ "$n" -ge "$CP_DIE_AT" ] && { kill -9 "$PPID"; sleep 5; }'
-        echo 'exec /usr/bin/cp "$@"'
-    } > "$CPSTUB/cp"
-    chmod +x "$CPSTUB/cp"
-
-    run_restore() {  # run_restore <умереть на N-м cp | 0 = не умирать>
-        local pfx=""
-        [ "$1" != 0 ] && pfx="$CPSTUB:"
-        echo 0 > "$WORK/cpcnt"
-        # RESTORE_MARK объявлен на уровне файла, а вырезается только тело
-        # функции — без этой строки кусок падает под set -u на первой же записи.
-        PATH="${pfx}$PATH" CP_COUNT="$WORK/cpcnt" CP_DIE_AT="$1" \
-        bash -c "set -euo pipefail
-            AWG_DIR=$R/etc; DEST=$R/dest; AZ=$R/az
-            RESTORE_MARK=$R/etc/.restore-in-progress
-            # Замок объявлен на уровне файла, а вырезается только тело функции.
-            # Здесь он не при чём: стенд мерит прерывание, а не блокировку —
-            # её проверяет tests/test_restore_integrity.sh на настоящем скрипте.
-            lock_wait() { :; }; lock_drop() { :; }
-            log() { :; }; err() { :; }; systemctl() { :; }
-            $DR
-            do_restore $R/bk.tar.gz" >/dev/null 2>&1
-    }
-
-    # Сообщение оболочки о сигнале глушим здесь: оно от родителя, а не
-    # от самой операции, и в отчёте только мешает.
-    { run_restore 2 || true; } 2>/dev/null
-    k="$(cat "$R/etc/antizapret-awg.conf" 2>/dev/null || true)"
-    c="$(cat "$R/az/client/c1-am.conf" 2>/dev/null || true)"
-    case "$k" in
-        *ИЗ_БЭКАПА*)
-            case "$c" in
-                *ЖИВОЙ*) ok "состояние рассогласовано, как и задумано: ключи из бэкапа, клиенты прежние" ;;
-                *) bad "клиенты успели восстановиться" "прерывание слишком позднее" ;;
-            esac ;;
-        *) bad "ключи не восстановились" "прерывание слишком раннее: [$k]" ;;
-    esac
-
-    run_restore 0 && rc=0 || rc=$?
-    k="$(cat "$R/etc/antizapret-awg.conf" 2>/dev/null || true)"
-    c="$(cat "$R/az/client/c1-am.conf" 2>/dev/null || true)"
-    [ "$rc" = 0 ] && ok "повторное восстановление отработало успешно" \
-        || bad "повторное восстановление отказало (код $rc)"
-    case "$k$c" in
-        *ЖИВОЙ*) bad "после повторного запуска остались куски прежнего состояния" "[$k] [$c]" ;;
-        *) ok "повторный запуск довёл восстановление до конца" ;;
-    esac
-fi
-
-# ═══════════════════════════════════════════════════════════════════════════
-head_ "6. Восстановление не уничтожает чужой PKI, если умереть посередине"
-# Единственный шаг восстановления, который делает состояние ХУЖЕ исходного, а
-# не просто неполным: каталог easyrsa3 ванильного OpenVPN сначала удаляется, и
-# только потом копируется новый. Смерть между этими действиями оставляет
-# систему вообще без PKI, и взять его уже неоткуда.
-body="$(sed -n '/^do_restore()/,/^}$/p' "$BACKUP_SH")"
-if ! printf '%s\n' "$body" | grep -q easyrsa3; then
-    bad "не нашли обработку easyrsa3 в do_restore" "мерить нечего"
-else
-    if printf '%s\n' "$body" | grep -q 'rm -rf /etc/openvpn/easyrsa3; *cp -r'; then
-        bad "PKI сносится до того, как готова замена" \
-            "смерть между rm и cp оставит систему без easyrsa3 навсегда"
-    else
-        ok "замена PKI не начинается со сноса оригинала"
-    fi
-    if printf '%s\n' "$body" | grep -q 'easyrsa3\.restore'; then
-        ok "новый PKI кладётся рядом и подменяется переименованием"
-    else
-        bad "нет промежуточного каталога" "окно между сносом и заменой не сужено"
-    fi
-fi
-
-
+# Restore interruption, rollback and retry run in restore_cases.py.
 head_ "6. Серверный конфиг переписывается атомарно"
 # Единственная копия списка пиров на время записи живёт в переменной, прочитанной
 # несколькими строками выше. Обрыв в окне усекающего редиректа оставлял конфиг

@@ -8,6 +8,7 @@ awg_bot.py — Telegram-бот управления AntiZapret-AWG (слои 2.0
 """
 
 import asyncio
+import tempfile
 import glob
 import html
 import json
@@ -47,7 +48,7 @@ SERVICES_ENV = os.environ.get("AWG_SERVICES_ENV", "/etc/amnezia/amneziawg/servic
 STATUS_FILE = os.environ.get("AWG_UPDATE_STATUS", "/opt/antizapret-awg/az-update-status.json")
 INSTALL_SH_URL = os.environ.get(
     "AWG_INSTALL_SH_URL",
-    "https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh")
+    "https://raw.githubusercontent.com/blindtechnique/az-awg2/main/install.sh")
 LOG_DIR = "/var/log"
 
 if not TOKEN or not ADMINS:
@@ -73,6 +74,24 @@ class Flow(StatesGroup):
 
 # какой config-файл AntiZapret редактирует админ (chat_id → имя файла)
 _azcfg_edit = {}
+
+
+def update_command(url):
+    """Check download and installed revision before writing the success marker."""
+    base = "https://raw.githubusercontent.com/blindtechnique/az-awg2/"
+    setup = 'set -uo pipefail\nwork=$(mktemp -d) || exit 1\ntrap \'rm -rf "$work"\' EXIT\n'
+    if url.startswith(base) and url.endswith("/install.sh"):
+        branch = url[len(base):-len("/install.sh")]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch):
+            raise ValueError("Недопустимая ветка")
+        return (setup + f"export AWG_REPO_BRANCH={shlex.quote(branch)}\n"
+                'if git clone --depth 1 --branch "$AWG_REPO_BRANCH" '
+                'https://github.com/blindtechnique/az-awg2 "$work/repo" && '
+                'expected=$(git -C "$work/repo" rev-parse HEAD) && '
+                'bash "$work/repo/install.sh" --update && '
+                'actual=$(cat /opt/antizapret-awg/.layer-rev) && [[ $actual =~ ^[0-9a-f]{7,40}$ && $expected == "$actual"* ]];')
+    return (setup + f'if curl -fsSL -- {shlex.quote(url)} >"$work/install.sh" && '
+            'test -s "$work/install.sh" && bash -n "$work/install.sh" && bash "$work/install.sh" --update;')
 
 
 def is_admin(cid: int) -> bool:
@@ -1308,8 +1327,8 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         write_status_flag(awg_upd="running", awg_reported=False)
         marker_ok = f"python3 - <<'PYEOF'\nimport json\ns = {{}}\ntry: s = json.load(open('{STATUS_FILE}'))\nexcept Exception: pass\ns['awg_upd'] = 'ok'\njson.dump(s, open('{STATUS_FILE}', 'w'))\nPYEOF"
         marker_fail = marker_ok.replace("'ok'", "'fail'")
-        script = (f"if curl -fsSL {INSTALL_SH_URL} | bash -s -- --update; "
-                  f"then {marker_ok}\nelse {marker_fail}\nfi")
+        script = (update_command(INSTALL_SH_URL) + "\n"
+                  f"then {marker_ok}\nelse {marker_fail}\nexit 1\nfi")
         rc, _, err = start_bg_unit("az-awg-update", ["bash", "-c", script], logf)
         if rc != 0:
             return await show(c, f"❌ {html.escape(err)[:400]}", kb([back("upd:menu")]))
@@ -1513,18 +1532,20 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await show(c, f"{head}<code>{html.escape((out or err)[:3500])}</code>",
                           kb([back("obf:menu")]))
     if d == "backup:run":
+        if c.message.chat.id <= 0:
+            return await show(c, "Получить ключи можно только в личном чате.", kb([back()]))
         await show(c, "💾 Создаю бэкап…", kb([back()]))
-        rc, out, err = run([BACKUP_SH, "backup"], timeout=300)
+        rc, out, err = run([BACKUP_SH, "backup", "--telegram"], timeout=300)
         path = out.splitlines()[-1].strip() if out else ""
         if rc == 0 and os.path.exists(path):
             await bot.send_document(c.message.chat.id, FSInputFile(path, filename=os.path.basename(path)),
-                                    caption="✅ Бэкап (OpenVPN + AmneziaWG + конфиги + статистика)")
+                                    caption="Копия содержит приватные ключи. Храните её в защищённом месте. Настройки бота сохраняются отдельно.")
             return await show(c, "✅ Бэкап отправлен.", kb([back()]))
         return await show(c, f"❌ {html.escape(err or out)[:800]}", kb([back()]))
 
     if d == "restore:ask":
         _pending_restore.add(c.message.chat.id)
-        return await show(c, "♻️ Пришли файл бэкапа (.tar.gz) следующим сообщением.",
+        return await show(c, "♻️ Пришли подписанный .tar.gz этого сервера. Для старых копий, .enc и переноса используй SSH.",
                           kb([[("✖️ Отмена", "menu:main")]]))
 
 
@@ -1538,13 +1559,14 @@ async def on_document(m: Message):
     if not fn.endswith((".tar.gz", ".tgz")):
         return await m.answer("Нужен .tar.gz от «Бэкап».")
     _pending_restore.discard(m.chat.id)
-    dst = f"/tmp/awg-restore-{m.chat.id}.tar.gz"
-    f = await bot.get_file(m.document.file_id)
-    await bot.download_file(f.file_path, dst)
-    note = await m.answer("♻️ Восстанавливаю и перезапускаю сервисы…")
-    rc, out, err = run([BACKUP_SH, "restore", dst], timeout=300)
-    if os.path.exists(dst):
-        os.remove(dst)
+    if m.chat.id <= 0:
+        return await m.answer("Восстановление доступно только в личном чате.")
+    with tempfile.TemporaryDirectory() as work:
+        dst = os.path.join(work, "backup.tar.gz")
+        f = await bot.get_file(m.document.file_id)
+        await bot.download_file(f.file_path, dst)
+        note = await m.answer("Проверяю подпись и состав копии перед восстановлением…")
+        rc, out, err = run([BACKUP_SH, "restore", dst, "--telegram"], timeout=300)
     await note.edit_text("✅ Восстановлено." if rc == 0 else f"❌ {html.escape(err or out)[:800]}",
                          parse_mode="HTML")
     await m.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())

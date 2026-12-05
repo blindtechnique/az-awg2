@@ -72,7 +72,7 @@ run "askyn: ответ на вопрос про бота не теряется" 
     bash tests/test_install_askyn.sh install.sh
 run "слои: раздельные пресеты и порты 2.0/3.0" \
     bash tests/test_install_layers.sh install.sh patches/antizapret-awg-integration.sh
-run "заголовки ядра: метапакет ставится безусловно" \
+run "выбор заголовков ядра и проверка DKMS перед перезагрузкой" \
     bash tests/test_kernel_headers.sh
 run "модуль: «не собрался» и «собран не под это ядро» звучат по-разному" \
     bash tests/test_kmod_kernel.sh
@@ -182,6 +182,8 @@ run "пояснение про «version 3.1» у слоя 3.0"      "$PY" tests
 head_ "Статистика"
 run "карточка клиента суммирует его интерфейсы" "$PY" tests/test_stats_client.py
 run "счётчик считает людей, а не конфиги"       "$PY" tests/test_stats_overview.py
+
+run "Архивы и сроки" python3 tests/test_release.py
 
 printf '\n\033[1m%s\033[0m\n' "Итог"
 printf '  прошло %d, упало %d' "$pass" "$fail"

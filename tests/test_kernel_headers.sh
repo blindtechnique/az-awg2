@@ -1,82 +1,40 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Заголовки ядра: метапакет обязан ставиться БЕЗУСЛОВНО.
-#
-# Слой 2.0 — это kernel-модуль, и его пересобирает DKMS при установке каждого
-# нового ядра. Но только там, где для этого ядра есть заголовки. Версионный
-# пакет `linux-headers-$(uname -r)` закрывает лишь сегодняшнюю сборку: ядро
-# приедет с обновлением, заголовки — нет, DKMS промолчит, и на ближайшей
-# перезагрузке слой ляжет ЦЕЛИКОМ.
-#
-# Это не предположение. Измерено на боевом сервере: модуль собран для
-# 6.8.0-146, 6.8.0-147 и 7.0.0-28, загружено 7.0.0-38, `modinfo amneziawg` его
-# не находит, оба юнита слоя failed, 62 клиента без связи. Ваниль при этом
-# работает — ей нужен штатный wireguard, — поэтому беда выглядит как «сломался
-# только AmneziaWG» и ищется долго.
-#
-# Ловушка, из-за которой этот набор написан именно так: метапакет
-# `linux-headers-amd64` в установщике УЖЕ упоминался — но в хвосте цепочки
-# `||`, то есть только как замена версионному, если тот не нашёлся. На Ubuntu
-# версионный находится всегда, значит метапакет не ставился НИКОГДА. Поэтому
-# проверяется не наличие имени в файле, а то, что оно стоит в ПЕРВОМ звене
-# цепочки: только там запрос безусловен.
-#
-# Проверка статическая: apt-get в стенде не запустить. Это сознательный
-# предел — она сторожит формулировку команды, а не её исход.
-#
-#   bash tests/test_kernel_headers.sh
+# Exercise actual selection and error paths without using apt or the host kernel.
+set -euo pipefail
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/boot"
+sed -n '/^kernel_flavour()/,/^kernel_warning=0$/p' patches/antizapret-awg-integration.sh |
+    sed "s|/lib/modules/|$work/lib/modules/|g;s|/boot/|$work/boot/|g" >"$work/functions"
+# shellcheck disable=SC1090
+source "$work/functions"
+err() { echo "$*" >>"$work/warnings"; }
+uname() { echo 6.8.0-90-generic; }
+dpkg() { echo amd64; }
+dpkg-query() { [[ $* == *linux-image-* ]] && echo "${images:-}"; }
+apt-get() { echo "$*" >>"$work/packages"; [[ $* != *"${fail:-NO_MATCH}"* ]]; }
+modinfo() { [[ -f "$work/built" ]]; }
 
-fail=0
-ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
-cd "$ROOT" || exit 1
-
-ok()  { printf '  ✔ %s\n' "$1"; }
-bad() { printf '  ✘ %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "$2"; fail=1; }
-head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
-
-SRC=patches/antizapret-awg-integration.sh
-[ -f "$SRC" ] || { bad "нет $SRC" "мерить нечего"; echo; exit 1; }
-
-# Логические строки: склеиваем продолжения через обратный слэш, иначе цепочка
-# из четырёх `||` видится как четыре независимые команды.
-LOGICAL="$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ta' -e '}' "$SRC")"
-
-# Первое звено каждой цепочки: всё до первого `||`.
-FIRSTS="$(printf '%s\n' "$LOGICAL" | grep 'apt-get install' | sed 's/||.*//')"
-
-head_ "1. Метапакет заголовков запрашивается безусловно"
-if [ -z "$FIRSTS" ]; then
-    bad "не нашли ни одной команды apt-get install" "мерить нечего"
-elif printf '%s\n' "$FIRSTS" | grep -qE 'linux-headers-(generic|amd64)'; then
-    ok "метапакет стоит в первом звене цепочки — ставится всегда"
-else
-    bad "метапакет только в хвосте \`||\` либо отсутствует" \
-        "на Ubuntu версионный пакет находится всегда, значит метапакет не поставится никогда — и DKMS не пересоберёт модуль на новом ядре"
-fi
-
-head_ "2. Версионный пакет при этом остался"
-# Он нужен прямо сейчас: без него нечем собрать модуль под работающее ядро.
-if printf '%s\n' "$LOGICAL" | grep 'apt-get install' | grep -q 'linux-headers-\$(uname -r)'; then
-    ok "заголовки работающего ядра тоже запрашиваются"
-else
-    bad "версионный пакет пропал" "модуль не соберётся под текущее ядро"
-fi
-
-head_ "3. Отказ метапакета слышен, и названо, чем он кончится"
-# Молчаливый `|| true` здесь означал бы, что сервер уедет в ту же беду без
-# единой строки в выводе установщика.
-BLOCK="$(printf '%s\n' "$LOGICAL" | grep -E 'linux-headers-(generic|amd64)' | sed 's/.*||//')"
-case "$BLOCK" in
-    *err*) ok "отказ уходит в err, а не в тишину" ;;
-    *) bad "отказ метапакета ничем не сообщается" "$BLOCK" ;;
-esac
-MSG="$(printf '%s\n' "$LOGICAL" | grep -oE 'err "метапакет[^"]*"' | head -1)"
-case "$MSG" in
-    *перезагрузк*|*ляжет*|*пересоберёт*) ok "и сказано, чем это кончится для клиентов" ;;
-    "") bad "сообщения об отказе метапакета нет" ;;
-    *) bad "сообщение не называет последствие" "$MSG" ;;
-esac
-
-printf '\n'
-[ "$fail" = 0 ] && echo "═══ ВСЁ ЗЕЛЁНОЕ ═══" || echo "═══ ЕСТЬ ПАДЕНИЯ ═══"
-exit $fail
+[[ $(header_packages ubuntu 6.8.0-1010-aws) == linux-headers-aws ]]
+[[ $(header_packages debian 6.12.57+deb13-cloud-amd64) == linux-headers-cloud-amd64 ]]
+images="ii linux-image-generic-hwe-24.04 linux-image-7.0.0-38-generic, linux-modules-extra"
+ensure_headers ubuntu
+grep -q linux-headers-6.8.0-90-generic "$work/packages"
+grep -q linux-headers-generic-hwe-24.04 "$work/packages"
+[[ $kernel_warning == 0 ]]
+fail=linux-headers-generic-hwe-24.04
+ensure_headers ubuntu
+[[ $kernel_warning == 1 ]]
+grep -q "$fail" "$work/warnings"
+next=6.8.0-91-generic
+touch "$work/boot/vmlinuz-$next"
+mkdir -p "$work/lib/modules/$next/build"
+touch "$work/lib/modules/$next/build/Makefile"
+kernel_warning=0
+check_next_kernel
+[[ $kernel_warning == 1 ]]
+touch "$work/built"
+kernel_warning=0
+check_next_kernel
+[[ $kernel_warning == 0 ]]

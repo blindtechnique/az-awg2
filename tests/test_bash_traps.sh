@@ -260,32 +260,7 @@ $HL
 fi
 
 # ═══════════════════════════════════════════════════════════════════════════
-head_ "10. Пароль архива доезжает до openssl"
-# openssl читает пароль ИЗ ОКРУЖЕНИЯ (-pass env:…), а read создаёт обычную
-# переменную оболочки. Без export введённый с клавиатуры ВЕРНЫЙ пароль давал
-# «неверный пароль или битый архив»: интерактивное восстановление
-# зашифрованного архива не работало никогда.
-if sed -n '/read -rsp "Пароль архива/,+12p' overlay/bin/awg-backup.sh | grep -q 'export BACKUP_PASS'; then
-    ok "введённый с клавиатуры пароль уезжает в окружение"
-else
-    bad "пароль из read не экспортируется" "openssl его не увидит"
-fi
-if command -v openssl >/dev/null 2>&1; then
-    W2="$WORK/enc"; mkdir -p "$W2"; echo "PrivateKey = SECRET" > "$W2/a"
-    ( export BACKUP_PASS=hunter2
-      openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
-          -in "$W2/a" -out "$W2/a.enc" -pass env:BACKUP_PASS 2>/dev/null )
-    # Так выглядит переменная после read: обычная, не экспортированная.
-    out="$(bash -c "BACKUP_PASS=hunter2
-        openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
-            -in '$W2/a.enc' -out '$W2/a.dec' -pass env:BACKUP_PASS 2>&1" || true)"
-    case "$out" in
-        *"No environment variable"*) ok "и без export openssl её действительно не видит" ;;
-        *) bad "проверка не воспроизвела причину" "вышло «$out»" ;;
-    esac
-fi
-
-# ═══════════════════════════════════════════════════════════════════════════
+# Password handling and cleanup run in test_release.py.
 head_ "11. Проверка MTU стоит на вводе, а не на сохранённом значении"
 # Разница принципиальная. На ввод человека проверка обязана быть: `--mtu 60`
 # опускал потолок джанка ниже Jmin. А на значение из services.env её ставить

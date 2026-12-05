@@ -15,6 +15,8 @@
 
 </div>
 
+**Канал обновлений.** Команды этой ветки явно выбирают `AWG_REPO_BRANCH=beta`. Копируйте команду целиком, включая переменную перед `bash`. Для повторного запуска без явного выбора установщик учитывает локальную ветку Git или сохранённый канал сервера. На новой машине по умолчанию используется `main`. Для перехода между каналами меняйте и переменную, и ветку в URL. Проверьте напечатанный канал. Для официальных адресов бот проверяет установленную ревизию после обновления.
+
 > [!WARNING]
 > **Это ветка `beta`.** Стабильная версия — [`main`](https://github.com/blindtechnique/az-awg2).
 > Здесь обкатывается слой **AmneziaWG 3.1** (userspace-датапас `amneziawg-go`), диагностика
@@ -55,7 +57,7 @@ bash <(wget -qO- --no-hsts --inet4-only https://raw.githubusercontent.com/Gubern
 Если установке мешает просроченный GPG-ключ OpenVPN, используйте альтернативный установщик базы. Он также перезагрузит сервер.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --install-base
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --install-base
 ```
 
 После перезагрузки снова подключитесь по SSH.
@@ -67,25 +69,25 @@ bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/
 **Интерактивная установка** с выбором версии
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh)
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh)
 ```
 
 **Сразу обе версии, 2.0 и 3.1**
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --awg both
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --awg both
 ```
 
 **Только 2.0**
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --awg 2
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --awg 2
 ```
 
 **Только 3.1**
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --awg 3.1
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --awg 3.1
 ```
 
 <details>
@@ -94,13 +96,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/
 Проверить план установки обеих версий
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --awg both --plan
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --awg both --plan
 ```
 
 Установить обе версии с пресетом `medium` и пропустить установку бота. Остальные параметры установщик при необходимости спросит в терминале.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --awg both --preset medium --no-bot
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --awg both --preset medium --no-bot
 ```
 
 </details>
@@ -116,6 +118,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/
 Команда `--add31` сохраняет действующие интерфейсы, ключи, подсети, порты и обфускацию. По умолчанию выданные конфиги остаются прежними. Для 2.0 и 3.1 можно отдельно [выбрать адрес подключения](#как-сменить-домен) и заменить его в сохранённых файлах. Если 3.1 уже настроен, его профиль сохранится.
 
 ### 1. Сохраните резервную копию
+
+Для старого `main` сохраните отдельно `/etc/amnezia/amneziawg/services.env` и настройки бота. [Инструкция по восстановлению](#резервные-копии-и-восстановление).
 
 При переходе со старой версии или из `main` используйте команду без `--encrypt`. Старая версия воспринимает этот флаг как имя файла. Архив содержит приватные ключи и хранится без шифрования.
 
@@ -136,7 +140,7 @@ awg-backup backup --encrypt
 Команда покажет будущие изменения без применения настроек. Проверьте, что новые подсети не пересекаются с вашими сетями.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --add31 --plan
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --add31 --plan
 ```
 
 ### 3. Добавьте 3.1
@@ -144,7 +148,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/
 При добавлении 3.1 установщик покажет действующие порты и спросит два новых. Сначала укажите порт AntiZapret, затем полного VPN. Enter подберёт свободный порт. Далее выберите параметры обфускации и адрес подключения. Для автоматизации есть [другие варианты](#варианты-добавления-31).
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --add31
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --add31
 ```
 
 **Telegram-бот** сохранит токен и настройки. Штатные обновления переключатся на `beta`. Если бот обновлялся из другого репозитория, его адрес сохранится. Нажмите Enter, чтобы оставить всех администраторов. Затем можно добавить новые ID через запятую. Удаление требует подтверждения. Активный бот кратко перезапустится, остановленный останется остановленным. Если бота нет, этот шаг пропускается.
@@ -204,25 +208,25 @@ awg-client add laptop vpn31
 **План с фиксированными портами**. Первый порт относится к AntiZapret, второй к полному VPN.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --add31 --plan --ports31 52131,52132
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --add31 --plan --ports31 52131,52132
 ```
 
 **Применение с теми же параметрами**
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --add31 --ports31 52131,52132
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --add31 --ports31 52131,52132
 ```
 
 **Без вопросов**. Сохраняются все администраторы. Для нового профиля используются `medium`, автоматический шаблон, Chrome, `RandomTrailers=on` и `DisableCookies=on`.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --add31 --defaults
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --add31 --defaults
 ```
 
 Для точной настройки доступны `--preset31`, `--template31`, `--fp31` и `--host31` (домен для мимикрии). Чтобы сохранить cookie-ответы при нагрузке, используйте следующий вариант.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --add31 --cookies31 off
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --add31 --cookies31 off
 ```
 
 </details>
@@ -236,13 +240,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/
 **Посмотреть текущий выбор без изменений**
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --endpoints --plan
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --endpoints --plan
 ```
 
 **Выбрать адрес подключения**
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --endpoints
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --endpoints
 ```
 
 1. Для AWG 2.0 нажмите Enter, чтобы оставить текущую настройку. Вариант `1` берёт адрес из AntiZapret при создании клиента. Вариант `2` задаёт свой домен или IPv4 без схемы и порта.
@@ -259,7 +263,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/
 **Вернуть оба установленных профиля к адресу AntiZapret для новых клиентов**
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --endpoints --endpoint2 auto --endpoint31 auto --defaults
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --endpoints --endpoint2 auto --endpoint31 auto --defaults
 ```
 
 **Сохранить настройки после смены домена**
@@ -277,13 +281,13 @@ awg-backup backup --encrypt
 **Проверить план обновления**
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --update --plan
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --update --plan
 ```
 
 **Обновить код из ветки beta**
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --update
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --update
 ```
 
 Команда обновляет слой AmneziaWG и установленного бота. [Обновление самого AntiZapret](#обновление-и-переустановка) выполняется отдельно.
@@ -296,7 +300,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/
 Если пропустили бота при первой установке, запустите мастер. Он запросит токен и ID администратора в терминале.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --install-bot
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --install-bot
 ```
 
 ## Совместимость клиентов
@@ -506,7 +510,7 @@ awg-doctor --json                          # для мониторинга
 # статистика
 /opt/antizapret-awg/venv/bin/python /opt/antizapret-awg/awg_stats.py overview
 # бэкап
-awg-backup backup                         # → /root/awg-backup-<ip>.tar.gz
+awg-backup backup                         # → /root/awg-backup-*.tar.gz
 awg-backup backup --encrypt               # → tar.gz.enc (AES-256, спросит пароль)
 awg-backup restore файл.tar.gz            # .enc распознаётся и расшифровывается
 ```
@@ -517,6 +521,66 @@ awg-backup restore файл.tar.gz            # .enc распознаётся и
 > пропала бы вместе с ним.
 
 > Вызовы `client.sh` из бота сериализуются через `flock`, чтобы не конфликтовать с админ-панелью, которая пишет в те же файлы.
+
+## Резервные копии и восстановление
+
+### Создание копии
+
+Выполняйте команды от root. Для переноса на другой VPS сохраните зашифрованный файл вне сервера. Введите пароль в терминале и сохраните его отдельно.
+
+```bash
+awg-backup backup --encrypt
+```
+
+Команда печатает путь только после успешной записи. По умолчанию каждый архив получает уникальное имя в `/root` и права `0600`. Каталог можно задать через `AWG_BACKUP_DIR`. Без `--encrypt` и `BACKUP_PASS` создаётся открытый `.tar.gz`. В нём приватные ключи, сроки доступа, конфиги, статистика при наличии, параметры портов, доменов, маскировки, состояние установки и `bot.env`, если он существует.
+
+Новый `.enc` использует AES-256-CBC, PBKDF2 и HMAC-SHA256. При ошибке шифрования команда завершается с ошибкой. Для чтения новой копии используйте обновлённый `awg-backup`. Он также читает прежние архивы `.tar.gz` и OpenSSL `.enc`. Старые программы новый формат `.enc` не читают.
+
+### Проверка и восстановление через SSH
+
+На другой машине сначала установите нужные службы и совместимый движок, откройте UDP-порты и обеспечьте доступ через консоль VPS. Сделайте снимок машины. Импортируйте только собственные доверенные архивы. В них могут быть исполняемые настройки служб. Проверка контрольных сумм сама по себе не подтверждает происхождение файла.
+
+```bash
+read -r -p 'Полный путь к архиву на VPS: ' ARCHIVE
+awg-backup restore "$ARCHIVE" --plan
+```
+
+Проверьте адреса, порты и изменения списка клиентов. Если состав совпадает, выполните в той же сессии
+
+```bash
+awg-backup restore "$ARCHIVE" && awg-doctor
+```
+
+Если список меняется, проверьте, не вернётся ли доступ у отозванных клиентов. Только после проверки подтвердите замену
+
+```bash
+awg-backup restore "$ARCHIVE" --accept-clients && awg-doctor
+```
+
+- Повторная выдача использует восстановленный каталог клиентов. Прежние файлы и таблица путей остаются в закрытом каталоге `.before-restore-*` внутри `/opt/antizapret-awg`. После проверки удалите ненужные копии вручную. В них остаются секреты.
+- По умолчанию действующие токен и администраторы Telegram сохраняются. Для переноса настроек бота из полной копии добавьте `--restore-bot`. Установите службу, проверьте `bot.env`, остановите прежнего бота перед переездом и перезапустите `awg-bot`. Старые архивы могут не содержать `bot.env`.
+- По умолчанию восстанавливаются адреса слоёв из архива. Без переопределения используется местный WIREGUARD_HOST AntiZapret. Для сохранения местных переопределений добавьте `--local-endpoints`. На устройствах файлы автоматически не меняются. При смене порта обновите `Endpoint`, при смене домена сохраните прежнюю DNS-запись на переходный период или раздайте обновлённые конфиги.
+- Если архив удаляет или заменяет работающий слой, обычное восстановление останавливается. Только для намеренного отката проверьте `--replace-layers --plan`, затем повторите с `--replace-layers` без `--plan`. При изменении списка клиентов также потребуется `--accept-clients`. Старые подключения удалённого слоя перестанут работать.
+- Истёкшие временные доступы исключаются до запуска интерфейса. Для ещё действующих сроков нужен включённый и работающий `awg-expire.timer`. Ошибочный `--ttl` останавливает выдачу. При неудачном отзыве срок сохраняется для повтора.
+- При ошибке применения программа пытается вернуть файлы и состояние служб. При прерывании проверьте `.restore-in-progress`, `paths.json` в сохранённом каталоге и журналы. Устраните причину и повторите восстановление. Проверьте подключение старого клиента, DNS, маршрутизацию и запуск после перезагрузки. Для полного отката системы используйте снимок VPS.
+
+### Старые копии AntiZapret
+
+В старом `main` в архив не попадал `services.env`. Перед обновлением отдельно сохраните `/etc/amnezia/amneziawg/services.env` в защищённом месте. Для совпадающих интерфейсов и подсетей импорт берёт порты из серверных `ListenPort`, а DNS и режим из плана. Проверьте их в `--plan`. Если нужен исходный план, укажите его файл при проверке и при восстановлении.
+
+```bash
+read -r -p 'Путь к исходному services.env: ' OLD_PLAN
+awg-backup restore "$ARCHIVE" --legacy-services "$OLD_PLAN" --plan
+```
+
+После переноса проверьте оба направления AntiZapret и VPN, OpenVPN и раздельный DNS Knot. Для старых установок `replace/keep` обычное обновление сохраняет режим. Миграция в `parallel` выполняется отдельно.
+
+### Через Telegram
+
+В личном чате бот отправляет **открытую** копию с приватными ключами. В ней пропущены `bot.env` и `install-state.env`. Для переноса используйте полную зашифрованную копию через SSH.
+
+Бот принимает только подписанный архив своей установки с тем же составом клиентов и без потери слоёв. Ключ подписи хранится отдельно на сервере. Для прежних архивов, смены VPS, восстановления после утраты ключа подписи и файлов `.enc` используйте SSH.
+
 
 ### Применение AWG2 из CLI и сторонних панелей
 
@@ -606,7 +670,7 @@ awg-backup restore файл.tar.gz            # .enc распознаётся и
 **Пункт 8** меняет имитационные пакеты клиента. Подключение по-прежнему идёт на `Endpoint`. Если 3.1 уже установлен, повторный `--add31` предложит этот шаг отдельно. Можно сразу выполнить команду.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --mimic31
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --mimic31
 ```
 
 Введите домен без схемы и порта, например `yandex.ru`, или `auto` для выбора из встроенного списка. Вариант `profile` возвращает исходные I-пакеты серверного профиля, включая особенности прежнего генератора. Enter отменяет выбор. Установщик предложит обновить сохранённые файлы, ссылки и QR и отдельно попросит подтвердить изменения.
@@ -622,13 +686,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/
 **Посмотреть действующие настройки**
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --ports --plan
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --ports --plan
 ```
 
 **Сменить порт работающего интерфейса** можно в пункте **7**. Подключитесь к VPS по независимому SSH-каналу, сделайте бэкап и заранее разрешите новые UDP-порты на VPS и у хостера.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --ports
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --ports
 ```
 
 Введите новый номер только для нужных интерфейсов. Enter оставит соответствующий порт. Установщик проверит занятость и резерв AntiZapret, покажет список изменений и запросит подтверждение. По умолчанию переключение отменяется.
@@ -653,13 +717,13 @@ bash <(wget -qO- --no-hsts --inet4-only https://raw.githubusercontent.com/Gubern
 **Потребуется повторный импорт клиентских конфигов.** Сохраните резервную копию и проверьте план.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --reconfigure --plan
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --reconfigure --plan
 ```
 
 Если готовы выдать новые конфиги, запустите перенастройку.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --reconfigure
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --reconfigure
 ```
 
 ### Сухой прогон
@@ -706,7 +770,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/
 Ранние версии форка умели работать в режимах `replace` (замена штатного WG) и `keep` (WG на фиксированных `52xxx`). Актуальная версия работает только в `parallel`. Перевод — одной командой:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --migrate
+AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --migrate
 ```
 
 Миграция возвращает штатный WireGuard в исходное состояние (порты, редиректы), переносит слой на интерфейсы `antizapret-awg`/`vpn-awg` и рандомный порт, сохраняя ключи клиентов. Клиентские конфиги при этом придётся раздать заново: у `keep` меняется порт `Endpoint`, у `replace` — ещё и туннельный IP.
