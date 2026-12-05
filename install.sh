@@ -115,6 +115,8 @@ if [ ! -f "$SELF_DIR/patches/antizapret-awg-integration.sh" ]; then
     exec env AWG_NO_BOOTSTRAP=1 bash "$BOOT_DIR/repo/install.sh" "$@"
 fi
 REPO_DIR="$SELF_DIR"
+# Mirrors advertise rollback and AWG_UPDATE_RESULT to the Telegram worker.
+# AWG_SAFE_UPDATE_API=1
 if [[ ${1:-} == --safe-update ]]; then
     [ "$#" = 1 ] || { echo "--safe-update запускается отдельно" >&2; exit 2; }
     exec python3 -B "$REPO_DIR/overlay/bin/safe_update.py" "$REPO_DIR"
@@ -939,12 +941,12 @@ menu_existing() {
     echo "   2) Обновить обфускацию (новый профиль, настройки прежние;"
     echo "      конфиги клиентов раздать заново)"
     echo "   3) Telegram-бот: установить / обновить токен / удалить"
-    echo "   4) Обновить и при желании добавить 3.1. Действующие клиенты"
-    echo "      сохранят свои настройки  [по умолчанию]"
+    echo "   4) Безопасное обновление с бэкапом, проверкой и откатом [по умолчанию]"
     echo "   5) Удалить слой полностью (ваниль останется работать)"
     echo "   6) Адрес подключения клиентов 2.0 и 3.1 (домен или IP)"
     echo "   7) Посмотреть или сменить UDP-порты 2.0 и 3.1"
     echo "   8) Домен маскировки клиентов 3.1"
+    echo "   9) Добавить отдельный профиль 3.1"
     echo "   0) Выход"
     local m b
     read -rp "Выбор [4]: " m
@@ -985,8 +987,10 @@ menu_existing() {
         6) configure_endpoints ;;
         7) python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --ports ;;
         8) python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --mimic31 ;;
+        9) exec python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --add31 ;;
+        4) exec bash "$REPO_DIR/update.sh" "$REPO_BRANCH" ;;
         0) log "Выход" ;;
-        *) update_layer ;;
+        *) err "Неизвестный пункт"; exit 2 ;;
     esac
     exit 0
 }

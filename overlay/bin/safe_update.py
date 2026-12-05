@@ -2,6 +2,8 @@
 """Unattended update of an existing installation. Keep the verified archive on failure."""
 import fcntl
 import hashlib
+import json
+import time
 import os
 from pathlib import Path
 import subprocess
@@ -18,6 +20,17 @@ DEST = Path("/opt/antizapret-awg")
 UNIT = Path("/etc/systemd/system/awg-bot.service")
 PREFIX = ".layer-"
 LOCK = Path("/run/antizapret-awg.lock")
+
+
+def report(phase, target):
+    # Bot reporting is optional. A messaging failure must never roll back a healthy server.
+    path = os.environ.get("AWG_UPDATE_RESULT")
+    if path:
+        data = dict(phase=phase, backup=str(target), time=int(time.time()))
+        try:
+            archive.atomic(Path(path), json.dumps(data).encode())
+        except OSError:
+            print("Не удалось записать статус для бота", file=sys.stderr)
 
 
 def check(condition, message):
@@ -87,10 +100,12 @@ class UpdateFailure(RuntimeError):
 
 def recover(stage, target, entries, before, services, cause):
     print(f"Ошибка обновления или проверки — {cause}", file=sys.stderr, flush=True)
+    report("recovering", target)
     print(f"Возвращаю предыдущую версию из {target}", flush=True)
     try:
         rollback.restore(stage, ETC, DEST, entries, before, active, run)
     except Exception as exc:
+        report("recovery_failed", target)
         raise UpdateFailure(f"Откат не завершён. Проверьте службы и архив {target}. Ошибка — {exc}", 3) from exc
     print("Файлы возвращены. Повторно проверяю службы и туннели.", flush=True)
     try:
@@ -103,8 +118,10 @@ def recover(stage, target, entries, before, services, cause):
         if before[3] is not None:
             check(active("awg-bot") == before[3], "Проверьте состояние Telegram-бота")
     except Exception as exc:
+        report("recovery_failed", target)
         raise UpdateFailure(f"Файлы возвращены, но повторная проверка не прошла. "
                             f"Проверьте сервер вручную. Архив {target}. Ошибка — {exc}", 3) from exc
+    report("rolled_back", target)
     raise UpdateFailure(f"Обновление отменено. Предыдущая версия восстановлена и проверена. "
                         f"Архив — {target}", 2) from cause
 
@@ -140,8 +157,10 @@ def update(repo, folder):
         entries = rollback.load(stage, DEST)
         before = rollback.status(services, active, bot_active)
         try:
+            report("updating", target)
             print(f"2/3 Обновляю {branch} до {revision[:12]} без диалога", flush=True)
             run("bash", repo / "install.sh", "--update", env=dict(os.environ, AWG_VERIFY_UPDATE="1"))
+            report("checking", target)
             print("3/3 Проверяю установленную версию, настройки и туннели", flush=True)
             check((DEST / (PREFIX + "branch")).read_text().strip() == branch and
                   (DEST / (PREFIX + "rev")).read_text().strip() == short
@@ -152,6 +171,7 @@ def update(repo, folder):
             check_live(services)
         except (Exception, KeyboardInterrupt) as exc:
             recover(stage, target, entries, before, services, exc)
+    report("ok", target)
     print(f"Обновление и проверка прошли успешно. Резервная копия — {target}")
 
 
