@@ -103,6 +103,7 @@ table ip antizapret {
 }
 """)
     for proto in ("tcp", "udp"):
+        run("iptables", "-A", "INPUT", "-s", "10.28.0.0/15", "-p", proto, "!", "--dport", "53", "-j", "DROP")
         run("iptables", "-t", "nat", "-A", "PREROUTING", "-s", "10.29.0.0/16", "-p", proto,
             "--dport", "53", "-j", "DNAT", "--to-destination", "127.1.1.1")
     run("ip", "link", "add", "awg-fixture", "type", "dummy")
@@ -113,6 +114,22 @@ table ip antizapret {
     n.IPS.write_text(", 198.18.0.0/15, 93.184.216.34/32")
     c = m.initial(argparse.Namespace(host="127.0.0.1", sni="lab.test", port=18443, base=""), m.XR)
     nets = n.discover(c, fresh=True, check_port=True)
+    run("nft", "-f", "-", data="""
+table ip conflict {
+ set taken { type inet_service; elements = {18443}; }
+ chain pre {
+  type nat hook prerouting priority dstnat; policy accept;
+  tcp dport @taken redirect to :50443
+ }
+}
+""")
+    try:
+        n.discover(c, check_port=True)
+    except ValueError as exc:
+        assert "NAT" in str(exc), exc
+    else:
+        raise AssertionError("Missed named NAT set")
+    run("nft", "delete", "table", "ip", "conflict")
     assert c["az"] == "10.29.239.0/24"
     c["users"]["alice"] = u = p.new_user()
     for name, data in units.units(c).items():
@@ -160,7 +177,8 @@ while True:
     s.sendto(peer[0].encode(), peer)
 """)
     start("dnsmasq", "-k", "--no-resolv", "--no-hosts", "--bind-interfaces", "--user=root",
-          "--listen-address=127.1.1.1", "--address=/blocked.test/" + fake, "--address=/direct.test/93.184.216.35")
+          "--listen-address=127.1.1.1", "--address=/localhost/127.0.0.1",
+          "--address=/blocked.test/" + fake, "--address=/direct.test/93.184.216.35")
     sessions = [awg_session(os.environ["AWG_PEER"], v) for v in (True, False)] if os.getenv("AWG_PEER") else []
     for exchange in sessions:
         exchange()
@@ -172,7 +190,7 @@ while True:
     start(*ns, "setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups",
           "xray", "run", "-c", str(tmp / "srv.json"))
     start("systemd-socket-activate", "-l", "127.0.0.1:18443", "/usr/lib/systemd/systemd-socket-proxyd",
-          p.addr(c, "vpn") + ":14443")
+          p.addr(c, "transit") + ":14443")
     time.sleep(.6)
     for mode in p.MODES:
         client = p.client(c, u, mode, nets)
@@ -193,6 +211,22 @@ while True:
             assert fetch("93.184.216.35") == "93.184.216.1"
             assert fetch("direct.test") == "93.184.216.1"
             fetch("198.18.0.8", False)
+            # Independent post-DNAT protection must survive loss of the main table.
+            run(*wan, "ip", "addr", "add", "192.168.201.1/32", "dev", "web")
+            run("ip", "route", "add", "192.168.201.1/32", "via", real)
+            run("curl", "-fsS", "--max-time", "2", "http://192.168.201.1:8080/")
+            run("nft", "add", "element", "ip", "antizapret", "mapping", "{ 198.18.0.9 : 192.168.201.1 }")
+            saved = run("nft", "list", "table", "inet", "azvl")
+            run("nft", "delete", "table", "inet", "azvl")
+            assert not n.healthy(c)
+            response = sp.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "2",
+                               "--socks5-hostname", "127.0.0.1:10808", "http://198.18.0.9:8080/"],
+                              capture_output=True, text=True)
+            assert response.stdout == "000"
+            run("nft", "-f", "-", data=saved)
+            run("nft", "delete", "element", "ip", "antizapret", "mapping", "{ 198.18.0.9 }")
+            run("ip", "route", "del", "192.168.201.1/32")
+            print("Isolation survives primary table loss", flush=True)
         else:
             assert fetch("93.184.216.35") == p.addr(c, mode)
             fetch("127.0.0.1", False)
@@ -219,7 +253,7 @@ while True:
 try:
     test()
 except Exception:
-    for f in tmp.glob("log*"):
+    for f in tmp.glob("log[0-9]*"):
         print(f.name, f.read_text()[-2000:])
     raise
 finally:

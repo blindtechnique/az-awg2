@@ -5,6 +5,12 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import hashlib
+import os
+import fcntl
+from contextlib import contextmanager
+import tempfile
+import ports
 
 from profiles import addr, require, routes
 
@@ -15,6 +21,22 @@ OWNER = Path("/run/az-vless.owner")
 IPS = Path("/etc/wireguard/ips")
 SERVICES = Path("/etc/amnezia/amneziawg/services.env")
 PRIVATE = "0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,198.18.0.0/15,224.0.0.0/3"
+
+
+@contextmanager
+def allocation_lock():
+    with open("/run/antizapret-awg.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def save_owner(owner, phase):
+    owner["phase"] = phase
+    with tempfile.NamedTemporaryFile(dir=OWNER.parent, delete=False, mode="w") as f:
+        json.dump(owner, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, OWNER)
 
 
 def run(*args, data=None):
@@ -73,6 +95,16 @@ def discover(c, fresh=False, check_port=False):
                 and not any(net.overlaps(x) for x in used), "Конфликт подсети " + mode)
     if fresh:
         c["fake"] = fake
+    pool = ip.IPv4Network("192.168.240.0/20")
+    occupied = used + [ip.IPv4Network(s) for s in nets]
+    if "transit" not in c:
+        candidate = next((s for s in pool.subnets(new_prefix=30)
+                          if not any(s.overlaps(x) for x in occupied)), None)
+        require(candidate, "Нет свободной транзитной /30")
+        c["transit"] = str(candidate)
+    transit = ip.IPv4Network(c["transit"])
+    require(transit.prefixlen == 30 and transit.subnet_of(pool) and
+            not any(transit.overlaps(s) for s in occupied), "Занята транзитная сеть VLESS")
     require(c["fake"] == fake, "Изменился Fake IP. Нужна перенастройка VLESS")
     port = c["port"]
     iptables = run("iptables-save", "-t", "nat")
@@ -82,8 +114,8 @@ def discover(c, fresh=False, check_port=False):
                     and "--to-destination 127.1.1.1" in line for line in iptables.splitlines()),
                 "Не найден штатный DNS DNAT AntiZapret для " + proto)
     # Omit potentially large dynamic Fake IP maps during the periodic check.
-    nat = iptables + "\n" + run("nft", "--terse", "list", "ruleset")
-    require(not redirected(nat, port), f"TCP {port} занят перенаправлением NAT")
+    require(not redirected(iptables, port), f"TCP {port} занят перенаправлением NAT")
+    ports.check(run, port)
     if check_port:
         require(not run("ss", "-H", "-ltn", "sport", "=", f":{port}").strip(), f"TCP {port} занят")
     return nets
@@ -91,6 +123,7 @@ def discover(c, fresh=False, check_port=False):
 
 def guards(c):
     az, vpn, dns, fake = addr(c, "az"), addr(c, "vpn"), addr(c, "az", 1), c["fake"]
+    gateway, backend = addr(c, "transit", 1), addr(c, "transit")
     # A miss in AntiZapret's map must never escape via the default route.
     host = f"""
 table inet azvl {{
@@ -112,6 +145,12 @@ table inet azvl {{
 """
     inner = f"""
 table inet azvl {{
+ chain input {{
+  type filter hook input priority 0; policy drop;
+  ct state established,related accept
+  iifname "lo" accept
+  iifname "{PEER}" ip saddr {gateway} ip daddr {backend} tcp dport 14443 accept
+ }}
  chain output {{
   type filter hook output priority 0; policy accept;
   ct state established,related accept
@@ -123,72 +162,124 @@ table inet azvl {{
  }}
 }}
 """
-    return host, inner
+    # Independent post-DNAT check, before the local/forward decision. Survives
+    # loss of the primary table. DNS exceptions must have been DNS before NAT.
+    fence = f"""
+table ip azvl_fence {{
+ chain translated {{
+  type filter hook prerouting priority -40; policy accept;
+  iifname != "{DEV}" return
+  ip saddr {backend} ip daddr {gateway} tcp sport 14443 ct state established accept
+  ip saddr != {{ {az}, {vpn} }} drop
+  ip daddr {{ 127.1.1.1, 127.2.2.2 }} ct original proto-dst 53 meta l4proto {{ tcp, udp }} th dport 53 accept
+  fib daddr type local drop
+  ip daddr {fake} drop
+  ip daddr {{ {PRIVATE} }} drop
+ }}
+}}
+"""
+    return host, inner, fence
 
 
 def present():
     ns = NS in [s.split()[0] for s in run("ip", "netns", "list").splitlines() if s]
     dev = any(r["ifname"] == DEV for r in json.loads(run("ip", "-j", "link")))
-    table = "table inet azvl" in run("nft", "list", "tables").splitlines()
-    return ns, dev, table
+    tables = run("nft", "list", "tables").splitlines()
+    return ns, dev, "table inet azvl" in tables, "table ip azvl_fence" in tables
 
 
 def owned():
     """Never adopt/delete a replacement interface, namespace or firewall table."""
-    ns, dev, table = present()
+    ns, dev, table, fence = present()
     owner = json.loads(OWNER.read_text())
     if ns:
-        require(Path("/run/netns", NS).stat().st_ino == owner.get("inode"), "Чужой namespace")
+        require(Path("/run/netns", NS).stat().st_ino == owner.get("inode"),
+                "Не подтверждён владелец namespace. Проверьте /run/az-vless.owner и inode")
     if dev:
         link = json.loads(run("ip", "-j", "link", "show", DEV))[0]
         require(link.get("ifalias") == owner["tag"], "Чужой veth")
     if table:
         require('comment "' + owner["tag"] + '"' in run("nft", "list", "table", "inet", "azvl"),
                 "Чужая таблица nft")
-    return ns, dev, table
+    if fence:
+        require('comment "' + owner["tag"] + '"' in run("nft", "list", "table", "ip", "azvl_fence"),
+                "Чужая защитная таблица nft")
+    return ns, dev, table, fence
 
 
-def healthy():
+def revision(c):
+    return hashlib.sha256(json.dumps([guards(c), c["az"], c["vpn"], c["transit"]]).encode()).hexdigest()
+
+
+def healthy(c):
     if not OWNER.exists() or not all(owned()):
         return False
     owner = json.loads(OWNER.read_text())
+    if owner.get("revision") != revision(c):
+        return False
+    ns = ("ip", "netns", "exec", NS)
+    if Path("/proc/sys/net/ipv4/conf", DEV, "route_localnet").read_text().strip() != "1":
+        return False
+    for prefix, dev, index in (((), DEV, 1), (ns, PEER, 2)):
+        link = json.loads(run(*prefix, "ip", "-j", "-4", "addr", "show", "dev", dev))[0]
+        actual = {(x["local"], x["prefixlen"]) for x in link["addr_info"]}
+        if "UP" not in link["flags"] or any((addr(c, k, index), bits) not in actual
+                for k, bits in (("az", 24), ("vpn", 24), ("transit", 30))):
+            return False
+    default = json.loads(run(*ns, "ip", "-j", "route", "show", "default"))
+    if len(default) != 1 or (default[0].get("gateway"), default[0].get("dev"), default[0].get("prefsrc")) != (
+            addr(c, "vpn", 1), PEER, addr(c, "vpn")):
+        return False
+    for mode in ("az", "vpn"):
+        route = json.loads(run(*ns, "ip", "-j", "route", "get", "1.1.1.1", "from", addr(c, mode)))
+        if not route or (route[0].get("gateway"), route[0].get("dev")) != (addr(c, "vpn", 1), PEER):
+            return False
     return (owner.get("rules") == run("nft", "list", "table", "inet", "azvl")
+            and owner.get("fence") == run("nft", "list", "table", "ip", "azvl_fence")
             and owner.get("inner") == run("ip", "netns", "exec", NS, "nft", "list", "table", "inet", "azvl"))
 
 
 def down():
     if not OWNER.exists():
         return
-    ns, dev, table = owned()
+    ns, dev, table, fence = owned()
     if dev:
         run("ip", "link", "del", DEV)
     if ns:
         run("ip", "netns", "del", NS)
     if table:
         run("nft", "delete", "table", "inet", "azvl")
+    if fence:
+        run("nft", "delete", "table", "ip", "azvl_fence")
     OWNER.unlink()
 
 
 def up(c):
     discover(c)
     require(not any(present()) and not OWNER.exists(), "Заняты ресурсы az-vless")
-    host, inner = guards(c)
+    host, inner, fence = guards(c)
     ns = ("ip", "netns", "exec", NS)
-    owner = {"tag": "azvl-" + secrets.token_hex(12)}
+    owner = {"tag": "azvl-" + secrets.token_hex(12), "phase": "create-namespace"}
     host = host.replace("table inet azvl {", 'table inet azvl {\n comment "' + owner["tag"] + '";')
+    fence = fence.replace("table ip azvl_fence {", 'table ip azvl_fence {\n comment "' + owner["tag"] + '";')
     with OWNER.open("x") as f:
         json.dump(owner, f)
     try:
         run("ip", "netns", "add", NS)
         owner["inode"] = Path("/run/netns", NS).stat().st_ino
-        OWNER.write_text(json.dumps(owner))
-        run("ip", "link", "add", DEV, "type", "veth", "peer", "name", PEER, "netns", NS)
-        run("ip", "link", "set", DEV, "alias", owner["tag"])
-        run("nft", "-f", "-", data=host)
+        save_owner(owner, "create-veth")
+        # Create inside the owned namespace, tag before publishing the host end.
+        run(*ns, "ip", "link", "add", DEV, "type", "veth", "peer", "name", PEER)
+        run(*ns, "ip", "link", "set", DEV, "alias", owner["tag"])
+        run(*ns, "ip", "link", "set", DEV, "netns", str(os.getpid()))
+        save_owner(owner, "install-guards")
+        run("nft", "-f", "-", data=host + fence)
         run(*ns, "nft", "-f", "-", data=inner)
         for mode in ("az", "vpn"):
             run("ip", "addr", "add", addr(c, mode, 1) + "/24", "dev", DEV)
             run(*ns, "ip", "addr", "add", addr(c, mode) + "/24", "dev", PEER)
+        run("ip", "addr", "add", addr(c, "transit", 1) + "/30", "dev", DEV)
+        run(*ns, "ip", "addr", "add", addr(c, "transit") + "/30", "dev", PEER)
         local = Path("/proc/sys/net/ipv4/conf", DEV, "route_localnet")
         if local.read_text().strip() != "1":
             local.write_text("1\n")
@@ -197,9 +288,11 @@ def up(c):
             run(*ns, "ip", "link", "set", dev, "up")
         run(*ns, "ip", "route", "add", "default", "via", addr(c, "vpn", 1), "src", addr(c, "vpn"))
         owner["rules"] = run("nft", "list", "table", "inet", "azvl")
+        owner["fence"] = run("nft", "list", "table", "ip", "azvl_fence")
+        owner["revision"] = revision(c)
         owner["inner"] = run(*ns, "nft", "list", "table", "inet", "azvl")
-        OWNER.write_text(json.dumps(owner))
-        require(healthy(), "Не удалось проверить изоляцию VLESS")
+        save_owner(owner, "ready")
+        require(healthy(c), "Не удалось проверить изоляцию VLESS")
     except BaseException:
         down()
         raise

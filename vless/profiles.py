@@ -1,5 +1,8 @@
 """Pure Xray configuration builders. Never read AWG client keys."""
 import ipaddress as ip
+import base64
+import hmac
+import subprocess
 import re
 import secrets
 import time
@@ -38,6 +41,14 @@ def validate(c):
     for k in ("private", "public"):
         require(re.fullmatch(r"[\w-]{43}", c[k], re.ASCII), "Некорректный ключ Reality")
     require(re.fullmatch("[a-f0-9]{16}", c["sid"]), "Некорректный shortId")
+    # RFC 8410 PKCS#8 X25519. Only the public SPKI leaves OpenSSL on stdout.
+    secret = base64.urlsafe_b64decode(c["private"] + "=")
+    result = subprocess.run(["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+                            input=bytes.fromhex("302e020100300506032b656e04220420") + secret,
+                            capture_output=True, timeout=5)
+    public = base64.urlsafe_b64encode(result.stdout[-32:]).decode().rstrip("=")
+    require(result.returncode == 0 and len(result.stdout) == 44 and hmac.compare_digest(public, c["public"]),
+            "Ключи Reality не образуют пару")
     ids, tokens = set(), set()
     for name, user in c["users"].items():
         require(re.fullmatch(NAME, name) and type(user["expires"]) is int
@@ -104,7 +115,7 @@ def server(c):
                 policy=dict(levels={"0": dict(statsUserUplink=True, statsUserDownlink=True)}),
                 api=dict(tag="api", listen="127.0.0.1:10085", services=["StatsService"]),
                 dns=dict(servers=[addr(c, "az", 1)], tag="resolver", queryStrategy="UseIPv4"),
-                inbounds=[dict(listen=addr(c, "vpn"), port=14443, protocol="vless",
+                inbounds=[dict(listen=addr(c, "transit"), port=14443, protocol="vless",
                                settings=dict(clients=clients, decryption="none"), streamSettings=reality(c, True))],
                 outbounds=[dict(protocol="blackhole", tag="deny"),
                            dict(protocol="freedom", tag="az-dns", sendThrough=addr(c, "az"),

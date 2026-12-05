@@ -103,9 +103,16 @@ def port_input(label, default, used):
         print("Нужен свободный UDP-порт 1–65535. Проверьте также резерв AntiZapret.")
 
 
+VLESS_RESERVATION = Path("/etc/antizapret-vless/reserved.json")
+
+
 def allocate(old, requested, layers, interactive=False):
     used = occupied_ports(old)
     networks = [ipaddress.ip_network(v + ".0/24") for k, v in old.items() if "SUBNET" in k and v]
+    # A stopped VLESS namespace has no routes. Honour its persistent reservation
+    # while holding the same allocation lock. Never open VLESS credentials.
+    if VLESS_RESERVATION.exists():
+        networks.extend(ipaddress.IPv4Network(v) for v in json.loads(VLESS_RESERVATION.read_text()))
     for row in json.loads(run("ip", "-j", "-4", "route", "show", "table", "all").stdout):
         dst = row.get("dst", "default")
         if dst != "default":

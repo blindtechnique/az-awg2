@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,17 +28,26 @@ CTL = Path(units.CTL)
 UNIT = Path("/etc/systemd/system")
 XR = CURRENT / "xray"
 SRC = Path(__file__).resolve().parent
-FILES = ("manage.py", "profiles.py", "network.py", "units.py", "feed.py")
+FILES = ("manage.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py")
 CORE = "az-vless.service"
 NETWORK = "az-vless-net.service"
 ENTRY = "az-vless-entry.socket"
 PROXY = "az-vless-entry.service"
 SUB = "az-vless-feed.socket"
 TIMER = "az-vless-sync.timer"
+CONFIRM = Path("/run/az-vless-confirm")
 
 
 def encode(x):
     return (json.dumps(x, sort_keys=True, indent=2) + "\n").encode()
+
+
+def durable(path):
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def write(path, data, mode=0o600):
@@ -48,6 +59,7 @@ def write(path, data, mode=0o600):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        durable(path)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
@@ -59,6 +71,7 @@ def point(path, target):
     tmp = path.with_name("." + path.name + secrets.token_hex(8))
     tmp.symlink_to(target)
     os.replace(tmp, path)
+    durable(path)
 
 
 def system(*args):
@@ -104,14 +117,16 @@ def check(binary, cfg):
         net.run(binary, "run", "-test", "-c", path)
 
 
-def build(c, nets, binary):
+def build(c, nets, binary, verify=True):
     p.validate(c)
     server = p.server(c)
-    check(binary, server)
+    if verify:
+        check(binary, server)
     feed = {}
     sample = next((u for u in c["users"].values() if p.active(u)), None) or p.new_user()
-    for mode in p.MODES:
-        check(binary, p.client(c, sample, mode, nets))
+    if verify:
+        for mode in p.MODES:
+            check(binary, p.client(c, sample, mode, nets))
     if c["base"]:
         for u in c["users"].values():
             if p.active(u):
@@ -139,27 +154,101 @@ def counters():
     return {r["name"]: int(r.get("value", 0)) for r in json.loads(raw).get("stat") or []}
 
 
-def activate(c, restart=True):
+def close_access():
+    # Stop listeners first, including active proxy connections. Stopping only
+    # the socket would leave existing connections and the old UUIDs alive.
+    system("stop", ENTRY, SUB, PROXY, CORE)
+
+
+def generation():
+    invocation = system("show", "--property=InvocationID", "--value", CORE).strip()
+    p.require(re.fullmatch("[0-9a-f]{32}", invocation) and int(invocation, 16), "Нет идентификатора запуска Xray")
+    return encode(dict(invocation=invocation, release=str(CURRENT.readlink()),
+                       config=hashlib.sha256(SERVER.read_bytes()).hexdigest()))
+
+
+def applied(c):
+    marker = ETC / "active.json"
+    return (marker.exists() and live(CORE) and live(ENTRY) and live(TIMER)
+            and live(SUB) == bool(c["base"]) and marker.read_bytes() == generation())
+
+
+def path_check(c, domain="", port=443, checked=False):
+    p.require(checked or net.healthy(c), "Нарушены адреса, маршрут или изоляция VLESS")
+    try:
+        with socket.create_connection((p.addr(c, "transit"), 14443), timeout=2,
+                                      source_address=(p.addr(c, "transit", 1), 0)):
+            pass
+    except OSError as exc:
+        raise ValueError("Хост не может подключиться к входу Xray") from exc
+    if domain:
+        p.hostname(domain)
+        p.require(1 <= port <= 65535, "Неверный порт проверки")
+    return json.loads(net.run("ip", "netns", "exec", net.NS, "/usr/bin/python3", "-I",
+                              CURRENT / "probe.py", p.addr(c, "az"), p.addr(c, "az", 1),
+                              c["fake"], domain, str(port)))
+
+
+def activate(c, rebuild=False):
     system("daemon-reload")
-    system("enable", CORE, ENTRY, TIMER)
-    if restart:
-        system("restart", CORE)
-    else:
-        system("start", CORE)
+    # Boot through reconciliation, never expose yesterday's credentials
+    # before checking expiry, network ownership and pending operations.
+    system("disable", CORE, ENTRY, SUB)
+    if not live(TIMER):
+        system("enable", "--now", TIMER)
+    if rebuild or not net.healthy(c):
+        system("stop", NETWORK)
+        net.down()
+        system("start", NETWORK)
+    system("restart", CORE)
     ready()
-    system("start", ENTRY, TIMER)
+    # After rollback this process still imports the rejected release. Verify
+    # with the same installed code that actually built the namespace.
+    net.run(CTL, "net-check")
+    write(ETC / "active.json", generation())
+    system("start", ENTRY)
     if c["base"]:
-        system("enable", "--now", SUB)
-    else:
-        system("disable", "--now", SUB)
+        system("start", SUB)
+    p.require(applied(c), "Не подтверждён запуск VLESS")
 
 
-def apply(c, release=None, fresh=False):
-    old = None if fresh else read()
+def file_mode(path):
+    return 0o644 if path.parent == UNIT or path.name == "resolv.conf" else 0o600
+
+
+def reserve(c):
+    # Shared only while choosing/reserving addresses. Never wait for systemd
+    # while holding the AWG lock. AWG needs only these two public subnet names.
+    with net.allocation_lock():
+        nets = net.discover(c)
+        write(ETC / "reserved.json", encode([c["az"], c["vpn"]]))
+        return nets
+
+
+def release_reservation():
+    with net.allocation_lock():
+        (ETC / "reserved.json").unlink(missing_ok=True)
+
+
+def withdrawn(old, new):
+    # Replacing a token also withdraws access, even when the UUIDs stay unchanged.
+    return sorted(name for name, user in old.get("users", {}).items()
+                  if new["users"].get(name) != user or not p.active(user))
+
+
+def apply(c, release=None, fresh=False, recovering=False, periodic=False):
+    old = None if fresh or recovering else read()
     p.validate(c)
-    port_change = fresh or old["port"] != c["port"]
-    nets = net.discover(c, check_port=port_change)
-    files = build(c, nets, (release or CURRENT) / "xray")
+    pending = ETC / "pending.json"
+    revoking = bool(old and withdrawn(old, c))
+    if revoking or recovering:
+        # A failed DNS/NAT preflight must not silently keep withdrawn credentials
+        # live. Persist the new ACL before doing any fallible network work.
+        write(pending, encode(c))
+        close_access()
+    nets = net.discover(c, check_port=fresh or (not recovering and old["port"] != c["port"]))
+    binary = (release or CURRENT) / "xray"
+    files = build(c, nets, binary, verify=not periodic)
     files.update({UNIT / name: content.encode() for name, content in units.units(c).items()})
     before = {path: path.read_bytes() if path.exists() else None for path in files}
     changed = [path for path in files if files[path] != before[path]]
@@ -171,49 +260,71 @@ def apply(c, release=None, fresh=False):
     else:
         p.require(previous and CTL.is_symlink() and CTL.readlink() == CURRENT / "manage.py",
                   "Повреждена установка VLESS")
-    restart = bool(release or SERVER in changed)
-    if (not release and set(changed) <= {FEED, STATE} and all(live(u) for u in (CORE, ENTRY, TIMER))
-            and live(SUB) == bool(c["base"])):
-        # Ordinary list refreshes never reload systemd or interrupt clients.
-        try:
-            for path in changed:
-                write(path, files[path])
-        except BaseException:
-            for path in changed:
-                write(path, before[path])
-            raise
+    if not fresh and not recovering and not release and set(changed) <= {FEED} and applied(c) and net.healthy(c):
+        reservation = ETC / "reserved.json"
+        if not reservation.exists() or reservation.read_bytes() != encode([c["az"], c["vpn"]]):
+            reserve(c)
+        path_check(c, checked=True)
+        if changed:
+            if periodic:
+                build(c, nets, binary)
+            write(FEED, files[FEED])
         return
+
+    if periodic:
+        build(c, nets, binary)
+    reserve(c)
+    # Record intent before publishing any file. A killed writer leaves the
+    # desired state available to sync. A revocation is never rolled back.
+    write(pending, encode(c))
     try:
+        if not fresh:
+            close_access()
+            if release:
+                system("stop", NETWORK)
         if release:
             point(CURRENT, release)
         if fresh:
             point(CTL, CURRENT / "manage.py")
-        if port_change and not fresh:
-            system("stop", ENTRY, PROXY)
         for path in changed:
-            write(path, files[path], 0o644 if path.parent == UNIT or path.name == "resolv.conf" else 0o600)
-        activate(c, restart)
+            write(path, files[path], file_mode(path))
+        activate(c, rebuild=bool(release))
+        pending.unlink()
+        durable(pending)
     except BaseException:
+        with contextlib.suppress(Exception):
+            close_access()
+        if recovering or revoking:
+            raise
         if fresh:
             with contextlib.suppress(Exception):
-                system("disable", "--now", ENTRY, TIMER, SUB, CORE)
+                system("disable", "--now", TIMER, ENTRY, SUB, CORE)
+        if release:
             with contextlib.suppress(Exception):
-                system("stop", PROXY, NETWORK)
-        elif port_change:
-            with contextlib.suppress(Exception):
-                system("stop", ENTRY, PROXY)
+                system("stop", NETWORK)
+                net.down()
         for path in changed:
             if before[path] is None:
                 path.unlink(missing_ok=True)
             else:
-                write(path, before[path], 0o644 if path.parent == UNIT or path.name == "resolv.conf" else 0o600)
+                write(path, before[path], file_mode(path))
         if release:
             point(CURRENT, previous)
         if fresh:
             CTL.unlink(missing_ok=True)
+            (ETC / "active.json").unlink(missing_ok=True)
+            release_reservation()
             system("daemon-reload")
         else:
-            activate(old)
+            write(pending, encode(old))
+            # Pre-transit releases cannot safely reopen with the old topology.
+            if "transit" in old:
+                activate(old, rebuild=bool(release))
+            else:
+                system("daemon-reload")
+                system("disable", "--now", CORE, ENTRY, SUB, TIMER)
+        pending.unlink(missing_ok=True)
+        durable(pending)
         raise
 
 
@@ -222,11 +333,18 @@ def remove(c):
     system("disable", "--now", TIMER, ENTRY, SUB, CORE)
     system("stop", PROXY, NETWORK)
     net.down()
+    # Retained state must never resurrect an interrupted withdrawal on reinstall.
+    pending = ETC / "pending.json"
+    if pending.exists():
+        desired = json.loads(pending.read_bytes())
+        p.validate(desired)
+        write(STATE, encode(desired))
     for name in units.units(c):
         (UNIT / name).unlink(missing_ok=True)
     CTL.unlink()
     point(CURRENT, None)
-    for path in (SERVER, FEED, ETC / "resolv.conf"):
+    release_reservation()
+    for path in (SERVER, FEED, ETC / "resolv.conf", ETC / "active.json", ETC / "pending.json"):
         path.unlink(missing_ok=True)
     system("daemon-reload")
     print("VLESS отключён. Сохранены закрытое состояние и версии модуля. Для возврата используйте install --restore.")
@@ -240,22 +358,49 @@ def export(c, name):
                 link=p.link(c, u, name), subscription=c["base"] + "/" + u["token"] if c["base"] else "")
 
 
-def sync(c):
-    # Expiry must also be enforced when upstream routes are missing or invalid.
-    expired = [n for n, u in c["users"].items() if not p.active(u)]
-    for n in expired:
-        del c["users"][n]
+def sync():
     try:
-        net.discover(c)
-        if not net.healthy():
-            system("stop", ENTRY, PROXY, CORE)
-            system("restart", NETWORK)
-            p.require(net.healthy(), "Утрачена изоляция VLESS")
-        apply(c)
+        pending = ETC / "pending.json"
+        c = json.loads(pending.read_bytes()) if pending.exists() else read()
+        p.validate(c)
+        expired = [n for n, u in c["users"].items() if not p.active(u)]
+        for name in expired:
+            del c["users"][name]
+        apply(c, recovering=pending.exists(), periodic=True)
     except Exception:
-        # Never keep accepting expired UUIDs or serving stale split routes.
-        system("stop", ENTRY, PROXY, CORE, SUB)
+        close_access()
         raise
+
+
+def ticket(c, action, name, admin):
+    user = c["users"][name]
+    p.require(p.active(user), "Срок истёк")
+    # Atomic replacement invalidates even a delete followed by an identical restore.
+    stat = STATE.stat() if STATE.exists() else None
+    generation_id = [stat.st_ino, stat.st_ctime_ns] if stat else None
+    return dict(action=action, name=name, admin=admin, state=generation_id,
+                revision=hashlib.sha256(encode(user)).hexdigest())
+
+
+def confirmation(c, a):
+    directory = CONFIRM
+    directory.mkdir(mode=0o700, exist_ok=True)
+    now = time.time()
+    for path in directory.glob("*.json"):
+        if now - path.stat().st_mtime > 120:
+            path.unlink(missing_ok=True)
+    if a.cmd == "prepare":
+        nonce = secrets.token_hex(16)
+        write(directory / (nonce + ".json"), encode(dict(ticket(c, a.action, a.name, a.admin), until=now+120)))
+        print(json.dumps(nonce))
+        return
+    p.require(re.fullmatch("[0-9a-f]{32}", a.nonce), "Неверное подтверждение")
+    path = directory / (a.nonce + ".json")
+    saved = json.loads(path.read_bytes())
+    path.unlink()
+    p.require(saved.pop("until") >= now and saved == ticket(c, saved["action"], saved["name"], a.admin),
+              "Подтверждение устарело")
+    a.cmd, a.name = saved["action"], saved["name"]
 
 
 def parser():
@@ -279,8 +424,22 @@ def parser():
         if cmd == "add":
             a.add_argument("--days", type=int, default=0)
     for cmd in ("backup", "restore"):
-        sub.add_parser(cmd).add_argument("file", type=Path)
-    for cmd in ("list", "stats", "doctor", "sync", "remove", "net-up", "net-down"):
+        a = sub.add_parser(cmd)
+        a.add_argument("file", type=Path)
+        if cmd == "restore":
+            a.add_argument("--plan", action="store_true")
+            a.add_argument("--active-only", action="store_true")
+    a = sub.add_parser("prepare")
+    a.add_argument("action", choices=("delete", "rotate"))
+    a.add_argument("name")
+    a.add_argument("admin", type=int)
+    a = sub.add_parser("confirm")
+    a.add_argument("nonce")
+    a.add_argument("admin", type=int)
+    a = sub.add_parser("doctor")
+    a.add_argument("--domain", default="")
+    a.add_argument("--probe-port", type=int, default=443)
+    for cmd in ("list", "stats", "sync", "remove", "net-up", "net-down", "net-check"):
         sub.add_parser(cmd)
     return ap
 
@@ -302,7 +461,7 @@ def main(a):
             p.require(1 <= a.port <= 65535, "Некорректный TCP-порт")
         net.discover(c, fresh=not a.restore, check_port=True)
         if a.plan:
-            print(json.dumps({k: c[k] for k in ("host", "sni", "port", "az", "vpn", "fake")}))
+            print(json.dumps({k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")}))
             return
         p.require(a.xray and a.sha256, "Укажите --xray и --sha256")
         release = stage(a.xray, a.sha256)
@@ -312,28 +471,54 @@ def main(a):
         p.require(not ETC.is_symlink() and ETC.stat().st_mode & 0o077 == 0, "Нужен закрытый каталог состояния")
         apply(c, release, fresh=True)
         return
-    c = read()
+    if cmd == "sync":
+        sync()
+        return
+    pending = ETC / "pending.json"
+    recovering = pending.exists()
+    if recovering:
+        p.require(cmd in ("remove", "update"), "Применение не завершено. Выполните az-vless sync")
+        c = json.loads(pending.read_bytes())
+        p.validate(c)
+    else:
+        c = read()
+    if cmd in ("prepare", "confirm"):
+        confirmation(c, a)
+        if cmd == "prepare":
+            return
+        cmd = a.cmd
     if cmd == "update":
-        apply(c, stage(a.xray, a.sha256))
+        apply(c, stage(a.xray, a.sha256), recovering=recovering)
     elif cmd == "remove":
         remove(c)
-    elif cmd == "sync":
-        sync(c)
     elif cmd == "backup":
         with a.file.open("xb") as f:
             f.write(encode(c))
     elif cmd == "restore":
         restored = json.loads(a.file.read_bytes())
+        p.validate(restored)
         p.require(all(c[k] == restored[k] for k in ("az", "vpn", "fake")), "Несовместимая сеть архива")
+        restored.setdefault("transit", c["transit"])
+        p.require(c["transit"] == restored["transit"], "Несовместимая транзитная сеть архива")
+        if a.active_only:
+            restored["users"] = {k: u for k, u in restored["users"].items()
+                                 if c["users"].get(k) == u and p.active(u)}
+        restored["users"] = {k: u for k, u in restored["users"].items() if p.active(u)}
+        summary = dict(withdraw=withdrawn(c, restored), grant_or_restore=withdrawn(restored, c))
+        print(json.dumps(summary), file=sys.stderr)
+        nets = net.discover(restored, check_port=c["port"] != restored["port"])
+        build(restored, nets, XR)
+        if a.plan:
+            return
         apply(restored)
     elif cmd == "doctor":
         nets = net.discover(c)
-        p.require(net.healthy(), "Проверьте namespace, veth и nft")
-        p.require(live(ENTRY) and live(TIMER) and live(SUB) == bool(c["base"]), "Проверьте сокеты и таймер")
+        p.require(applied(c), "Не подтверждено поколение Xray")
         ready()
+        checks = path_check(c, a.domain, a.probe_port)
         for path, data in build(c, nets, XR).items():
             p.require(path.read_bytes() == data, "Устарел " + path.name)
-        print(json.dumps({k: c[k] for k in ("host", "sni", "port", "az", "vpn", "fake")}))
+        print(json.dumps(dict(checks, **{k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})))
     elif cmd == "list":
         print(json.dumps({n: u["expires"] for n, u in c["users"].items() if p.active(u)}))
     elif cmd == "stats":
@@ -343,7 +528,7 @@ def main(a):
     else:
         if cmd == "settings":
             if all(getattr(a, k) is None for k in ("host", "port", "sni", "base")):
-                print(json.dumps({k: c[k] for k in ("host", "port", "sni", "base", "az", "vpn", "fake")}))
+                print(json.dumps({k: c.get(k) for k in ("host", "port", "sni", "base", "az", "vpn", "transit", "fake")}))
                 return
             for k in ("host", "port", "sni", "base"):
                 if getattr(a, k) is not None:
@@ -367,9 +552,12 @@ if __name__ == "__main__":
         p.require(os.geteuid() == 0, "Нужен root")
         # systemd invokes network lifecycle while the administrator holds the lock.
         if args.cmd == "net-up":
-            net.up(read())
+            with net.allocation_lock():
+                net.up(read())
         elif args.cmd == "net-down":
             net.down()
+        elif args.cmd == "net-check":
+            path_check(read())
         elif args.cmd == "install" and args.plan:
             main(args)
         else:

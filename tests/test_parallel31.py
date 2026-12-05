@@ -18,6 +18,14 @@ import parallel31 as p
 
 
 class Independent(unittest.TestCase):
+    def test_offline_vless_subnets_remain_reserved(self):
+        reservation = self.d / "reserved.json"
+        reservation.write_text(json.dumps(["10.29.12.0/24", "10.28.11.0/24"]))
+        old = dict(AZ3_SUBNET="10.29.10", VPN3_SUBNET="10.28.10")
+        with patch.object(p, "VLESS_RESERVATION", reservation):
+            picked = p.allocate(old, "38501,38502", p.TARGETS)
+            self.assertEqual([str(row[-1]) for row in picked], ["10.29.13.0/24", "10.28.12.0/24"])
+
     def test_crypto_failure_precedes_partial_deployment(self):
         dest = Path("/opt/antizapret-awg")
         with patch.object(p.client_testa, "ensure_crypto", side_effect=RuntimeError("missing crypto")), \

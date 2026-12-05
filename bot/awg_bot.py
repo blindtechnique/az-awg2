@@ -1217,6 +1217,9 @@ async def vl_menu(c, state, action):
         if op == "doctor":
             info = await vl_call("doctor")
             return await show(c, html.escape(json.dumps(info, indent=2)), nav)
+        if op == "confirm":
+            await vl_call("confirm", name, str(c.from_user.id))
+            return await show(c, "Готово. После замены ссылки скачайте новые данные.", nav)
         users = await vl_call("list")
         if op in ("menu", "page"):
             page = int(name) if name.isdigit() else 0
@@ -1233,12 +1236,10 @@ async def vl_menu(c, state, action):
         if op == "send":
             return await vl_send(c.message, name)
         if op in ("delete", "rotate"):
+            nonce = await vl_call("prepare", op, name, str(c.from_user.id))
             label = "Удалить оба профиля" if op == "delete" else "Заменить ссылку подписки"
             return await show(c, f"{label} для {name}?", kb([
-                [("Подтвердить", f"vl:ok-{op}:{name}")], back("vl:user:" + name)]))
-        if op in ("ok-delete", "ok-rotate"):
-            await vl_call(op[3:], name)
-            return await show(c, "Готово. После замены ссылки скачайте новые данные.", nav)
+                [("Подтвердить в течение 2 минут", "vl:confirm:" + nonce)], back("vl:user:" + name)]))
         stats = await vl_call("stats")
         lines = [name, "Трафик с запуска Xray, байт"]
         for mode in ("az", "vpn"):

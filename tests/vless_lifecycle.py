@@ -6,6 +6,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
+import socket
+import time
 
 SYSTEMCTL = r"""#!/bin/bash
 set -eu
@@ -31,12 +34,14 @@ start() {
         ip netns exec az-vless setpriv --reuid=nobody --regid=nogroup --clear-groups \
             /opt/antizapret-vless/current/xray run -c /tmp/fixture-server.json </dev/null >/tmp/vl-xray-log 2>&1 &
         echo $! >"$dir/pid"
+        tr -d '-' </proc/sys/kernel/random/uuid >"$dir/invocation"
     fi
     touch "$dir/$1"
 }
 op=$1
 shift
 case "$op" in
+    show) cat "$dir/invocation";;
     is-active) test -f "$dir/$2";;
     daemon-reload) ;;
     enable|disable)
@@ -62,6 +67,8 @@ def exercise(tmp, ips):
     src = Path("/etc/wireguard/ips")
     src.parent.mkdir(exist_ok=True)
     src.write_text(ips.read_text())
+    with open("/etc/hosts", "a") as hosts:
+        hosts.write("\n93.184.216.34 lab.test\n")
     shim = tmp / "systemctl"
     shim.write_text(SYSTEMCTL)
     shim.chmod(0o755)
@@ -75,15 +82,48 @@ def exercise(tmp, ips):
     def run(*cmd):
         return subprocess.check_output(cmd, text=True)
 
+    def fails(*cmd):
+        result = subprocess.run(cmd, capture_output=True)
+        assert result.returncode != 0, cmd[:2]
+
+    def login(profile, allowed):
+        cfg = json.loads(json.dumps(profile))
+        settings = json.loads(run(ctl, "settings"))
+        import ipaddress
+        backend = str(ipaddress.ip_network(settings["transit"])[2])
+        cfg["outbounds"][0]["settings"]["vnext"][0].update(address=backend, port=14443)
+        cfg["inbounds"][0]["port"] = 10811
+        path = tmp / "temporary-client.json"
+        path.write_text(json.dumps(cfg))
+        with subprocess.Popen(["xray", "run", "-c", path], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as proc:
+            try:
+                time.sleep(.4)
+                response = subprocess.run(["curl", "-fsS", "--max-time", "15" if allowed else "3",
+                                           "--noproxy", "", "--socks5-hostname", "127.0.0.1:10811",
+                                           "http://93.184.216.34:8080/"], capture_output=True)
+                assert proc.poll() is None and (response.returncode == 0) == allowed, response.stderr
+            finally:
+                proc.terminate()
+
     run(*install, *opts, "--plan")
     assert not Path(ctl).exists()
     run(*install, *opts, *args)
     run("systemd-analyze", "verify", *map(str, Path("/etc/systemd/system").glob("az-vless-*")))
     run(ctl, "add", "alice", "--days", "1")
-    run(ctl, "doctor")
+    run(ctl, "doctor", "--domain", "blocked.test", "--probe-port", "8080")
+    invocation = Path("/tmp/vl-units/invocation")
+    invocation.write_text("f" * 32)
+    fails(ctl, "doctor")
+    run(ctl, "sync")
+    assert invocation.read_text() != "f" * 32
+    reserve = Path("/etc/antizapret-vless/reserved.json")
+    wanted = reserve.read_bytes()
+    reserve.unlink()
+    run(ctl, "sync")
+    assert reserve.read_bytes() == wanted
     first = json.loads(run(ctl, "export", "alice"))
     token = first["subscription"].rsplit("/", 1)[1]
-    import socket
     def get():
         a, b = socket.socketpair()
         with a, b:
@@ -100,22 +140,101 @@ def exercise(tmp, ips):
     assert first["subscription"] != json.loads(run(ctl, "export", "alice"))["subscription"]
     run(ctl, "delete", "alice")
     assert json.loads(run(ctl, "list")) == {}
+    run(ctl, "restore", backup, "--plan")
+    assert json.loads(run(ctl, "list")) == {}
     run(ctl, "restore", backup)
     assert first == json.loads(run(ctl, "export", "alice"))
+    broken = json.loads(backup.read_text())
+    broken["public"] = "B"*43
+    bad = tmp / "bad.json"
+    bad.write_text(json.dumps(broken))
+    fails(ctl, "restore", bad)
+    assert first == json.loads(run(ctl, "export", "alice"))
+    ns = ["ip", "netns", "exec", "az-vless"]
+    run(*ns, "ip", "route", "del", "default")
+    fails(ctl, "doctor")
+    run(ctl, "sync")
+    run(ctl, "doctor")
+    assert run(*ns, "ip", "route", "show", "default").strip()
+    print("Rejected mismatched Reality keys and repaired missing route", flush=True)
+
+    # Interrupt the real writer exactly after publication and before activation.
+    run(ctl, "add", "control")
+    control = json.loads(run(ctl, "export", "control"))["vpn"]
+    login(first["vpn"], True)
+    crash = """
+import os, sys, signal
+sys.path.insert(0, '/opt/antizapret-vless/current')
+import manage as m
+m.activate = lambda *a, **kw: os.kill(os.getpid(), signal.SIGKILL)
+m.main(m.parser().parse_args(['delete', 'alice']))
+"""
+    assert subprocess.run(["python3", "-c", crash]).returncode == -9
+    assert Path("/etc/antizapret-vless/pending.json").exists()
+    assert not Path("/tmp/vl-units/pid").exists()
+    fails(ctl, "doctor")
+    run(ctl, "sync")
+    run(ctl, "doctor")
+    assert set(json.loads(run(ctl, "list"))) == {"control"}
+    login(control, True)
+    login(first["vpn"], False)
+    print("SIGKILL recovery rejected the revoked UUID and accepted the control UUID", flush=True)
+    run(ctl, "restore", backup)
     src.write_text(src.read_text() + ", 93.184.216.35/32")
     run(ctl, "sync")
     assert "93.184.216.35/32" in run(ctl, "export", "alice")
     run(ctl, "settings", "--port", "28443")
     assert ":28443?" in run(ctl, "export", "alice")
+    upgrade = tmp / "upgrade"
+    shutil.copytree(root / "vless", upgrade)
+    module = upgrade / "network.py"
+    original = module.read_text()
+    marker = 'comment "updated-guard"'
+    module.write_text(original.replace('iifname "{DEV}" drop', 'iifname "{DEV}" drop ' + marker))
+    run("python3", str(upgrade / "manage.py"), "update", *args)
+    assert marker in run("nft", "list", "table", "inet", "azvl")
+    module.write_text(original.replace('iifname "{DEV}" drop', 'invalid-test-rule'))
+    fails("python3", str(upgrade / "manage.py"), "update", *args)
+    assert marker in run("nft", "list", "table", "inet", "azvl")
+    run(ctl, "doctor")
     run("bash", str(root / "install.sh"), "--vless-update", *args)
+    assert marker not in run("nft", "list", "table", "inet", "azvl")
+    print("Live firewall update and rollback verified", flush=True)
     run(ctl, "doctor")
     run("nft", "delete", "table", "inet", "azvl")
     run(ctl, "sync")
     run(ctl, "doctor")
     run(ctl, "remove")
     assert not Path(ctl).exists() and not any(n.present())
+    if os.getenv("AZ_LEGACY_DIR"):
+        legacy = Path(os.environ["AZ_LEGACY_DIR"])
+        old = json.loads(backup.read_text())
+        old.pop("transit", None)
+        old_backup = tmp / "legacy.json"
+        old_backup.write_text(json.dumps(old))
+        run("bash", str(legacy / "install.sh"), "--vless", "--restore", old_backup, *args)
+        previous = json.loads(run(ctl, "export", "alice"))
+        run("bash", str(root / "install.sh"), "--vless-update", *args)
+        run(ctl, "doctor")
+        assert previous == json.loads(run(ctl, "export", "alice"))
+        login(previous["vpn"], True)
+        run(ctl, "remove")
+        print("Pre-transit alpha upgraded without changing credentials", flush=True)
     run(*install, "--restore", backup, *args)
     run(ctl, "doctor")
+    state = Path("/etc/antizapret-vless/state.json")
+    original = state.read_bytes()
+    state.write_text("{")
+    fails(ctl, "sync")
+    assert not Path("/tmp/vl-units/pid").exists()
+    expired = json.loads(original)
+    expired["users"]["alice"]["expires"] = 1
+    state.write_text(json.dumps(expired))
+    run(ctl, "sync")
+    assert json.loads(run(ctl, "list")) == {}
+    run(ctl, "restore", backup, "--active-only")
+    assert json.loads(run(ctl, "list")) == {}
+    print("Unreadable state closes access; expired user stays revoked on restricted restore", flush=True)
     run(ctl, "remove")
     assert not any(n.present())
     print("Installed CLI, backup, rotation, update, recovery and removal OK (simulated systemctl)")

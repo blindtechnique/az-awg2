@@ -49,7 +49,7 @@ Requires=az-vless.service
 After=az-vless.service
 [Service]
 DynamicUser=yes
-ExecStart=/usr/lib/systemd/systemd-socket-proxyd {addr(c, 'vpn')}:14443
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd {addr(c, 'transit')}:14443
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 """,
@@ -71,9 +71,9 @@ PrivateTmp=yes
 RuntimeMaxSec=10
 """,
         "az-vless-sync.timer": """[Timer]
-OnBootSec=75s
-OnUnitActiveSec=60s
-AccuracySec=5s
+OnBootSec=8s
+OnUnitActiveSec=15s
+AccuracySec=1s
 [Install]
 WantedBy=timers.target
 """,
