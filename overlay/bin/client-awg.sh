@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # client-awg.sh — генерация клиента AmneziaWG для AntiZapret-AWG.
 # Делает: ключи (awg) → выбор свободного IP → добавление peer в серверный
-# интерфейс (awg set + запись в .conf) → рендер клиентского .conf с ЕДИНЫМ
-# профилем обфускации → QR (сырой .conf) + vpn:// URI + QR URI.
+# интерфейс (awg set + запись в .conf) → рендер клиентского .conf → QR + vpn:// URI.
 #
 # Использование:
-#   client-awg.sh add   <name> [antizapret|vpn] [--ttl 2h]  # создать (TTL: 30m/2h/7d)
+#   client-awg.sh add <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31] [--ttl 2h] [--client-preset default|testa]
+#   TestA меняет только MTU, J и I нового клиента. По умолчанию используется профиль слоя.
 #   client-awg.sh del   <name> [antizapret|vpn]    # удалить клиента
 #   client-awg.sh list  [antizapret|vpn]           # список
 #   client-awg.sh regen-all [awg2|awg3|awg31]            # пересоздать конфиги всех
@@ -230,6 +230,11 @@ add_client() {
         note=" · до $(date -d "@$when" '+%Y-%m-%d %H:%M')"
     fi
     resolve_service "$svc"; load_obfuscation
+    if [ "${4:-default}" = testa ]; then
+        MTU=1280
+        AWG_OBFUSCATION="$(python3 "$(dirname "$STATE_TOOL")/client_testa.py" <<<"$AWG_OBFUSCATION")" \
+            || die "Не удалось подготовить TestA"
+    fi
     # Всё, что создаётся дальше, — секрет: в .conf лежит приватный ключ клиента
     # и preshared-key, и то же самое целиком повторяется в QR-.png и в
     # vpn://-ссылке рядом. Без umask они получались 0644 в каталоге 0755, то
@@ -252,7 +257,7 @@ add_client() {
     [ -n "$host" ] || host="$(server_host)"
     [ -n "$host" ] || die "Не удалось определить адрес сервера. Запустите install.sh --endpoints"
 
-    local allowed dns
+    local allowed dns client_dns
     if [ "$SPLIT" = 1 ]; then
         # split-routing: DNS = внутренний knot AntiZapret (из services.env);
         # AllowedIPs = своя подсеть + сам knot/32 (для keep-режима) + forward-подсети
@@ -266,6 +271,11 @@ add_client() {
         # публичного IP); ::/0 добавлен чтобы IPv6 не утекал мимо туннеля
         dns="${DNS_SRV:-10.29.8.1}"; allowed="0.0.0.0/0, ::/0"
     fi
+    # Импорт .conf в AmneziaVPN 5.1.1.10 извлекает DNS только парой.
+    # Повторяем единственный адрес, как в dns1/dns2 ключа vpn://.
+    # В AllowedIPs остаётся один маршрут к резолверу.
+    client_dns="$dns"
+    [[ "$dns" == *,* ]] || client_dns="$dns, $dns"
 
     # Ключ сервера берём ДО рендера, обычным присваиванием: die внутри $( ) в
     # heredoc убивает только подоболочку — cat дописал бы «PublicKey = »
@@ -286,7 +296,7 @@ add_client() {
 [Interface]
 PrivateKey = ${cpriv}
 Address = ${cip}/32
-DNS = ${dns}
+DNS = ${client_dns}
 MTU = ${MTU:-1320}
 ${AWG_OBFUSCATION}
 
@@ -444,10 +454,15 @@ regen_all() {
             name="$(basename "$conf" | sed "s/^${svc}-//;s/-am.conf//")"
             before="$(md5sum "$conf" | cut -d" " -f1)"
             # заменить только строки обфускации, ключи/IP/peer не трогаем
-            python3 - "$conf" "$AWG_OBFUSCATION" <<'PY'
+            python3 - "$conf" "$AWG_OBFUSCATION" "$(dirname "$STATE_TOOL")" <<'PY'
 import sys, re
 path, block = sys.argv[1], sys.argv[2]
 txt = open(path, encoding="utf-8").read().splitlines()
+testa = "# awg-client-preset = testa" in txt
+if testa:
+    sys.path.insert(0, sys.argv[3])
+    import client_testa
+    block = client_testa.render(block)
 obf = {"Jc","Jmin","Jmax","S1","S2","S3","S4","H1","H2","H3","H4","I1","I2","I3","I4","I5",
        # ключи 3.0: их тоже вычищаем, иначе после смены профиля в конфиге
        # останется старый header protection и клиент не сойдётся с сервером
@@ -469,6 +484,9 @@ for line in txt:
             out.extend(block.splitlines()); out.append("")
         in_iface=False; out.append(line); continue
     if in_iface and key in obf: continue
+    if testa and in_iface:
+        if key == "MTU": continue
+        if line == client_testa.MARKER: out.append("MTU = 1280")
     if key in obf: continue   # вычистить obf и вне [Interface] (защита от порчи)
     out.append(line)
 open(path,"w",encoding="utf-8").write("\n".join(out)+"\n")
@@ -549,10 +567,13 @@ esac
 case "${1:-}" in
     add)
         [ $# -ge 2 ] || die "Укажи имя: add <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31] [--ttl 2h]"
-        name="$2"; svc="antizapret"; ttl=""
+        name="$2"; svc="antizapret"; ttl=""; preset=""
         shift 2
         while [ $# -gt 0 ]; do
             case "$1" in
+                --client-preset)
+                    [[ -z "$preset" && "${2:-}" =~ ^(default|testa)$ ]] || die "Укажите один --client-preset default|testa"
+                    preset="$2"; shift 2 ;;
                 --ttl) [ -n "${2:-}" ] && [ -z "$ttl" ] || die "Укажите один срок --ttl"; ttl="$2"; shift 2 ;;
                 antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31) svc="$1"; shift ;;
                 # Раньше здесь стоял молчаливый `*) shift`, и любое незнакомое
@@ -562,7 +583,7 @@ case "${1:-}" in
             esac
         done
         [ ! -e "$AWG_DIR/.restore-in-progress" ] || die "Сначала завершите восстановление"
-        add_client "$name" "$svc" "$ttl" ;;
+        add_client "$name" "$svc" "$ttl" "${preset:-default}" ;;
     del)
         [ $# -ge 2 ] || die "Укажи имя: del <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31]"
         del_client "$2" "${3:-antizapret}"

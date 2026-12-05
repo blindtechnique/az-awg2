@@ -173,6 +173,7 @@ run "кнопка в боте сравнивает со своей веткой"
 
 run "AmneziaWG 3.1, совместимость и откат" "$PY" tests/test_awg31.py
 run "Independent parallel 3.1" "$PY" tests/test_parallel31.py
+run "TestA — выбор профиля в боте" "$PY" tests/test_bot_testa.py
 
 head_ "Бот"
 run "меню обфускации: предупреждение, фон, исход" "$PY" tests/test_bot_obfuscation.py

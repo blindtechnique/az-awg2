@@ -303,7 +303,7 @@ check_v3_stale() {  # check_v3_stale <путь .v3> <объявлена ли в 
 }
 
 # ── MTU в выданных конфигах ─────────────────────────────────────────────────
-# regen-all MTU НЕ меняет (он правит только строки обфускации), поэтому после
+# Для обычных клиентов regen-all MTU не меняет, поэтому после
 # смены MTU выданные конфиги молча остаются на прежнем. Вред тише, чем у порта:
 # соединение встаёт, мелкие запросы ходят, а крупные пакеты пропадают.
 check_client_mtu() {  # check_client_mtu <объявленный MTU> <каталог> <метка>
@@ -313,6 +313,13 @@ check_client_mtu() {  # check_client_mtu <объявленный MTU> <ката�
     for f in "$cldir"/*-am.conf; do
         [ -f "$f" ] || continue
         got="$(sed -n 's/^MTU *= *//p' "$f" 2>/dev/null | head -1 || true)"
+        if grep -Fxq '# awg-client-preset = testa' "$f"; then
+            if [ "$got" != 1280 ]; then
+                warn "$label: TestA $(basename "$f"), ожидался MTU 1280" \
+                     "выполни awg-client regen-all и заново импортируй профиль"
+            fi
+            continue
+        fi
         [ -n "$got" ] || continue         # в конфиге нет MTU — не наш случай
         n=$((n + 1))
         [ "$got" = "$want" ] && continue

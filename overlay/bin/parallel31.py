@@ -23,6 +23,7 @@ import bot_upgrade
 from awg_state import protect
 import client_endpoints
 import client_mimic
+import client_testa
 
 DEST = Path("/opt/antizapret-awg")
 ETC = Path("/etc/amnezia/amneziawg")
@@ -173,6 +174,7 @@ def deploy(stack, dest, bindir):
         "awg3-datapath.sh",
         "awg3-uapi.py",
         "client-awg.sh",
+        "client_testa.py",
         "awg-doctor-deep.py",
         "awg-knot-view.sh",
         "awg-reintegrate.sh",
@@ -400,7 +402,7 @@ def refresh_client_tools(dest, stack):
             protect(path)
     # A VPS upgrading from main may still have a client generator that ignores overrides.
     for name in ("client-awg.sh", "awg-export.py", "awg_archive.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh", "awg-doctor.sh",
-                 "awg-doctor-deep.py", "awg3-uapi.py"):
+                 "awg-doctor-deep.py", "awg3-uapi.py", "client_testa.py"):
         source = ROOT / "bin" / name
         target = dest / name
         if not target.exists() or target.read_bytes() != source.read_bytes():
@@ -439,6 +441,10 @@ def configure_mimic(args, etc=ETC, dest=DEST):
         values = client_mimic.packets(profile, meta, host, int(old.get("MTU" + slot) or 1380))
     files = [path for svc in ("antizapret", "vpn")
              for path in client_endpoints.client_files(dest, svc + slot)]
+    regular = [path for path in files if client_testa.MARKER not in path.read_text().splitlines()]
+    if len(regular) != len(files):
+        print(f"Клиенты TestA сохранят свой I1 ({len(files) - len(regular)}).")
+    files = regular
     update = files and bot_upgrade.yes(f"Обновить также сохранённые файлы 3.1 ({len(files)}), ссылки и QR?")
     print("Прежние клиенты смогут подключаться. Для новой маскировки импортируйте обновлённый файл.")
     if not bot_upgrade.yes("Применить выбор для AWG 3.1?"):

@@ -33,6 +33,18 @@ Endpoint = example.org:51820
 
 
 class Profiles(unittest.TestCase):
+    def test_vpn_uri_dns_from_profile(self):
+        for value, expected in [
+            ("10.29.8.1", ("10.29.8.1", "10.29.8.1")),
+            ("172.29.8.1, 172.29.8.1", ("172.29.8.1", "172.29.8.1")),
+            ("10.29.8.1, 10.28.8.1", ("10.29.8.1", "10.28.8.1")),
+        ]:
+            with self.subTest(dns=value):
+                text = CLIENT.format("DNS = " + value)
+                uri = export.build_vpn_uri(export.parse_conf(text), "dns")
+                profile = export.decode_vpn_uri(uri)
+                self.assertEqual((profile["dns1"], profile["dns2"]), expected)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -365,6 +365,14 @@ else
         *) ok "это замечание, а не поломка" ;;
     esac
 
+    D="$WORK/testa"; mkm "$D" 1420 1280
+    echo '# awg-client-preset = testa' >> "$D/x-c2-am.conf"
+    out="$(mtu 1420 "$D")"
+    case "$out" in *WARN*) bad "штатный MTU TestA" "$out" ;; *) ok "TestA допускает MTU 1280" ;; esac
+    sed -i 's/1280/1420/' "$D/x-c2-am.conf"
+    out="$(mtu 1420 "$D")"
+    case "$out" in *WARN*TestA*) ok "неверный MTU TestA замечен" ;; *) bad "пропущен MTU TestA" "$out" ;; esac
+
     D="$WORK/m3"; mkm "$D" 1420 1280
     out="$(mtu "" "$D")"
     case "$out" in

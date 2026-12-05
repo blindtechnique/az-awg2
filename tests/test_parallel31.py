@@ -363,12 +363,28 @@ esac''',
         stub.write_text("#!/bin/sh\necho sample\n")
         stub.chmod(0o700)
         env = dict(os.environ, AWG_LOCK=str(self.d / "lock"), PATH=str(self.d) + ":" + os.environ["PATH"])
-        def issue(service, name, host):
-            result = subprocess.run(["bash", client, "add", name, service], cwd=self.d, env=env,
+        def issue(service, name, host, *options):
+            result = subprocess.run(["bash", client, "add", name, service, *options], cwd=self.d, env=env,
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
             conf = self.dest / "clients" / service / (service + "-" + name + "-am.conf")
             self.assertIn("Endpoint = " + host + ":", conf.read_text())
+            self.assertIn("\nDNS = 10.29.8.1, 10.29.8.1\n", conf.read_text())
+            uri = conf.with_name(service + "-" + name + ".vpn").read_text().strip()
+            payload = runpy.run_path(str(ROOT / "bin/awg-export.py"))["decode_vpn_uri"](uri)
+            self.assertEqual((payload["dns1"], payload["dns2"]), ("10.29.8.1", "10.29.8.1"))
+            saved = json.loads(payload["containers"][0]["awg"]["last_config"])
+            self.assertEqual(saved["config"], conf.read_text())
+            if service.startswith("antizapret"):
+                self.assertEqual(saved["allowed_ips"].count("10.29.8.1/32"), 1)
+            if "testa" in options:
+                self.assertEqual((saved["mtu"], saved["Jc"], saved["Jmin"], saved["Jmax"]),
+                                 ("1280", "0", "16", "120"))
+                self.assertEqual(saved["I1"], "<b 0x" + p.client_testa.INITIAL.hex() + ">")
+                self.assertFalse(set(saved).intersection({"I2", "I3", "I4", "I5"}))
+                if service.endswith("3"):
+                    self.assertEqual(saved["RandomTrailers"], "on")
+                    self.assertIn("HeaderProtectionKey", saved)
             return conf
 
         for svc in ("antizapret", "vpn"):
@@ -425,6 +441,26 @@ esac''',
         # exports, reset and preservation of the live server profile.
         server = self.d / "obfuscation3.env"
         original = server.read_bytes()
+        regular = three.read_bytes()
+        (self.d / "systemctl").write_text("#!/bin/sh\nexit 0\n")
+        marked = {}
+        for svc in ("antizapret", "vpn", "antizapret3", "vpn3"):
+            host = "moved.example.org" if svc.endswith("3") else "changed.example.org"
+            iface = p.read_state(self.services)[("AZ" if svc.startswith("anti") else "VPN")
+                                                + ("3" if svc.endswith("3") else "") + "_IFACE"]
+            config = self.d / (iface + ".conf")
+            previous = config.read_bytes()
+            file = issue(svc, "mobile", host, "--client-preset", "testa", "--ttl", "1h")
+            marked[file] = file.read_bytes()
+            self.assertTrue(config.read_bytes().startswith(previous + b"\n[Peer]"))
+            self.assertNotIn(b"I1 =", config.read_bytes()[len(previous):])
+        self.assertEqual(three.read_bytes(), regular)
+        self.assertEqual(server.read_bytes(), original)
+        self.assertEqual((self.d / "obfuscation.env").read_text(), "AWG_Jc=4\n")
+        self.assertEqual((self.dest / "expiry.tsv").read_text().count("mobile\t"), 4)
+        bad = subprocess.run(["bash", client, "add", "bad", "vpn", "--client-preset", "typo"],
+                             cwd=self.d, env=env, capture_output=True)
+        self.assertNotEqual(bad.returncode, 0)
         def mimic(*answers):
             with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", side_effect=answers):
                 p.configure_mimic(self.args, self.d, self.dest)
@@ -443,6 +479,15 @@ esac''',
         mimic("profile", "y", "y")
         self.assertNotIn(encoded, three.read_text())
         self.assertNotIn(encoded, issue("vpn3", "reset", "moved.example.org").read_text())
+        subprocess.run(["bash", client, "regen-all"], cwd=self.d, env=env, check=True, capture_output=True)
+        for file, data in marked.items():
+            self.assertEqual(file.read_bytes(), data)
+        (self.d / "obfuscation.env").write_text("AWG_Jc=5\nAWG_S1=73\n")
+        subprocess.run(["bash", client, "regen-all", "awg2"], cwd=self.d, env=env, check=True, capture_output=True)
+        self.assertIn("Jc = 5", full.read_text())
+        for file, data in marked.items():
+            if not file.parent.name.endswith("3"):
+                self.assertEqual(file.read_bytes(), data.replace(b"I1 =", b"S1 = 73\nI1 ="))
 
     def test_port_changes(self):
         self.legacy()
@@ -600,7 +645,7 @@ esac''',
         (self.d / "server_host").write_text("example.org\n")
         for svc, iface, _, _ in p.TARGETS:
             self.assertIn("random_trailers=1", (self.d / (iface + ".v3")).read_text())
-            shell(client, "add", "new", svc)
+            shell(client, "add", "new", svc, "--client-preset", "testa")
         shell(ROOT / "bin/awg-obfuscation.sh", "--v31", "--regenerate", "--preset", "high", "--apply")
         shell(client, "regen-all", "awg31")
         clients = [path for path in self.d.rglob("*-am.conf") if path not in old]
@@ -608,6 +653,8 @@ esac''',
         for cfg in clients:
             self.assertTrue(cfg.with_name(cfg.name.replace("-am.conf", ".vpn")).is_file())
             self.assertIn("Endpoint = separate.example.org:", cfg.read_text())
+            self.assertIn(p.client_testa.MARKER, cfg.read_text())
+            self.assertIn("I1 = <b 0x" + p.client_testa.INITIAL.hex() + ">", cfg.read_text())
             self.assertNotIn("AWG_ENDPOINT3", p.read_state(self.services))
             self.assertIn("RandomTrailers = on", cfg.read_text())
             self.assertIn("DisableCookies = on", cfg.read_text())

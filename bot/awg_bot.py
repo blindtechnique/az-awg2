@@ -873,9 +873,11 @@ async def send_awg_files(chat: int, svc: str, name: str):
     base = os.path.join(CLIENT_DIR, svc, f"{svc}-{name}")
     conf, qr, vpn = base + "-am.conf", base + ".png", base + ".vpn"
     if os.path.exists(conf):
+        with open(conf, encoding="utf-8") as stream:
+            preset = " · TestA" if "# awg-client-preset = testa" in stream.read().splitlines() else ""
         await bot.send_document(
             chat, FSInputFile(conf, filename=f"{name}.conf"),
-            caption=f"📄 {svc}/{name} — AmneziaWG" + endpoint_note(conf)
+            caption=f"📄 {svc}/{name} — AmneziaWG" + preset + endpoint_note(conf)
                     + (profile_note(conf) if svc_is_v3(svc) else ""))
     # getsize > 0 — страховка от битого нулевого PNG: send_photo на пустом файле
     # роняет хендлер целиком, и пользователь остаётся с «⏳ Создаю…» навсегда.
@@ -889,11 +891,15 @@ async def send_awg_files(chat: int, svc: str, name: str):
             chat, "ℹ️ QR не сгенерирован: конфиг не влезает в QR-код. "
                   "Импортируй файл .conf или ссылку vpn:// ниже.")
     if os.path.exists(vpn):
-        uri = open(vpn, encoding="utf-8").read().strip()
+        with open(vpn, encoding="utf-8") as stream:
+            uri = stream.read().strip()
+        if len(uri) > 4096:
+            await bot.send_document(chat, FSInputFile(vpn, filename=f"{name}-vpn.txt"),
+                                    caption="🔗 Скопируй ссылку vpn:// целиком из файла в AmneziaVPN.")
+            return
         await bot.send_message(chat, "🔗 <b>Ссылка vpn:// для приложения Amnezia</b>:",
                                parse_mode="HTML")
-        for chunk in (uri[i:i + 3800] for i in range(0, len(uri), 3800)):
-            await bot.send_message(chat, f"<code>{html.escape(chunk)}</code>", parse_mode="HTML")
+        await bot.send_message(chat, f"<code>{html.escape(uri)}</code>", parse_mode="HTML")
 
 
 def ensure_vanilla_client_dirs():
@@ -1035,11 +1041,15 @@ async def on_name(m: Message, state: FSMContext):
         svc = data["svc"]; ttl = data.get("ttl")
         await upd(f"⏳ Создаю <b>{html.escape(name)}</b> ({svc})…")
         cmd = [CLIENT_SH, "add", name, svc] + (["--ttl", ttl] if ttl else [])
+        testa = data.get("preset") == "testa"
+        if testa:
+            cmd.extend(["--client-preset", "testa"])
         rc, out, err = run(cmd)
         if rc != 0:
             return await upd(f"❌ {html.escape(err or out)}", main_menu())
         await send_awg_files(m.chat.id, svc, name)
         await upd(f"✅ <b>{html.escape(name)}</b> ({svc}) готов"
+                  + (" · TestA" if testa else "")
                   + (f" · удалится через {ttl}" if ttl else ""))
         await m.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
     elif kind == "vanilla":
@@ -1261,8 +1271,31 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await show(c, f"AmneziaWG {ver} — тип туннеля:", kb([
             [("🌐 AntiZapret (split)", f"awgsvc:antizapret{suff}")],
             [("🔒 Полный VPN", f"awgsvc:vpn{suff}")], back("awg:menu")]))
-    if d.startswith("awgsvc:"):
-        return await ask_name(c, state, kind="awg", svc=d.split(":", 1)[1])
+    if d.startswith(("awgsvc:", "tempad:", "awgpreset:")):
+        parts = d.split(":")
+        if len(parts) != {"awgsvc": 2, "tempad": 3, "awgpreset": 4}[parts[0]]:
+            return
+        svc = parts[1]
+        ttl = parts[2] if len(parts) >= 3 else ""
+        if svc not in SVC_TITLE or ttl not in ("", "1h", "6h", "1d", "7d", "30d"):
+            return
+        if parts[0] == "tempad" and not ttl:
+            return
+        legacy = svc.endswith("3") and primary_version() == "3.0"
+        if parts[0] != "awgpreset" and not legacy:
+            await state.clear()
+            prefix = f"awgpreset:{svc}:{ttl}:"
+            previous = "temptype:" + svc if ttl else "awg:menu"
+            return await show(c, SVC_TITLE[svc] + (f" · {ttl}" if ttl else "") +
+                              "\n\nВыберите маскировку нового клиента. "
+                              "TestA отправляет один QUIC Initial перед рукопожатием, "
+                              "Jc = 0, MTU = 1280. Настройки сервера и других клиентов сохранятся.",
+                              kb([[("По настройкам слоя", prefix + "default")],
+                                  [("TestA · QUIC Initial (МТС)", prefix + "testa")], back(previous)]))
+        preset = parts[3] if parts[0] == "awgpreset" else "default"
+        if preset not in ("default", "testa") or (legacy and preset == "testa"):
+            return
+        return await ask_name(c, state, kind="temp_awg" if ttl else "awg", svc=svc, ttl=ttl, preset=preset)
 
     if d == "vanilla:add":
         return await ask_name(c, state, kind="vanilla")
@@ -1302,9 +1335,6 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
             [("1 час", f"tempad:{t}:1h"), ("6 часов", f"tempad:{t}:6h")],
             [("1 день", f"tempad:{t}:1d"), ("7 дней", f"tempad:{t}:7d")],
             [("30 дней", f"tempad:{t}:30d")], back("clients:menu")]))
-    if d.startswith("tempad:"):
-        _, svc, ttl = d.split(":")
-        return await ask_name(c, state, kind="temp_awg", svc=svc, ttl=ttl)
     if d.startswith("tempod:"):
         return await ask_name(c, state, kind="temp_ovpn", days=d.split(":", 1)[1])
 
