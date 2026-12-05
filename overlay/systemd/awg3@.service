@@ -1,5 +1,5 @@
 [Unit]
-Description=AmneziaWG 3.0 interface %i (userspace amneziawg-go)
+Description=AmneziaWG 3.x interface %i (userspace amneziawg-go)
 Documentation=https://github.com/amnezia-vpn/amneziawg-go
 After=network-online.target nss-lookup.target
 Wants=network-online.target

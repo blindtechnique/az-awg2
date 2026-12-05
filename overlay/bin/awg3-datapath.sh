@@ -148,6 +148,9 @@ cmd_configure() {
     # 2) параметры AmneziaWG 3.0 — только через UAPI
     if [ -s "$V3" ]; then
         "$UAPI" set "$IFACE" --from-file "$V3"
+        if grep -qE '^(random_trailers|disable_cookies)=' "$V3"; then
+            "$UAPI" verify "$IFACE" "$V3"
+        fi
     fi
 
     # 3) адрес и MTU

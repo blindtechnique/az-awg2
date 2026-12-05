@@ -262,7 +262,12 @@ else
         for _fn in check_ports check_client_hosts check_peers check_client_mtu; do
             # Закрывающая кавычка обязательна: без неё clients/antizapret
             # совпал бы и с clients/antizapret3.
-            if grep -q "^ *$_fn .*clients/$_svc\"" "$DOC"; then
+            # inspect31 получает имя сервиса вторым аргументом и передаёт
+            # его каталог всем тем же проверкам через локальную dir.
+            if grep -q "^ *$_fn .*clients/$_svc\"" "$DOC" ||
+               { grep -q "^ *inspect31 [^ ]* $_svc " "$DOC" &&
+                 grep -Fq 'local dir="$DEST/clients/$svc"' "$DOC" &&
+                 grep -q "^ *$_fn .*\"\\\$dir\"" "$DOC"; }; then
                 ok "$_fn вызвана для $_svc"
             else
                 bad "$_fn не вызвана для каталога $_svc" \
@@ -291,16 +296,12 @@ else
         bad "check_live вызвана $_n раз при $n_iface интерфейсах" \
             "для части интерфейсов эта сверка не делается"
     fi
-    # check_iface_env — не для всех: <iface>.env читает userspace-датапас, а он
-    # есть только у слоя 3.0. Слой 2.0 идёт на kernel-модуле, файла ему никто
-    # не пишет, и вопрос, заданный ему, выпадал жёлтым замечанием на каждом
-    # исправном сервере. Ждём ровно два вызова — по интерфейсам слоя 3.0;
-    # раздел 16 сторожит то же самое со стороны установщика.
+    # Два прямых вызова для 3.0 и общий вызов в inspect31 для обоих туннелей 3.1.
     _n="$(grep -c '^ *check_iface_env "' "$DOC" || true)"
-    if [ "$_n" = 2 ]; then
-        ok "check_iface_env вызвана для обоих интерфейсов слоя 3.0"
+    if [ "$_n" = 3 ] && [ "$(grep -c "^ *inspect31 " "$DOC")" = 2 ]; then
+        ok "check_iface_env охватывает оба слоя userspace"
     else
-        bad "check_iface_env вызвана $_n раз, ждали 2" \
+        bad "check_iface_env вызвана $_n раз, ждали 3" \
             "либо слой 3.0 остался без сверки, либо её снова задали слою 2.0"
     fi
 fi

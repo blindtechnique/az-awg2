@@ -69,7 +69,9 @@ done
 #     проверяем через `ip -d link | grep amneziawg` — userspace-датапас поднимает
 #     обычный TUN, и такой проверки он бы не прошёл. Смотрим на сам юнит.
 if [ "${LAYER3:-0}" = 1 ]; then
-    for i in "${AZ3_IFACE:-antizapret-awg3}" "${VPN3_IFACE:-vpn-awg3}"; do
+    tunnels=("${AZ3_IFACE:-antizapret-awg3}" "${VPN3_IFACE:-vpn-awg3}")
+    if [ "${LAYER31:-0}" = 1 ]; then tunnels+=("$AZ31_IFACE" "$VPN31_IFACE"); fi
+    for i in "${tunnels[@]}"; do
         systemctl enable "awg3@$i" 2>/dev/null || true
         if ! systemctl is-active --quiet "awg3@$i" 2>/dev/null; then
             ip link del "$i" 2>/dev/null || true

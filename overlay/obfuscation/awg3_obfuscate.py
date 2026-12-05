@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: GPL-3.0-or-later
 """
-awg3_obfuscate.py — генератор параметров обфускации AmneziaWG **3.0**.
+awg3_obfuscate.py — генератор параметров обфускации AmneziaWG **3.0 и 3.1**.
+RandomTrailers и DisableCookies добавляются только по явному запросу.
 
 Отличие от генератора для 2.0 (az-awg2): кроме Jc/S1-S4/H1-H4/I1-I5 здесь
 генерируются параметры, появившиеся только в AmneziaWG 3.0:
@@ -377,8 +378,9 @@ def generate(preset: str = "medium",
              extreme: bool = False,
              header_protection: bool = None,
              timings: bool = None,
-             content_padding: bool = None) -> dict:
-    """Собрать полный согласованный набор параметров AmneziaWG 3.0.
+             content_padding: bool = None,
+             random_trailers=None, disable_cookies=None) -> dict:
+    """Собрать полный согласованный набор параметров AmneziaWG 3.x.
 
     Возвращает dict: Jc,Jmin,Jmax,S1..S4,H1..H4,I1..I5,MTU и — если включены —
     HeaderProtectionKey (base64), _HeaderProtectionKeyHex, ContentPaddingAddition,
@@ -431,7 +433,14 @@ def generate(preset: str = "medium",
     s3 = min(s3, 1132)
     s4 = min(s4, 32)
 
+    flags = {"RandomTrailers": random_trailers, "DisableCookies": disable_cookies}
+    if any(v not in (None, "on", "off") for v in flags.values()):
+        raise ValueError("Ожидалось on, off или отсутствие параметра")
     h = gen_h_ranges(extreme=extreme)
+    if random_trailers == "on":
+        # amneziawg-go#186: широкие диапазоны при trailers допускают
+        # классификацию данных как handshake. Оставляем четыре разные точки.
+        h = [value.split("-", 1)[0] for value in h]
 
     profiles = TEMPLATES.get(template, p["i_profiles"]) if template else p["i_profiles"]
     profiles = profiles[:5]  # максимум I1..I5
@@ -444,6 +453,8 @@ def generate(preset: str = "medium",
         "H1": h[0], "H2": h[1], "H3": h[2], "H4": h[3],
         "MTU": mtu,
     }
+
+    out.update({k: v for k, v in flags.items() if v is not None})
 
     if use_hp:
         raw = secrets.token_bytes(HEADER_CIPHER_KEY_SIZE)
@@ -471,13 +482,13 @@ def generate(preset: str = "medium",
 IFACE_KEYS_20 = ["Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4",
                  "H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5"]
 
-# v3-ключи. На сервере их применяет awg3-uapi.py (amneziawg-tools их не парсит),
-# в клиентский .conf они пишутся как есть.
+# В userspace эти поля идут отдельно через UAPI.
 IFACE_KEYS_30 = ["HeaderProtectionKey", "ContentPaddingAddition",
                  "RekeyAfterTime", "RekeyTimeout", "RejectAfterTime",
                  "KeepaliveTimeout", "MaxHandshakeAttempts"]
 
-IFACE_KEYS = IFACE_KEYS_20 + IFACE_KEYS_30
+IFACE_KEYS_31 = ["RandomTrailers", "DisableCookies"]
+IFACE_KEYS = IFACE_KEYS_20 + IFACE_KEYS_30 + IFACE_KEYS_31
 
 # Соответствие имён конфига именам UAPI amneziawg-go.
 UAPI_NAMES = {
@@ -491,6 +502,7 @@ UAPI_NAMES = {
     "RejectAfterTime": "reject_after_time",
     "KeepaliveTimeout": "keepalive_timeout",
     "MaxHandshakeAttempts": "max_handshake_attempts",
+    "RandomTrailers": "random_trailers", "DisableCookies": "disable_cookies",
     # header_protection_key передаётся в UAPI в HEX — берём из _HeaderProtectionKeyHex
 }
 
@@ -520,11 +532,12 @@ def to_env(params: dict) -> str:
 def to_uapi(params: dict) -> str:
     """Строки `key=value` для UAPI-сокета amneziawg-go (по одной на строку)."""
     lines = []
-    for k in IFACE_KEYS_20 + IFACE_KEYS_30:
+    for k in IFACE_KEYS:
         if k == "HeaderProtectionKey":
             continue
         if k in params and params[k] not in ("", None):
-            lines.append(f"{UAPI_NAMES[k]}={params[k]}")
+            value = {"on": 1, "off": 0}[params[k]] if k in IFACE_KEYS_31 else params[k]
+            lines.append(f"{UAPI_NAMES[k]}={value}")
     if params.get("_HeaderProtectionKeyHex"):
         lines.append("header_protection_key=%s" % params["_HeaderProtectionKeyHex"])
     return "\n".join(lines)
@@ -535,7 +548,7 @@ def to_uapi(params: dict) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def main():
-    ap = argparse.ArgumentParser(description="AmneziaWG 3.0 obfuscation generator")
+    ap = argparse.ArgumentParser(description="AmneziaWG 3.1 obfuscation generator")
     ap.add_argument("--preset", default="medium", choices=list(PRESETS.keys()))
     ap.add_argument("--template", default="", choices=[""] + list(TEMPLATES.keys()),
                     help="готовый профиль мимикрии (переопределяет I-пакеты пресета)")
@@ -547,6 +560,8 @@ def main():
                     help="выключить header protection (совместимость со старыми клиентами)")
     ap.add_argument("--no-timings", action="store_true",
                     help="не рандомизировать тайминги")
+    ap.add_argument("--random-trailers", choices=("on", "off"))
+    ap.add_argument("--disable-cookies", choices=("on", "off"))
     ap.add_argument("--no-content-padding", action="store_true")
     ap.add_argument("--format", default="interface",
                     choices=["interface", "interface20", "env", "uapi", "json"])
@@ -558,6 +573,7 @@ def main():
         header_protection=False if args.no_header_protection else None,
         timings=False if args.no_timings else None,
         content_padding=False if args.no_content_padding else None,
+        random_trailers=args.random_trailers, disable_cookies=args.disable_cookies,
     )
 
     if args.format == "interface":

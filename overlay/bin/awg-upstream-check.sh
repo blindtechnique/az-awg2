@@ -178,7 +178,7 @@ if command -v amneziawg-go >/dev/null 2>&1; then
     # ничего бы не менял, и так по кругу.
     # Значение обязано совпадать с AWG_GO_REF в patches/antizapret-awg-integration.sh;
     # совпадение проверяется набором tests/test_upstream_pins.sh.
-    PIN_GO="${AWG_GO_REF:-v3.1.20260828}"
+    PIN_GO="${AWG_GO_REF:-v3.1.20261116}"
     cur="$(installed_go_ref)"; [ -n "$cur" ] || cur="(неизвестно)"
     if [ "$cur" != "$PIN_GO" ]; then add_row "amneziawg-go" "$cur" "$PIN_GO" 1
     else add_row "amneziawg-go" "$cur" "$PIN_GO" 0; fi

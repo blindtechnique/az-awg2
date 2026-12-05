@@ -298,12 +298,12 @@ check_v3_stale() {  # check_v3_stale <путь .v3> <объявлена ли в 
         got_hpk="$(sed -n 's/^header_protection_key=//p' "$v3f" 2>/dev/null | head -1)"
         if [ -n "$want_hpk" ] && [ -n "$got_hpk" ] && [ "$want_hpk" != "$got_hpk" ]; then
             bad "$v3f: ключ header protection не тот, что в профиле" \
-                "сервер и клиенты шифруют заголовки разными ключами — не подключится никто; awg-obfuscation --v3 --apply"
+                "сервер и клиенты шифруют заголовки разными ключами — не подключится никто; awg-obfuscation --v3 --reapply"
         fi
         return 0
     fi
     bad "$v3f содержит header_protection_key, а профиль $preset его не объявляет" \
-        "файл остался от прежнего профиля — примени текущий заново: awg-obfuscation --v3 --apply"
+        "файл остался от прежнего профиля — примени текущий заново: awg-obfuscation --v3 --reapply"
 }
 
 # ── MTU в выданных конфигах ─────────────────────────────────────────────────
@@ -693,7 +693,9 @@ if [ "$LAYER2" = 1 ]; then
 fi
 
 if [ "$LAYER3" = 1 ]; then
-    head_ "Слой AmneziaWG 3.0 (userspace)"
+    version3=3.0
+    if grep -Eq "^AWG_RandomTrailers=['\"]?on['\"]?$" "$AWG_DIR/obfuscation3.env" 2>/dev/null; then version3=3.1; fi
+    head_ "Слой AmneziaWG $version3 (userspace)"
     if command -v amneziawg-go >/dev/null 2>&1; then ok "amneziawg-go установлен"
     else bad "нет amneziawg-go"; fi
     check_iface "${AZ3_IFACE:-antizapret-awg3}" "${AZ3_PORT:-0}" 3
@@ -745,6 +747,41 @@ if [ "$LAYER3" = 1 ]; then
             echo "     смотри: journalctl -u awg3@$local_i -n 30 --no-pager" >&2
             continue
         fi
+        client_service=antizapret3
+        [ "$local_i" != "${VPN3_IFACE:-vpn-awg3}" ] || client_service=vpn3
+        for pair in RandomTrailers:random_trailers DisableCookies:disable_cookies; do
+            key="AWG_${pair%:*}"; wire="${pair#*:}"
+            want="$(unset "$key"; . "$AWG_DIR/obfuscation3.env"; printf '%s' "${!key:-}")"
+            disk="$(sed -n "s/^$wire=//p" "$AWG_DIR/$local_i.v3" 2>/dev/null)"
+            live="$(sed -n "s/^ *$wire *= *//p" <<< "$v3_live")"
+            case "$want" in
+                on) expected=1 ;;
+                off) expected=0 ;;
+                "") expected=""; [ "$live" = 0 ] && live="" ;;
+                *) bad "Недопустимое значение $key"; continue ;;
+            esac
+            if [ "$disk" != "$expected" ]; then
+                bad "$local_i ${pair%:*} в .v3 расходится с профилем" "awg-obfuscation --v3 --reapply"
+            elif [ -n "$v3_live" ] && [ "$v3_live" != "?" ]; then
+                if [ "$live" != "$expected" ]; then
+                    bad "$local_i ${pair%:*} у демона расходится с профилем" "awg-obfuscation --v3 --reapply"
+                elif [ -n "$want" ]; then
+                    ok "$local_i ${pair%:*} = $want"
+                fi
+            fi
+            # После ручной миграции сервер уже может быть исправен, пока
+            # выданные конфиги всё ещё содержат прежний набор полей.
+            stale=0
+            for cfg in "$DEST/clients/$client_service"/*-am.conf; do
+                [ -f "$cfg" ] || continue
+                got="$(sed -n "s/^${pair%:*} *= *//p" "$cfg")"
+                if [ "$got" != "$want" ]; then stale=$((stale + 1)); fi
+            done
+            if [ "$stale" != 0 ]; then
+                bad "$local_i ${pair%:*} расходится с профилем у $stale клиентов awg3" \
+                    "выполни awg-client regen-all awg3 и раздай обновлённые конфиги"
+            fi
+        done
         case "$v3_live" in
             *header_protection_key*)
                 if [ "$hpk_want" = 1 ]; then
@@ -756,7 +793,7 @@ if [ "$LAYER3" = 1 ]; then
                     # без неё — не сходится НИКТО. Раньше здесь печаталось ok,
                     # то есть самый разрушительный исход был зелёным.
                     bad "$local_i: header protection есть, а профиль ${v3_preset:-?} её не объявляет" \
-                        "клиенты выданы без неё и не подключатся — awg-obfuscation --v3 --apply"
+                        "клиенты выданы без неё и не подключатся — awg-obfuscation --v3 --reapply"
                 fi ;;
             *) v3_missing="$v3_missing $local_i" ;;
         esac
@@ -764,12 +801,12 @@ if [ "$LAYER3" = 1 ]; then
     if [ -n "$v3_missing" ]; then
         if [ "$hpk_want" = 1 ]; then
             warn "профиль ${v3_preset:-?} объявляет header protection, но её нет:${v3_missing}" \
-                 "починить: awg-obfuscation --v3 --regenerate --apply"
+                 "починить: awg-obfuscation --v3 --reapply"
             echo "     профиль: $AWG_DIR/obfuscation3.env (ищи AWG_HPK_HEX)" >&2
             echo "     параметры:$(for i in $v3_missing; do printf ' %s' "$AWG_DIR/$i.v3"; done)" >&2
         else
             ok "профиль ${v3_preset:-?} — без header protection, так и задумано (${v3_missing# })"
-            echo "     обфускация на уровне 2.0; нужен полный набор 3.0 —" >&2
+            echo "     опции 3.1 независимы. Для header protection" >&2
             echo "     в боте: 🛡 Обфускация → 🛠 Сменить пресет," >&2
             echo "     или руками: awg-obfuscation --v3 --preset medium --regenerate --apply" >&2
             echo "     и раздай клиентам свежие конфиги: awg-client regen-all" >&2
@@ -784,7 +821,51 @@ fi
 
 # ── профиль обфускации ──────────────────────────────────────────────────────
 head_ "Профиль обфускации"
-for pair in "obfuscation.env|2.0|$LAYER2" "obfuscation3.env|3.0|$LAYER3"; do
+inspect31() {
+    local iface="$1" svc="$2" subnet="$3" port="$4" port_key="$5"
+    local dir="$DEST/clients/$svc" profile="$AWG_DIR/obfuscation31.env"
+    local f expected actual mismatch=0 key
+    check_plan 1 "$iface" "$dir" "$iface"
+    check_iface "$iface" "$port" 3
+    check_iface_env "$iface" "$subnet" "$port" "" ""
+    check_live "$iface" "$AWG_DIR/$iface.conf"
+    check_ports "$iface" "$port" "$dir" "$port_key"
+    check_client_hosts "$AZ_HOST" "$dir" "$iface"
+    check_peers "$AWG_DIR/$iface.conf" "$dir" "$iface"
+    check_client_mtu "${MTU31:-}" "$dir" "$iface"
+    if [ ! -s "$profile" ] || [ ! -s "$AWG_DIR/$iface.v3" ]; then
+        bad "$iface: нет профиля или файла .v3"; return
+    fi
+    if python3 "$DEST/awg3-uapi.py" verify "$iface" "$AWG_DIR/$iface.v3" >/dev/null 2>&1; then
+        ok "$iface подтвердил параметры 3.1"
+    else
+        bad "$iface не подтвердил параметры 3.1" "awg-obfuscation --v31 --reapply"
+    fi
+    for key in RandomTrailers DisableCookies; do
+        expected="$(sed -n "s/^AWG_$key=//p" "$profile" | tr -d "'\"")"
+        local wire value
+        if [ "$key" = RandomTrailers ]; then wire=random_trailers; else wire=disable_cookies; fi
+        case "$expected" in on) value=1 ;; off) value=0 ;; "") value="" ;; *) value=invalid ;; esac
+        actual="$(sed -n "s/^$wire=//p" "$AWG_DIR/$iface.v3")"
+        if [ "$actual" != "$value" ] || { [ "$key" = RandomTrailers ] && [ "$expected" != on ]; }; then
+            bad "$iface: $key расходится с профилем 3.1"
+        fi
+        for f in "$dir"/*-am.conf; do
+            [ -f "$f" ] || continue
+            actual="$(sed -n "s/^$key *= *//p" "$f")"
+            if [ "$actual" != "$expected" ]; then mismatch=1; fi
+        done
+    done
+    if [ "$mismatch" = 1 ]; then bad "$svc: устаревшие параметры 3.1" "awg-client regen-all awg31"; fi
+}
+
+if [ "${LAYER31:-0}" = 1 ]; then
+    head_ "Отдельный слой AmneziaWG 3.1"
+    inspect31 "$AZ31_IFACE" antizapret31 "$AZ31_SUBNET" "$AZ31_PORT" AZ31_PORT
+    inspect31 "$VPN31_IFACE" vpn31 "$VPN31_SUBNET" "$VPN31_PORT" VPN31_PORT
+fi
+
+for pair in "obfuscation.env|2.0|$LAYER2" "obfuscation3.env|${version3:-3.x}|$LAYER3"; do
     f="${pair%%|*}"; rest="${pair#*|}"; ver="${rest%%|*}"; on="${rest##*|}"
     [ "$on" = 1 ] || continue
     if [ -s "$AWG_DIR/$f" ]; then ok "профиль $ver есть ($f)"; else bad "нет $AWG_DIR/$f"; fi
@@ -795,7 +876,7 @@ if grep -rqs '__AWG3\?_OBFUSCATION__' "$AWG_DIR"/*.conf 2>/dev/null; then
     # awg-obfuscation без --v3 перегенерирует профиль 2.0, а конфиг 3.0 как был
     # сломан, так и останется. Поэтому смотрим, в каком именно файле нашли.
     if grep -rqs '__AWG3_OBFUSCATION__' "$AWG_DIR"/*.conf 2>/dev/null; then
-        bad "в конфиге слоя 3.0 остался плейсхолдер обфускации — awg-obfuscation --v3 --regenerate --apply && awg-client regen-all"
+        bad "в конфиге слоя 3.0 остался плейсхолдер обфускации — awg-obfuscation --v3 --reapply && awg-client regen-all"
     fi
     if grep -rqs '__AWG_OBFUSCATION__' "$AWG_DIR"/*.conf 2>/dev/null; then
         bad "в конфиге слоя 2.0 остался плейсхолдер обфускации — awg-obfuscation --regenerate --apply && awg-client regen-all"
@@ -808,7 +889,7 @@ fi
 head_ "DNS"
 if [ -f /etc/knot-resolver/kresd.conf ]; then
     miss=0
-    for s in "${AZ_SUBNET:-}" "${VPN_SUBNET:-}" "${AZ3_SUBNET:-}" "${VPN3_SUBNET:-}"; do
+    for s in "${AZ_SUBNET:-}" "${VPN_SUBNET:-}" "${AZ3_SUBNET:-}" "${VPN3_SUBNET:-}" "${AZ31_SUBNET:-}" "${VPN31_SUBNET:-}"; do
         [ -n "$s" ] || continue
         # Форма СЕТЕВАЯ, как пишет ваниль и как теперь пишет awg-knot-view.sh:
         # '10.29.9.0/24'. Прежде искалась форма с адресом шлюза ('10.29.9.1/24'),
@@ -833,22 +914,27 @@ if [ "$DEEP" = 1 ]; then
     head_ "Проверка связности (локальный клиент на VPS)"
     deep_impl="$(dirname "$(readlink -f "$0")")/awg-doctor-deep.py"
     [ -f "$deep_impl" ] || deep_impl="$DEST/awg-doctor-deep.py"
-    DOC_SVC=vpn; DOC_IFACE="${VPN_IFACE:-vpn}"; DOC_GATEWAY="${VPN_SUBNET:-10.28.8}.1"
-    if [ "$LAYER2" != 1 ]; then
-        DOC_SVC=vpn3; DOC_IFACE="${VPN3_IFACE:-vpn-awg3}"; DOC_GATEWAY="${VPN3_SUBNET:-10.28.10}.1"
-    fi
-    if deep_result="$(python3 "$deep_impl" "$DOC_SVC" "$DOC_IFACE" "$DOC_GATEWAY" "$AWG_DIR" "$DEST" 2>/dev/null)" \
-            && [ -n "$deep_result" ]; then
-        while IFS='|' read -r status message; do
-            case "$status" in
-                OK) ok "$message" ;;
-                WARN) warn "$message" ;;
-                FAIL) bad "$message" ;;
-                *) bad "неверный ответ локального deep-теста" ;;
-            esac
-        done <<< "$deep_result"
-    else
-        bad "не удалось запустить локальный deep-тест" "проверь поставку awg-doctor-deep.py и Python"
+    probe_tunnel() {
+        local DOC_SVC="$1" DOC_IFACE="$2" DOC_GATEWAY="$3"
+        if deep_result="$(python3 "$deep_impl" "$DOC_SVC" "$DOC_IFACE" "$DOC_GATEWAY" "$AWG_DIR" "$DEST" 2>/dev/null)" \
+                && [ -n "$deep_result" ]; then
+            while IFS='|' read -r status message; do
+                case "$status" in
+                    OK) ok "$message" ;;
+                    WARN) warn "$message" ;;
+                    FAIL) bad "$message" ;;
+                    *) bad "неверный ответ локального deep-теста" ;;
+                esac
+            done <<< "$deep_result"
+        else
+            bad "не удалось запустить локальный deep-тест" "проверь поставку awg-doctor-deep.py и Python"
+        fi
+    }
+    if [ "$LAYER2" = 1 ]; then probe_tunnel vpn "${VPN_IFACE:-vpn}" "${VPN_SUBNET:-10.28.8}.1"; fi
+    if [ "$LAYER3" = 1 ]; then probe_tunnel vpn3 "${VPN3_IFACE:-vpn-awg3}" "${VPN3_SUBNET:-10.28.10}.1"; fi
+    if [ "${LAYER31:-0}" = 1 ]; then
+        probe_tunnel vpn31 "$VPN31_IFACE" "$VPN31_SUBNET.1"
+        probe_tunnel antizapret31 "$AZ31_IFACE" "$AZ31_SUBNET.1"
     fi
 fi
 

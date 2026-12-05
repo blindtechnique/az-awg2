@@ -57,7 +57,8 @@ def build_uri(conf_path: str) -> str:
     spec = importlib.util.spec_from_file_location("awg_export", EXPORT)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    text = open(conf_path, encoding="utf-8").read()
+    with open(conf_path, encoding="utf-8") as fh:
+        text = fh.read()
     return mod.build_vpn_uri(mod.parse_conf(text), os.path.basename(conf_path))
 
 
@@ -100,8 +101,8 @@ def check(conf_path: str) -> list:
     pv = awg.get("protocol_version")
     if not pv:
         problems.append("нет protocol_version — приложение не покажет версию протокола")
-    elif pv not in ("1.5", "2"):
-        problems.append(f"protocol_version={pv!r} — приложение знает только 1.5 и 2")
+    elif pv not in ("1.5", "2", "3.1"):
+        problems.append(f"protocol_version={pv!r} — неизвестная версия")
 
     # без этого флага сервер подписывается как «AmneziaWG Legacy»
     # (serverDescription.cpp: контейнер amnezia-awg + isThirdPartyConfig == false)
@@ -121,12 +122,24 @@ def check(conf_path: str) -> list:
                         "туннелирование: нужна строка «AllowedIPs = 0.0.0.0/0, ::/0» "
                         "либо поле allowed_ips")
 
-    # параметры 3.0 должны доезжать целиком либо не быть вовсе
-    v3 = [k for k in ("HeaderProtectionKey", "ContentPaddingAddition", "RekeyAfterTime")
-          if lc.get(k)]
-    if "HeaderProtectionKey" in native and "HeaderProtectionKey" not in lc:
-        problems.append("в конфиге есть HeaderProtectionKey, а в ссылке его нет — "
-                        "клиент не сможет подключиться к серверу с header protection")
+    fields = ("HeaderProtectionKey", "ContentPaddingAddition", "RekeyAfterTime",
+              "RekeyTimeout", "RejectAfterTime", "KeepaliveTimeout", "MaxHandshakeAttempts",
+              "RandomTrailers", "DisableCookies")
+    native_fields = {}
+    for line in native.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            native_fields[key.strip().lower()] = value.strip()
+    for key in fields:
+        value = native_fields.get(key.lower())
+        if value != lc.get(key):
+            problems.append(f"{key} расходится между .conf и last_config")
+        if key in ("RandomTrailers", "DisableCookies"):
+            if value not in (None, "on", "off"):
+                problems.append(f"некорректный переключатель {key}")
+            if awg.get(key) != value:
+                problems.append(f"{key} расходится между .conf и контейнером")
+    v3 = any(k in lc for k in fields)
     if v3 and len(uri) > 4000:
         problems.append(f"ссылка длиной {len(uri)} — близко к лимиту Telegram (4096)")
 

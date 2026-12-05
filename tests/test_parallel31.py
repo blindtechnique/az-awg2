@@ -1,0 +1,366 @@
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1] / "overlay"
+sys.path.insert(0, str(ROOT / "bin"))
+import parallel31 as p
+
+
+class Independent(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name)
+        self.dest = self.d / "opt"
+        self.dest.mkdir()
+        self.services = self.d / "services.env"
+        self.services.write_text("MODE=parallel\nWAN=eth0\nENDPOINT=example.org\nLAYER2=1\nLAYER3=1\n"
+                                 "SUBNET3=10.29.10\nPORT3=32123\nAZ3_PORT=32123\n"
+                                 "AZ3_SUBNET=10.29.10\nVPN3_SUBNET=10.28.10\n"
+                                 "AZ3_DNS=10.29.8.1\nVPN3_DNS=10.29.8.1\n")
+        for name in ("obfuscation.env", "obfuscation3.env", "awg2.conf", "awg3.conf", "awg3.v3"):
+            (self.d / name).write_text("unchanged\n")
+        for svc in ("antizapret", "vpn", "antizapret3", "vpn3"):
+            folder = self.dest / "clients" / svc
+            folder.mkdir(parents=True)
+            (folder / (svc + "-new-am.conf")).write_text("legacy client must stay unchanged")
+        self.active = set()
+        self.bot_active = False
+        self.fail_bot = False
+        self.bot_restarts = 0
+        self.units = self.d / "units"
+        self.units.mkdir()
+        self.bindir = self.d / "bin"
+        self.bindir.mkdir()
+        go = self.d / "amneziawg-go"
+        go.write_text("#!/bin/sh\nexit 0\n")
+        go.chmod(0o700)
+        (self.d / "knot").write_text("view:addr('10.29.8.0/24')\nview:addr('10.28.8.0/24')\n")
+        ctl = self.d / "systemctl"
+        ctl.write_text("#!/bin/sh\nexit 1\n")
+        self.dns_calls = []
+        self.fail_dns = False
+        ctl.chmod(0o700)
+        env = patch.dict(os.environ, PATH=str(self.d) + ":" + os.environ["PATH"])
+        env.start()
+        self.addCleanup(env.stop)
+        self.fail = False
+        stub = patch.object(p, "run", self.run_command)
+        stub.start()
+        self.addCleanup(stub.stop)
+        self.args = SimpleNamespace(plan=False, ports31=None, preset31="medium", defaults=True,
+                                    template31=None, fp31=None, cookies31=None, host31=None)
+
+    def run_command(self, *a, **kw):
+        rc, out = 0, ""
+        if a[0] == "ip":
+            out = '[{"dst":"10.29.11.0/24"}]' if "route" in a else "[]"
+            if "addr" in a:
+                net = "10.28.11" if a[-1].startswith("vpn-awg") else "10.29.12"
+                out = '[{"addr_info":[{"local":"' + net + '.1","prefixlen":24}]}]'
+        elif a[0] == "ss":
+            out = "UNCONN 0 0 *:32124 *:*\n"
+        elif a[0] == "awg":
+            out = "sample\n"
+            if a[1] == "show":
+                out = p.read_state(self.d / (a[2] + ".env"))["PORT"]
+        elif a[0] == "systemctl":
+            if a[1] == "daemon-reload":
+                return subprocess.CompletedProcess(a, 0, "")
+            if a[-1] == "awg-bot":
+                if a[1] == "restart":
+                    self.bot_restarts += 1
+                    if self.fail_bot:
+                        self.fail_bot = False
+                        raise subprocess.CalledProcessError(1, a)
+                return subprocess.CompletedProcess(a, int(not self.bot_active), "")
+            if a[-1] in ("kresd@1", "kresd@2"):
+                if a[1] == "restart":
+                    self.dns_calls.append(a[-1])
+                    if self.fail_dns and a[-1] == "kresd@2":
+                        self.fail_dns = False
+                        raise subprocess.CalledProcessError(1, a)
+                return subprocess.CompletedProcess(a, 0, "")
+            unit = a[-1]
+            if a[1] in ("enable", "disable", "reset-failed"):
+                self.assertIn(unit, ["awg3@" + t[1] for t in p.TARGETS + p.PRIMARY])
+                if a[1] == "enable":
+                    self.active.add(unit)
+                else:
+                    self.active.discard(unit)
+            else:
+                self.assertIn(a[1], ("is-active", "is-enabled"))
+                rc = int(unit not in self.active)
+        else:
+            self.assertEqual(a[2], "verify")
+            if self.fail and len(self.active) == len(p.TARGETS):
+                raise subprocess.CalledProcessError(1, a)
+        if rc and kw.get("check", True):
+            raise subprocess.CalledProcessError(rc, a)
+        return subprocess.CompletedProcess(a, rc, out)
+
+    def install(self):
+        p.install(self.args, self.d, self.dest, self.d / "knot", self.units, self.bindir)
+
+    def snapshot(self):
+        return {f: f.read_bytes() for f in self.d.rglob("*") if f.is_file()}
+
+    def legacy(self, inline=False):
+        self.services.write_text("MODE=parallel\nAZ_IFACE=antizapret-awg\nAZ_PORT=41111\n"
+                                 "AZ_SUBNET=10.29.10\nAZ_DNS=10.29.8.1\nAZ_SPLIT=1\n"
+                                 "VPN_IFACE=vpn-awg\nVPN_PORT=41112\nVPN_SUBNET=10.28.10\n"
+                                 "VPN_DNS=10.29.8.1\nVPN_SPLIT=0\nMTU=1320\n")
+        (self.d / "obfuscation3.env").unlink()
+        for svc, iface in (("antizapret", "antizapret-awg"), ("vpn", "vpn-awg")):
+            (self.d / (iface + ".conf")).write_text("PrivateKey = old\n[Peer]\nPublicKey = existing\n")
+            folder = self.dest / "clients" / (svc + "3")
+            (folder / (svc + "3-new-am.conf")).unlink()
+            folder.rmdir()
+        self.state = self.dest / "install-state.env"
+        self.state.write_text("AWG_PRESET='low'\nAWG_BOT_ADMINS='99'\nAWG_BOT_INSTALL='1'\n")
+        self.envfile = self.dest / "bot.env"
+        self.unit = self.units / "awg-bot.service"
+        self.bot = self.dest / "bot/awg_bot.py"
+        self.bot.parent.mkdir()
+        self.bot.write_text("old bot")
+        self.bot_active = True
+        if inline:
+            self.unit.write_text("[Service]\nEnvironment=AWG_BOT_TOKEN=123:fake\n"
+                                 "Environment=AWG_BOT_ADMINS=11,22\nRestart=always\n")
+        else:
+            self.envfile.write_text("AWG_BOT_TOKEN=123:fake\nAWG_BOT_ADMINS=11,22\nCUSTOM=kept\n")
+            self.unit.write_text("[Service]\nEnvironmentFile=" + str(self.envfile) + "\n")
+
+    def test_upgrade_from_awg2(self):
+        self.legacy()
+        original = self.services.read_bytes()
+        old = self.snapshot()
+        self.args.defaults = False
+        self.args.preset31 = None
+        answers = ["high", "web", "firefox", "off", "example.org", "", "да", "bad", "22,33"]
+        with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", side_effect=answers):
+            self.install()
+        for f, data in old.items():
+            if f not in (self.services, self.state, self.envfile, self.bot, self.d / "knot"):
+                self.assertEqual(f.read_bytes(), data, str(f))
+        self.assertTrue(self.services.read_bytes().startswith(original))
+        self.assertEqual(p.read_state(self.services)["LAYER3"], "1")
+        self.assertNotIn("LAYER31", p.read_state(self.services))
+        self.assertEqual(self.active, {"awg3@antizapret-awg3", "awg3@vpn-awg3"})
+        self.assertEqual(self.bot_restarts, 1)
+        self.assertEqual(p.read_state(self.envfile)["AWG_BOT_ADMINS"], "11,22,33")
+        self.assertEqual(p.read_state(self.envfile)["AWG_BOT_TOKEN"], "123:fake")
+        self.assertEqual(p.read_state(self.envfile)["CUSTOM"], "kept")
+        self.assertEqual(p.read_state(self.state)["AWG_PRESET"], "low")
+        self.assertEqual(p.read_state(self.state)["AWG_VER"], "both")
+        meta = p.read_state(self.d / "obfuscation3.meta")
+        self.assertEqual([meta[k] for k in ("META_PRESET", "META_TEMPLATE", "META_FP", "META_HOST")],
+                         ["high", "web", "firefox", "example.org"])
+        for _, iface, _, _ in p.PRIMARY:
+            wire = (self.d / (iface + ".v3")).read_text()
+            self.assertIn("random_trailers=1", wire)
+            self.assertIn("disable_cookies=0", wire)
+        after = self.snapshot()
+        self.args.defaults = True
+        self.install()
+        self.assertEqual(after, self.snapshot())
+
+    def test_inline_bot_and_missing_engine(self):
+        self.legacy(inline=True)
+        self.bot_active = False
+        (self.d / "amneziawg-go").unlink()
+        real = subprocess.run
+        prepared = []
+        def invoke(args, **kw):
+            if "--prepare-go31" in args:
+                prepared.append(args)
+                return subprocess.CompletedProcess(args, 0)
+            return real(args, **kw)
+        with patch.object(shutil, "which", side_effect=lambda name: None if name == "amneziawg-go" else "/usr/bin/git"), \
+                patch.object(subprocess, "run", side_effect=invoke):
+            self.install()
+        self.assertEqual(len(prepared), 1)
+        self.assertIn("Restart=always", self.unit.read_text())
+        self.assertNotIn("123:fake", self.unit.read_text())
+        self.assertEqual(p.read_state(self.envfile)["AWG_BOT_TOKEN"], "123:fake")
+        self.assertEqual(p.read_state(self.envfile)["AWG_BOT_ADMINS"], "11,22")
+        self.assertEqual(self.envfile.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.bot_restarts, 0)
+
+    def test_legacy_bot_failure_rolls_back(self):
+        self.legacy(inline=True)
+        old = self.snapshot()
+        self.fail_bot = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.install()
+        self.assertEqual(self.snapshot(), old)
+        self.assertEqual(self.bot_restarts, 2)
+        self.assertFalse(self.active)
+
+    def test_installer_from_old_vps(self):
+        # Run the real shell entry point with a terminal. Redirect absolute paths
+        # into the fixture and stub external services, including the UAPI socket.
+        import re
+        import pty
+        self.legacy(inline=True)
+        repo = self.d / "repo"
+        shutil.copytree(ROOT, repo / "overlay", ignore=shutil.ignore_patterns("__pycache__"))
+        (repo / "patches").mkdir()
+        (repo / "patches/antizapret-awg-integration.sh").write_text("exit 93\n")
+        (repo / "bot").mkdir()
+        shutil.copy(ROOT.parent / "bot/awg_bot.py", repo / "bot")
+        (self.d / "up.sh").touch()
+        installer = repo / "install.sh"
+        installer.write_text((ROOT.parent / "install.sh").read_text()
+                             .replace("/root/antizapret/", str(self.d) + "/")
+                             .replace("/etc/amnezia/amneziawg", str(self.d))
+                             .replace("/etc/systemd/system", str(self.units))
+                             .replace("/opt/antizapret-awg", str(self.dest))
+                             .replace('$(id -u)', '0'))
+        helper = repo / "overlay/bin/parallel31.py"
+        data = helper.read_text().replace("if os.geteuid():", "if False:")
+        for key, path in {"ETC": self.d, "DEST": self.dest, "UNITS": self.units,
+                          "LOCK": self.d / "lock", "KNOT": self.d / "knot", "BIN": self.bindir}.items():
+            data = re.sub("^" + key + " = Path.*$", key + " = Path(" + repr(str(path)) + ")",
+                          data, flags=re.M)
+        helper.write_text(data)
+        (helper.parent / "awg3-uapi.py").write_text("import sys\nassert sys.argv[1] == 'verify'\n")
+        for name, body in {
+            "systemctl": r'''echo "$*" >> calls
+case "$1 $2 $3" in
+  "is-active --quiet kresd@"*|"is-active --quiet awg-bot") exit 0 ;;
+  "is-active --quiet awg3@"*) test -f "$3" ;;
+  "is-enabled "*) exit 1 ;;
+  "enable --now awg3@"*) touch "$3" ;;
+  "daemon-reload  "|"restart "*) exit 0 ;;
+  *) exit 94 ;;
+esac''',
+            "ip": r'''case "$*" in
+  *"addr show dev "*) . "./$6.env"; printf '[{"addr_info":[{"local":"%s.1","prefixlen":24}]}]\n' "${SUBNET%.0/24}" ;;
+  *) echo '[]' ;;
+esac''',
+            "ss": "exit 0",
+            "awg": '''if [ "$1" = show ]; then . "./$2.env"; echo "$PORT"; else echo sample; fi''',
+        }.items():
+            stub = self.d / name
+            stub.write_text("#!/bin/sh\n" + body + "\n")
+            stub.chmod(0o700)
+        command = ["bash", str(installer)]
+        before = self.snapshot()
+        plan = subprocess.run(command + ["--add31", "--plan"], cwd=self.d, text=True,
+                              capture_output=True, timeout=20)
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertFalse((self.d / "obfuscation3.env").exists())
+        self.assertEqual(self.services.read_bytes(), before[self.services])
+        master, slave = pty.openpty()
+        try:
+            # Separate session prevents reads from the developer's controlling terminal.
+            with subprocess.Popen(command + ["--update"], cwd=self.d, stdin=slave,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  start_new_session=True, text=True) as proc:
+                try:
+                    os.write(master, b"y\nmedium\nauto\nchrome\non\n\n\ny\n33\n")
+                    output, _ = proc.communicate(timeout=25)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        finally:
+            os.close(master)
+            os.close(slave)
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertNotIn("123:fake", output)
+        self.assertIn("Оставить всех", output)
+        self.assertIn("Добавить ещё", output)
+        self.assertEqual(p.read_state(self.envfile)["AWG_BOT_ADMINS"], "11,22,33")
+        self.assertNotIn("awg-quick@", (self.d / "calls").read_text())
+        self.assertIn("enable --now awg3@antizapret-awg3", (self.d / "calls").read_text())
+        self.assertIn("random_trailers=1", (self.d / "vpn-awg3.v3").read_text())
+        for f in (self.d / "obfuscation.env", self.d / "vpn-awg.conf",
+                  self.dest / "clients/antizapret/antizapret-new-am.conf"):
+            self.assertEqual(f.read_bytes(), before[f])
+
+    def test_admin_removal_needs_confirmation(self):
+        with patch("builtins.input", side_effect=["n", "33", "", ""]):
+            self.assertEqual(p.bot_upgrade.choose_admins("11,22"), "11,22")
+        with patch("builtins.input", side_effect=["", ""]):
+            self.assertEqual(p.bot_upgrade.choose_admins("11,22"), "11,22")
+
+    def test_plan_conflicts_and_rollback(self):
+        old = self.snapshot()
+        self.args.plan = True
+        self.install()
+        self.args.plan = False
+        for port in ("32123", "32124"):
+            self.args.ports31 = ",".join([port] * len(p.TARGETS))
+            with self.assertRaises(ValueError):
+                self.install()
+        self.args.ports31 = None
+        self.fail = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.install()
+        self.assertFalse(self.active)
+        self.assertEqual(old, self.snapshot())
+
+    def test_dns_rollback(self):
+        old = self.snapshot()
+        self.fail_dns = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.install()
+        self.assertFalse(self.active)
+        self.assertEqual(old, self.snapshot())
+
+        self.assertEqual(self.dns_calls, ["kresd@1", "kresd@2", "kresd@2", "kresd@1"])
+
+    def test_independent(self):
+        old = self.snapshot()
+        self.install()
+        dns = (self.d / "knot").read_text()
+        self.assertIn(old.pop(self.d / "knot").decode().splitlines()[0], dns)
+        self.assertIn("10.29.12.0/24", dns)
+        self.assertIn("10.28.11.0/24", dns)
+        current = self.snapshot()
+        self.install()
+        self.assertEqual(current, self.snapshot())
+        self.assertTrue(self.services.read_bytes().startswith(old.pop(self.services)))
+        self.assertIn("10.29.12", self.services.read_text())
+        self.assertEqual(self.dns_calls, ["kresd@1", "kresd@2"])
+        for name in ("ip", "awg"):
+            stub = self.d / name
+            stub.write_text("#!/bin/sh\n" + ("echo sample" if name == "awg" else "exit 1") + "\n")
+            stub.chmod(0o700)
+        env = dict(os.environ, AWG_DIR=str(self.d), AWG_LOCK=str(self.d / "lock"),
+                   PATH=str(self.d) + ":" + os.environ["PATH"])
+        def shell(script, *args):
+            result = subprocess.run(["bash", script, *args], cwd=self.d, env=env,
+                                    text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for action in ("--reapply", "--regenerate"):
+            shell(ROOT / "bin/awg-obfuscation.sh", "--v31", action)
+        client = self.dest / "client"
+        client.write_text((ROOT / "bin/client-awg.sh").read_text().replace(
+            "/etc/amnezia/amneziawg", str(self.d)).replace(str(p.DEST), str(self.dest)))
+        (self.d / "server_host").write_text("example.org\n")
+        for svc, iface, _, _ in p.TARGETS:
+            self.assertIn("random_trailers=1", (self.d / (iface + ".v3")).read_text())
+            shell(client, "add", "new", svc)
+        shell(ROOT / "bin/awg-obfuscation.sh", "--v31", "--regenerate", "--preset", "high", "--apply")
+        shell(client, "regen-all", "awg31")
+        clients = [path for path in self.d.rglob("*-am.conf") if path not in old]
+        self.assertEqual(len(clients), len(p.TARGETS))
+        for cfg in clients:
+            self.assertTrue(cfg.with_name(cfg.name.replace("-am.conf", ".vpn")).is_file())
+            self.assertIn("RandomTrailers = on", cfg.read_text())
+            self.assertIn("DisableCookies = on", cfg.read_text())
+        for path, data in old.items():
+            self.assertEqual(path.read_bytes(), data)
+
+
+if __name__ == "__main__":
+    unittest.main()

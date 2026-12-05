@@ -1,0 +1,124 @@
+"""Run with paths to November 3.1, August 3.1 and legacy 3.0 peer binaries."""
+import base64
+import importlib
+import json
+import os
+import tempfile
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'overlay' / 'obfuscation'))
+import awg3_obfuscate as gen
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'overlay' / 'bin'))
+uapi = importlib.import_module('awg3-uapi')
+
+
+def request(peer, op, **kwargs):
+    print(json.dumps(dict(Op=op, **kwargs)), file=peer.stdin, flush=True)
+    return peer.stdout.readline().strip()
+
+
+def check(server, client, preset, trailers=None, cookies=None, *, prefix="probe", ready=None, v2=False):
+    print(Path(client).name, preset, trailers, cookies, flush=True)
+    params = gen.generate(preset=preset, random_trailers=trailers, disable_cookies=cookies)
+    if v2:
+        params = {k: params[k] for k in gen.IFACE_KEYS_20 if k in params}
+    # Optional upstream tools build with RUNSTATEDIR pointing to a private directory.
+    tools = os.getenv('AWG_TEST_BIN')
+    sockets = Path(os.environ['AWG_TEST_RUN']) / 'amneziawg' if tools else None
+    if tools:
+        sockets.mkdir(exist_ok=True)
+        uapi.RUN_DIRS = (str(sockets),)
+    peers = []
+    try:
+        for exe in (server, client):
+            args = [exe]
+            if tools:
+                args.append(str(sockets / f'{prefix}{len(peers)}.sock'))
+            peers.append(subprocess.Popen(args, stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, text=True))
+        addresses = [p.stdout.readline().split() for p in peers]
+        for i, peer in enumerate(peers):
+            key, port = addresses[1-i]
+            profile = gen.to_uapi(params)
+            if tools:
+                iface = f'{prefix}{i}'
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / 'profile'
+                    state = dict(line.split('=', 1) for line in uapi.talk(iface, 'get=1\n\n').splitlines() if '=' in line)
+                    private = base64.b64encode(bytes.fromhex(state['private_key'])).decode()
+                    path.write_text(f"[Interface]\nPrivateKey = {private}\nListenPort = {state['listen_port']}\n"
+                                    + gen.to_interface_block(params, v3=bool(i)) + '\n')
+                    subprocess.run([tools, 'setconf', iface, path], check=True)
+                    extra = [line for line in profile.splitlines()
+                             if line.partition('=')[0] in uapi.V3_KEYS]
+                    path.write_text('\n'.join(extra))
+                    if i == 0:
+                        uapi.cmd_set(iface, extra)
+                    uapi.cmd_verify(iface, path)
+                profile = ''
+            config = (profile + f'\npublic_key={key}\nendpoint=127.0.0.1:{port}'
+                      f'\nallowed_ip=10.0.0.{2-i}/32\n')
+            assert request(peer, 'set', Config=config.lstrip()) == 'ok'
+            if trailers or cookies:
+                flags = dict(x.split('=') for x in request(peer, 'flags').split())
+                assert flags['random_trailers'] == str(int(trailers == 'on'))
+                assert flags['disable_cookies'] == str(int(cookies == 'on'))
+        if ready is not None:
+            ready.wait(timeout=15)
+        first = [True, True]
+        for size in [64, 512, 1200, 1320, 1380] * 4:
+            for i in (1, 0):
+                peer = peers[i]
+                assert request(peer, 'send', Src=i+1, Dst=2-i, Size=size) == 'ok'
+                received = request(peers[1-i], 'recv')
+                # Before upstream 7a9b2d2 a pending TUN read can still use
+                # pre-configuration S4. Only the old peer's first send may retry.
+                if received == 'timeout' and first[i] and i == 1 and client != server:
+                    print('  retry first legacy datagram', flush=True)
+                    assert request(peer, 'send', Src=i+1, Dst=2-i, Size=size) == 'ok'
+                    received = request(peers[1-i], 'recv')
+                first[i] = False
+                assert received == f'{i+1} {2-i} {size}', received
+    finally:
+        for peer in peers:
+            peer.stdin.close()
+            try:
+                peer.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                peer.kill()
+                peer.wait()
+
+
+if __name__ == '__main__':
+    if not __debug__:
+        raise SystemExit('Run without Python optimization so assertions are active')
+    current, august, legacy = sys.argv[1:]
+    for old in (legacy, august, current):
+        for preset in ('medium', 'router'):
+            check(current, old, preset)
+    for rt in ('off', 'on'):
+        for dc in ('off', 'on'):
+            check(current, current, 'medium', rt, dc)
+    check(current, current, 'medium', 'on', None)
+    check(current, current, 'medium', None, 'on')
+    check(current, current, 'router', 'on', 'on')
+    check(current, current, 'high', 'on', 'on')
+    check(current, august, 'medium', 'on', 'on')
+
+    # All six endpoints must be configured before the first datagram.
+    # The 2.0 case exercises the wire format on Go, without a kernel module.
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    ready = Barrier(3)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = [
+            pool.submit(check, current, legacy, 'router', prefix='v2p', ready=ready, v2=True),
+            pool.submit(check, current, legacy, 'medium', prefix='v30p', ready=ready),
+            pool.submit(check, current, current, 'high', 'on', 'on', prefix='v31p', ready=ready),
+        ]
+        for job in jobs:
+            job.result()
+    print('parallel 2.0 + 3.0 + 3.1 OK')

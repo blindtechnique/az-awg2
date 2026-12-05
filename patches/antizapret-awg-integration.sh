@@ -19,6 +19,9 @@
 # Флаги:
 #   --preset X --template Y --fp Z --mtu N --host H   параметры обфускации
 #   --az-port N / --vpn-port N   зафиксировать порты вручную (иначе рандом)
+#   --awg31                     новый слой awg3 с RandomTrailers и DisableCookies
+#   --random-trailers on|off|omit и --disable-cookies on|off|omit задаются отдельно
+#                               по умолчанию оба поля отсутствуют для совместимости
 #   --preset3 X --template3 Y    обфускация ОТДЕЛЬНО для слоя 3.0 (пусто = как 2.0)
 #   --az3-port N / --vpn3-port N порты слоя 3.0 вручную (иначе рандом)
 #   --update    обновить код/сервисы БЕЗ смены обфускации и портов
@@ -28,7 +31,7 @@
 set -euo pipefail
 
 PRESET="medium"; TEMPLATE=""; FP="chrome"; MTU=1320; HOST=""
-UPDATE=0; MIGRATE=0; CLI_AZ_PORT=""; CLI_VPN_PORT=""
+PREPARE_GO31=0; UPDATE=0; MIGRATE=0; CLI_AZ_PORT=""; CLI_VPN_PORT=""
 # Слой 3.0 настраивается отдельно. Пусто = «как у слоя 2.0»: именно так вели
 # себя все установки до появления раздельных пресетов, и менять им профиль
 # молча нельзя. Объявляем здесь, потому что скрипт работает под set -u.
@@ -46,18 +49,8 @@ AWG_VER="both"
 # v3.1.20260906 в issue нет вовсе, а PR #232 влит мейнтейнером ygurov
 # 06.09.2026 — и его merge-коммит 4569c4c есть текущий HEAD master.
 #
-# v3.1.20260828 (b5928ef) — ровно тот go, против которого проверялся влитый
-# PR #232, то есть 4569c4c + b5928ef — пара, проверенная апстримом.
-#
-# ГРАНИЦА ЭТОГО ПИНА, и она здесь важнее самого пина. Он задаёт ТОЛЬКО
-# userspace-датапас слоя 3.0. Модуль и утилиты слоя 2.0 приезжают ПАКЕТОМ из
-# PPA (install_awg ниже), и запинить их нельзя: PPA держит лишь текущую
-# сборку — на 07.10.2026 отдавал 404 на ce16310, 4680320, b72bb7a и 3c38e16,
-# остался один 4569c4c. Поэтому пина там нет и быть не может, а вместо него
-# стоит ПРОВЕРКА И ЗАПИСЬ: что приехало — то и названо вслух, запись читает
-# awg-doctor. До этой правки серия слоя 2.0 не выбиралась вообще: на боевой
-# сервер молча приехала 3.1 просто потому, что PPA её отдаёт.
-AWG_GO_REF="${AWG_GO_REF:-v3.1.20260828}"
+# Go 3.1 с исправлением обработки S4 (7a9b2d2). Профиль выбирается отдельно.
+AWG_GO_REF="${AWG_GO_REF:-v3.1.20261116}"
 # Какую ревизию модуля проект ОБЪЯВЛЯЕТ. Сверяется с тем, что отдал PPA; при
 # расхождении install_awg говорит об этом, а не продолжает молча.
 AWG_KMOD_EXPECT="${AWG_KMOD_EXPECT:-4569c4c}"
@@ -71,6 +64,7 @@ SRC=/opt/src
 # системы, а доктор на боевом сервере не нашёл бы её и сказал «поколение
 # неизвестно». Проверяется разделом 1 в tests/test_kmod_stamp.sh.
 AWG_KMOD_STAMP="$SRC/.amneziawg-kmod.ref"
+CLI_TRAILERS=""; CLI_COOKIES=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --awg) AWG_VER="$2"; shift 2 ;;
@@ -81,10 +75,16 @@ while [ $# -gt 0 ]; do
         --host) HOST="$2"; shift 2 ;;
         --az-port) CLI_AZ_PORT="$2"; shift 2 ;;
         --vpn-port) CLI_VPN_PORT="$2"; shift 2 ;;
+        --awg31) CLI_TRAILERS=on; CLI_COOKIES=on; shift ;;
+        --random-trailers|--disable-cookies)
+            case "${2:-}" in on|off|omit) ;; *) echo "$1 ожидает on, off или omit" >&2; exit 2 ;; esac
+            if [ "$1" = --random-trailers ]; then CLI_TRAILERS="$2"; else CLI_COOKIES="$2"; fi
+            shift 2 ;;
         --preset3) PRESET3="$2"; shift 2 ;;
         --template3) TEMPLATE3="$2"; shift 2 ;;
         --az3-port) CLI_AZ3_PORT="$2"; shift 2 ;;
         --vpn3-port) CLI_VPN3_PORT="$2"; shift 2 ;;
+        --prepare-go31) PREPARE_GO31=1; shift ;;
         --update) UPDATE=1; shift ;;
         --plan) PLAN=1; shift ;;
         --reconfigure) RECONFIGURE=1; shift ;;
@@ -392,7 +392,6 @@ install_awg3() {
             return 0
         fi
         log "amneziawg-go ${cur:-неизвестной версии} → $AWG_GO_REF: пересборка…"
-        AWG_GO_REBUILT=1
     fi
     export DEBIAN_FRONTEND=noninteractive GOFLAGS=-buildvcs=false
     apt-get install -y -qq build-essential git make curl ca-certificates >/dev/null
@@ -405,9 +404,34 @@ install_awg3() {
     cd "$SRC/amneziawg-go"; git fetch -q --all --tags; git checkout -q "$AWG_GO_REF"
     log "Сборка amneziawg-go $AWG_GO_REF (userspace-датапас для 3.0)…"
     make >/dev/null
-    install -m0755 amneziawg-go /usr/local/bin/amneziawg-go
-    # awg/awg-quick уже стоят из PPA для слоя 2.0 — не трогаем, версия совместима
-    log "amneziawg-go установлен"
+    local dest=/usr/local/bin/amneziawg-go stage
+    stage="$(mktemp -d /usr/local/bin/.awg-go.XXXXXXXX)"
+    install -m0755 "$SRC/amneziawg-go/amneziawg-go" "$stage/new"
+    "$stage/new" --version >/dev/null
+    if [ -f "$dest" ]; then
+        cp -pL "$dest" "$stage/previous"
+    fi
+    mv -f "$stage/new" "$dest"
+    AWG_GO_STAGE="$stage"
+    log "amneziawg-go готов"
+}
+
+finish_engine() {
+    local failed="$1" stage="${AWG_GO_STAGE:-}" i
+    shift
+    if [ -n "$stage" ]; then
+        if [ "$failed" != 0 ] && [ -f "$stage/previous" ]; then
+            err "Возвращаю предыдущий amneziawg-go для обоих интерфейсов"
+            mv -f "$stage/previous" /usr/local/bin/amneziawg-go || return 1
+            for i in "$@"; do
+                systemctl restart "awg3@$i" || err "Не удалось вернуть awg3@$i, проверь journalctl"
+            done
+        fi
+        rm -f "$stage/previous"
+        rmdir "$stage"
+        AWG_GO_STAGE=""
+    fi
+    return "$failed"
 }
 
 install_go3() {
@@ -646,6 +670,17 @@ plan_services() {
     # было нечем.
     AZ3_PORT="${CLI_AZ3_PORT:-${pinned_az3:-$(pick_random_port "$AZ_PORT" "$VPN_PORT")}}"
     VPN3_PORT="${CLI_VPN3_PORT:-${pinned_vpn3:-$(pick_random_port "$AZ_PORT" "$VPN_PORT" "$AZ3_PORT")}}"
+    if [ -f "$SERVICES" ]; then
+        if [ "$AWG_VER" = 2 ] && grep -q '^LAYER31=1$' "$SERVICES"; then
+            err "Для установленного awg31 нужен userspace. Сохраните слой 3.x."; return 1
+        fi
+        local p31
+        for p31 in $(. "$SERVICES"; echo "${AZ31_PORT:-} ${VPN31_PORT:-}"); do
+            case " $AZ_PORT $VPN_PORT $AZ3_PORT $VPN3_PORT " in
+                *" $p31 "*) err "Порт $p31 занят отдельным слоем 3.1"; return 1 ;;
+            esac
+        done
+    fi
 
     # какие слои считаем установленными
     case "$AWG_VER" in
@@ -667,7 +702,11 @@ write_services() {
         exit 1
     fi
     mkdir -p "$AWG_DIR"; umask 077
-    cat > "$SERVICES" <<EOF
+    local extra31=""
+    if [ -f "$SERVICES" ]; then
+        extra31="$(grep -E '^(LAYER31|MTU31|(AZ31|VPN31)_(IFACE|PORT|SUBNET|DNS|SPLIT))=' "$SERVICES" || true)"
+    fi
+    cat > "$SERVICES.new" <<EOF
 # режим интеграции AmneziaWG (читается client-awg.sh и awg-reintegrate.sh)
 MODE=$MODE
 AZ_IFACE=$AZ_IFACE
@@ -696,6 +735,8 @@ VPN3_DNS=$SERVER_DNS
 VPN3_SPLIT=0
 MTU3=$MTU3
 EOF
+    if [ -n "$extra31" ]; then printf '%s\n' "$extra31" >> "$SERVICES.new"; fi
+    mv -f "$SERVICES.new" "$SERVICES"
 }
 
 # ── слой 3.0: интерфейсы, профиль обфускации, юниты ─────────────────────────
@@ -765,15 +806,18 @@ gen_obfuscation3() {
     # Пояснения — строго ДО строки с переносом: комментарий между `\` и
     # командой рвёт перенос, и префикс окружения становится обычным
     # присваиванием в текущей оболочке, до дочернего процесса не доходя.
+    local -a options3=()
+    [ -z "${CLI_TRAILERS:-}" ] || options3+=(--random-trailers "$CLI_TRAILERS")
+    [ -z "${CLI_COOKIES:-}" ] || options3+=(--disable-cookies "$CLI_COOKIES")
     local mode3; mode3="$(obf_mode "$AWG_DIR/obfuscation3.env")"
     if [ "$mode3" = --reapply ]; then
-        log "Профиль обфускации 3.0: применяется существующий (клиенты не трогаются)"
+        log "Профиль обфускации 3.x: применяется существующий (клиенты не трогаются)"
     else
-        log "Профиль обфускации 3.0: preset=$p3 template=${t3:-default}"
+        log "Профиль обфускации 3.x: preset=$p3 template=${t3:-default}"
     fi
     AWG3_AZ_CONF="$AWG_DIR/${AZ3_IFACE}.conf" AWG3_VPN_CONF="$AWG_DIR/${VPN3_IFACE}.conf" \
         "$DEST/awg-obfuscation.sh" --v3 --preset "$p3" ${t3:+--template "$t3"} \
-        --fp "$FP" --mtu "$MTU3" ${HOST:+--host "$HOST"} "$mode3"
+        --fp "$FP" --mtu "$MTU3" ${HOST:+--host "$HOST"} "$mode3" "${options3[@]}"
 }
 
 switch_services3() {
@@ -794,10 +838,11 @@ switch_services3() {
     done
     # Раньше здесь при любом исходе печаталось «Слой 3.0 поднят» — прямо после
     # сообщения об ошибке. Теперь итог соответствует тому, что произошло.
-    if [ "$failed" = 0 ]; then
-        log "Слой 3.0 поднят: $AZ3_IFACE (порт $AZ3_PORT), $VPN3_IFACE (порт $VPN3_PORT)"
+    if finish_engine "$failed" "$AZ3_IFACE" "$VPN3_IFACE"; then
+        log "Слой 3.x поднят: $AZ3_IFACE (порт $AZ3_PORT), $VPN3_IFACE (порт $VPN3_PORT)"
     else
         err "слой 3.0 не поднялся; слой 2.0 и ваниль не затронуты. Диагностика: awg-doctor"
+        return 1
     fi
 }
 
@@ -1151,7 +1196,7 @@ plan_report() {
 
     echo "  Не изменится:"
     printf '    ✓ порты          2.0 %s/%s' "${AZ_PORT:-?}" "${VPN_PORT:-?}"
-    [ "${LAYER3:-0}" = 1 ] && printf '   3.0 %s/%s' "${AZ3_PORT:-?}" "${VPN3_PORT:-?}"
+    [ "${LAYER3:-0}" = 1 ] && printf '   3.x %s/%s' "${AZ3_PORT:-?}" "${VPN3_PORT:-?}"
     printf '\n'
     printf '    ✓ подсети        %s.0/24, %s.0/24' "${AZ_SUBNET:-?}" "${VPN_SUBNET:-?}"
     [ "${LAYER3:-0}" = 1 ] && printf ', %s.0/24, %s.0/24' "${AZ3_SUBNET:-?}" "${VPN3_SUBNET:-?}"
@@ -1159,11 +1204,11 @@ plan_report() {
     echo "    ✓ ключи сервера и клиентов"
     if [ "$UPDATE" = 1 ]; then
         [ "${LAYER2:-1}" = 1 ] && echo "    ✓ профиль обфускации 2.0"
-        [ "${LAYER3:-0}" = 1 ] && echo "    ✓ профиль обфускации 3.0"
+        [ "${LAYER3:-0}" = 1 ] && echo "    ✓ профиль обфускации 3.x"
         # не ${LAYER3:+…}: «0» тоже непустое, и на сервере без слоя 3.0
         # отчёт дописывал бы «3.0 — 0»
         if [ "${LAYER3:-0}" = 1 ]; then
-            echo "    ✓ конфиги клиентов: 2.0 — $n2, 3.0 — $n3"
+            echo "    ✓ конфиги клиентов: 2.0 — $n2, 3.x — $n3"
         else
             echo "    ✓ конфиги клиентов: 2.0 — $n2"
         fi
@@ -1171,11 +1216,11 @@ plan_report() {
         [ "${LAYER2:-1}" = 1 ] && [ "$m2" = --reapply ] && \
             echo "    ✓ профиль обфускации 2.0 (применяется существующий)"
         [ "${LAYER3:-0}" = 1 ] && [ "$m3" = --reapply ] && \
-            echo "    ✓ профиль обфускации 3.0 (применяется существующий)"
+            echo "    ✓ профиль обфускации 3.x (применяется существующий)"
         [ "$m2" = --reapply ] && [ "${LAYER2:-1}" = 1 ] && \
             echo "    ✓ конфиги клиентов 2.0: $n2 — пересоздаются с тем же содержимым"
         [ "$m3" = --reapply ] && [ "${LAYER3:-0}" = 1 ] && \
-            echo "    ✓ конфиги клиентов 3.0: $n3 — пересоздаются с тем же содержимым"
+            echo "    ✓ конфиги клиентов 3.x: $n3 — пересоздаются с тем же содержимым"
     fi
     echo
 
@@ -1188,8 +1233,8 @@ plan_report() {
             echo "    ! конфиги клиентов 2.0: $n2 — все перестанут подключаться"
         fi
         if [ "${LAYER3:-0}" = 1 ] && [ "$m3" = --apply ]; then
-            echo "    ! профиль обфускации 3.0 — НОВЫЙ"
-            echo "    ! конфиги клиентов 3.0: $n3 — все перестанут подключаться"
+            echo "    ! профиль обфускации 3.x — НОВЫЙ"
+            echo "    ! конфиги клиентов 3.x: $n3 — все перестанут подключаться"
         fi
         [ "${LAYER2:-1}" = 1 ] && [ "$m2" = --reapply ] && \
             [ "${LAYER3:-0}" = 1 ] && [ "$m3" = --apply ] && \
@@ -1220,6 +1265,44 @@ plan_report() {
 }
 
 main() {
+    if [ "$PREPARE_GO31" = 1 ]; then
+        [ "$PLAN" = 0 ] || return 0
+        # Отдельный путь со старого AWG2. Не запускаем DKMS, генерацию
+        # профилей, reintegrate и перезапуск существующих интерфейсов.
+        command -v amneziawg-go >/dev/null && return 0
+        umask 022
+        export NEEDRESTART_MODE=l
+        if ! command -v make >/dev/null || ! command -v gcc >/dev/null; then
+            apt-get update -qq
+        fi
+        install_awg3
+        finish_engine 0
+        return
+    fi
+    if [ -n "$CLI_TRAILERS$CLI_COOKIES" ]; then
+        if [ "$UPDATE$MIGRATE" != 00 ] || { [ "$AWG_VER" != 3 ] && [ "$AWG_VER" != both ]; } ||
+           [ -e "$SERVICES" ] || [ -e "$AWG_DIR/obfuscation3.env" ] ||
+           [ -e "$AWG_DIR/obfuscation3.meta" ] || compgen -G "$DEST/clients/*3/*-am.conf" >/dev/null; then
+            err "Новые поля доступны при создании слоя 3.x. Для существующего профиля см. README."
+            exit 2
+        fi
+    fi
+    # По умолчанию создаём только 3.1. Старый профиль без полей 3.1
+    # остаётся таким и при обновлении, и при перевыпуске его сигнатур.
+    if [ "$UPDATE$MIGRATE" = 00 ] && [ "$AWG_VER" != 2 ] && [ ! -e "$AWG_DIR/obfuscation3.env" ]; then
+        if [ -f "$AWG_DIR/antizapret-awg3.conf" ] || [ -f "$AWG_DIR/vpn-awg3.conf" ] ||
+           compgen -G "$DEST/clients/*3/*-am.conf" >/dev/null; then
+            err "Есть файлы 3.x без профиля. Восстановите obfuscation3.env перед продолжением."
+            return 1
+        fi
+        if [ "${CLI_TRAILERS:-on}" != on ]; then
+            err "Новый профиль использует AWG 3.1 с RandomTrailers=on. Для старых клиентов выберите AWG2."
+            return 2
+        fi
+        CLI_TRAILERS=on
+        CLI_COOKIES="${CLI_COOKIES:-on}"
+        echo "Новый профиль 3.1 (antizapret3 и vpn3)   RandomTrailers=$CLI_TRAILERS   DisableCookies=$CLI_COOKIES"
+    fi
     # План строится ДО любых действий и ничего не меняет.
     if [ "$PLAN" = 1 ]; then
         plan_report
@@ -1237,7 +1320,13 @@ main() {
     #    обфускацию, порты, серверные и клиентские конфиги.
     if [ "$UPDATE" = 1 ]; then
         log "Обновление слоя AmneziaWG (код и сервисы; конфиги, порты и обфускация НЕ меняются)"
-        install_awg
+        # У работающего AWG2 сохраняем пакет и загруженный модуль.
+        # Подготовка исходников к будущему обновлению ядра не перезапускает VPN.
+        if command -v awg >/dev/null && command -v awg-quick >/dev/null; then
+            patch_kmod_src || err "Проверьте совместимость DKMS перед обновлением ядра"
+        else
+            install_awg
+        fi
         deploy_overlay
         # Датапас слоя 3.0 раньше не обновлялся ВООБЩЕ: install_awg3 отсюда не
         # вызывался, а на полном прогоне выходил по «бинарник есть». В сумме два
@@ -1245,17 +1334,23 @@ main() {
         # с которой сервер поставили, сколько бы раз ни запускали --update.
         if [ -f "$SERVICES" ] && grep -q '^LAYER3=1' "$SERVICES" 2>/dev/null; then
             install_awg3
-            if [ "${AWG_GO_REBUILT:-0}" = 1 ]; then
+            if [ -n "${AWG_GO_STAGE:-}" ]; then
                 # shellcheck disable=SC1090
                 . "$SERVICES"
-                local i
-                for i in "${AZ3_IFACE:-antizapret-awg3}" "${VPN3_IFACE:-vpn-awg3}"; do
-                    systemctl is-enabled "awg3@$i" >/dev/null 2>&1 || continue
-                    systemctl restart "awg3@$i" || {
-                        err "слой 3.0: awg3@$i не перезапустился на новом датапасе."
-                        journalctl -u "awg3@$i" -n 12 --no-pager 2>/dev/null | sed 's/^/    /' >&2
-                    }
+                local i failed=0
+                local -a active=()
+                local -a tunnels=("${AZ3_IFACE:-antizapret-awg3}" "${VPN3_IFACE:-vpn-awg3}")
+                if [ "${LAYER31:-0}" = 1 ]; then tunnels+=("$AZ31_IFACE" "$VPN31_IFACE"); fi
+                for i in "${tunnels[@]}"; do
+                    systemctl is-enabled "awg3@$i" >/dev/null 2>&1 ||
+                        systemctl is-active --quiet "awg3@$i" || continue
+                    active+=("$i")
+                    if ! systemctl restart "awg3@$i"; then
+                        err "Не удалось перезапустить awg3@$i"
+                        failed=1
+                    fi
                 done
+                finish_engine "$failed" "${active[@]}" || return 1
             fi
         fi
         if [ -f "$SERVICES" ]; then
@@ -1267,7 +1362,7 @@ main() {
                 log "   совместимость с админ-панелями): install.sh --migrate"
             fi
         fi
-        "$DEST/awg-reintegrate.sh" 2>/dev/null || true
+        # Самовосстановление запускается штатным hook после обновления AntiZapret.
         log "✅ Код обновлён. Обфускация и клиенты не тронуты."
         return
     fi
@@ -1335,8 +1430,8 @@ main() {
         log "  awg-client add myphone antizapret    # 2.0, split-routing"
         log "  awg-client add laptop  vpn           # 2.0, полный туннель"; }
     [ "$LAYER3" = 1 ] && {
-        log "  awg-client add myphone antizapret3   # 3.0, split-routing"
-        log "  awg-client add laptop  vpn3          # 3.0, полный туннель"; }
+        log "  awg-client add myphone antizapret3   # 3.x, split-routing"
+        log "  awg-client add laptop  vpn3          # 3.x, полный туннель"; }
     log "Проверка связности: awg-doctor"
     # Ненулевой код в самом конце: всё сказано, подсказки напечатаны, но для
     # автоматики этот прогон обязан считаться неуспешным.

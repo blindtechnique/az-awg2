@@ -281,7 +281,7 @@ def layer_client_count(v3: bool):
     return len(names)
 
 
-def obf_apply_cmd(v3: bool, preset: str = "", tpl: str = "") -> list:
+def obf_apply_cmd(v3: bool, preset: str = "", tpl: str = "", mode: str = "", parallel=False) -> list:
     """Команда для transient-юнита: сменить профиль слоя и перевыпустить конфиги.
 
     systemd-run НЕ наследует окружение бота, поэтому пути к серверным конфигам
@@ -306,11 +306,18 @@ def obf_apply_cmd(v3: bool, preset: str = "", tpl: str = "") -> list:
     # берутся из дефолтов скрипта, и первая же смена профиля из бота стирает
     # Endpoint и MTU, записанные установщиком. Явный --preset при этом сильнее
     # сохранённого — ради этого и делался приоритет флагов.
+    if parallel:
+        # Ignore legacy interface overrides. --v31 resolves only its own targets.
+        parts = [shlex.quote(OBF_SH), "--v31"]
     parts.append("--regenerate")
     if preset:
         parts += ["--preset", shlex.quote(preset)]
         if tpl and tpl != "auto":
             parts += ["--template", shlex.quote(tpl)]
+    if mode:
+        if not v3 or mode not in ("on", "omit"):
+            raise ValueError("Неизвестный режим awg3")
+        parts += ["--random-trailers", mode, "--disable-cookies", mode]
     parts.append("--apply")
     r = shlex.quote(OBF_RESULT_FILE)
     # Код 3 от обфускатора = «в файлы легло, до туннеля не доехало». Клиентам
@@ -324,7 +331,7 @@ def obf_apply_cmd(v3: bool, preset: str = "", tpl: str = "") -> list:
         'elif [ "$rc" = 3 ]; then ph=unconfirmed',
         "else echo result=apply_failed > " + r + "; exit 1",
         "fi",
-        "if " + shlex.quote(CLIENT_SH) + " regen-all; then echo result=$ph > " + r,
+        "if " + shlex.quote(CLIENT_SH) + " regen-all " + ("awg31" if parallel else "awg3" if v3 else "awg2") + "; then echo result=$ph > " + r,
         "else echo result=regen_failed > " + r + "; exit 1",
         "fi",
     ])]
@@ -453,7 +460,9 @@ async def show(c: CallbackQuery, text: str, markup: InlineKeyboardMarkup, stamp:
 def menu_header() -> str:
     # в шапке показываем, какие слои реально подняты
     _l2, _l3 = layers_available()
-    ver = "2.0 + 3.0" if (_l2 and _l3) else ("3.0" if _l3 else "2.0")
+    ver = " + ".join(v for v, on in (("2.0", _l2), (primary_version(), _l3)) if on)
+    if has_parallel31():
+        ver += " + 3.1"
     return (f"🔐 <b>AntiZapret-AWG {ver}</b> · <code>{html.escape(server_host())}</code>\n"
             "Выбери действие:")
 
@@ -497,6 +506,28 @@ def has_awg_layer() -> bool:
     return os.path.exists(SERVICES_ENV)
 
 
+def primary_version():
+    """Read the actual profile so upgrades never relabel existing clients."""
+    path = os.path.join(os.path.dirname(SERVICES_ENV), "obfuscation3.env")
+    try:
+        with open(path, encoding="utf-8") as stream:
+            for line in stream:
+                if line.startswith("AWG_RandomTrailers="):
+                    return "3.1" if line.split("=", 1)[1].strip().strip("'\"") == "on" else "3.0"
+        return "3.0"
+    except OSError:
+        return "3.x"
+
+
+def has_parallel31():
+    try:
+        with open(SERVICES_ENV, encoding="utf-8") as stream:
+            return any(line.strip() in ("LAYER31=1", "LAYER31='1'", 'LAYER31="1"')
+                       for line in stream)
+    except OSError:
+        return False
+
+
 def layers_available() -> tuple:
     """(есть_2_0, есть_3_0) по services.env.
 
@@ -521,10 +552,12 @@ def layers_available() -> tuple:
 SVC_TITLE = {
     "antizapret":  "AmneziaWG 2.0 · AntiZapret",
     "vpn":         "AmneziaWG 2.0 · Полный VPN",
-    "antizapret3": "AmneziaWG 3.0 · AntiZapret",
-    "vpn3":        "AmneziaWG 3.0 · Полный VPN",
+    "antizapret31": "AmneziaWG 3.1 · AntiZapret",
+    "vpn31": "AmneziaWG 3.1 · Полный VPN",
+    "antizapret3": f"AmneziaWG {primary_version()} · AntiZapret",
+    "vpn3":        f"AmneziaWG {primary_version()} · Полный VPN",
 }
-SVC_TAG = {"antizapret": "🌐", "vpn": "🔒", "antizapret3": "🌐³", "vpn3": "🔒³"}
+SVC_TAG = {"antizapret": "🌐", "vpn": "🔒", "antizapret3": "🌐³", "vpn3": "🔒³", "antizapret31": "🌐³·¹", "vpn31": "🔒³·¹"}
 
 # Сколько клиентов на страницу списка. Десять умещаются на экран телефона
 # целиком, вместе с навигацией и «Назад».
@@ -594,8 +627,9 @@ def clients_menu() -> InlineKeyboardMarkup:
     if has_awg_layer():
         # подпись зависит от того, какие слои подняты: 2.0, 3.0 или оба
         _l2, _l3 = layers_available()
-        _lbl = "➕ AmneziaWG 2.0" if not _l3 else ("➕ AmneziaWG 3.0" if not _l2
-                                                  else "➕ AmneziaWG 2.0 / 3.0")
+        _lbl = "➕ AmneziaWG " + " / ".join(v for v, on in (("2.0", _l2), (primary_version(), _l3)) if on)
+        if has_parallel31():
+            _lbl += " / 3.1"
         rows.append([(_lbl, "awg:menu")])
     row2 = []
     if has_wireguard():
@@ -636,22 +670,26 @@ def ovpn_names() -> list:
 
 # ── отправка артефактов (отдельными сообщениями) ─────────────────────────────
 
-# Приложение Amnezia с 5.0 считает версию протокола само и знает ровно одну
-# тройку — 3.1; строки «3.0» в нём нет вовсе. Любой непустой параметр слоя 3
-# (у нас это HeaderProtectionKey) сразу даёт «version 3.1». То есть цифра в
-# приложении и наши подписи расходятся ЗАКОНОМЕРНО, и переименовывать слой
-# нельзя: он работает на 3.0, а 3.1 не используется намеренно (регрессия
-# kmod #215 и amnezia-client #3043). Объясняем расхождение там, где человек
-# его встречает, — вместе с выданным конфигом.
-V3_APP_NOTE = ("\n\nℹ️ Приложение Amnezia 5.0.1.5+ подпишет этот профиль как "
-               "«AmneziaWG (version 3.1)» — так и должно быть. Начиная с 5.0 "
-               "клиент считает версию сам и знает только 3.1; сервер отдаёт "
-               "параметры 3.0 полностью, на работу это не влияет.")
+def profile_note(path: str) -> str:
+    with open(path, encoding="utf-8") as conf:
+        fields = {k.strip(): v.strip() for line in conf
+                  for k, sep, v in [line.partition("=")] if sep}
+    flags = [f"{k}={fields[k]}" for k in ("RandomTrailers", "DisableCookies")
+             if fields.get(k) in ("on", "off")]
+    if flags:
+        return ("\n\nAmneziaWG 3.1 · " + ", ".join(flags) +
+                ". Нужен совместимый клиент, например AmneziaVPN 5.0.1.5+.")
+    if any(fields.get(k) for k in ("HeaderProtectionKey", "ContentPaddingAddition",
+                                    "RekeyAfterTime", "RekeyTimeout", "RejectAfterTime",
+                                    "KeepaliveTimeout", "MaxHandshakeAttempts")):
+        return ("\n\nAmneziaVPN 5.0.1.5+ может показать «version 3.1». "
+                "В этом профиле RandomTrailers и DisableCookies отсутствуют.")
+    return ""
 
 
 def svc_is_v3(svc: str) -> bool:
     """Слой 3.0: у него отдельные сервисы и отдельный профиль обфускации."""
-    return svc in ("antizapret3", "vpn3")
+    return svc in ("antizapret3", "vpn3", "antizapret31", "vpn31")
 
 
 async def send_awg_files(chat: int, svc: str, name: str):
@@ -661,7 +699,7 @@ async def send_awg_files(chat: int, svc: str, name: str):
         await bot.send_document(
             chat, FSInputFile(conf, filename=f"{name}.conf"),
             caption=f"📄 {svc}/{name} — AmneziaWG"
-                    + (V3_APP_NOTE if svc_is_v3(svc) else ""))
+                    + (profile_note(conf) if svc_is_v3(svc) else ""))
     # getsize > 0 — страховка от битого нулевого PNG: send_photo на пустом файле
     # роняет хендлер целиком, и пользователь остаётся с «⏳ Создаю…» навсегда.
     if os.path.exists(qr) and os.path.getsize(qr) > 0:
@@ -926,7 +964,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         az = [("antizapret", n) for n in awg_names("antizapret")]
         vp = [("vpn", n) for n in awg_names("vpn")]
         # клиенты слоя 3.0 живут в тех же каталогах, просто другие сервисы
-        for _s3 in ("antizapret3", "vpn3"):
+        for _s3 in ("antizapret3", "vpn3", "antizapret31", "vpn31"):
             az += [(_s3, n) for n in awg_names(_s3)]
         van = [("vanilla", n) for n in vanilla_wg_names()]
         ov = [("ovpn", n) for n in ovpn_names()]
@@ -952,7 +990,9 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         legend = ("Выбери клиента:\n"
                   "🌐 AWG 2.0 · AntiZapret (split)   🔒 AWG 2.0 · полный VPN\n")
         if layers_available()[1]:
-            legend += "🌐³ AWG 3.0 · AntiZapret   🔒³ AWG 3.0 · полный VPN\n"
+            legend += f"🌐³ AWG {primary_version()} · AntiZapret   🔒³ AWG {primary_version()} · полный VPN\n"
+        if has_parallel31():
+            legend += "🌐³·¹ AWG 3.1 · AntiZapret   🔒³·¹ AWG 3.1 · полный VPN\n"
         legend += "🅰️ сток WG   📄 OpenVPN"
         if pages > 1:
             legend += f"\n\nВсего {len(allc)}, показаны {page * CLIENTS_PER_PAGE + 1}–{page * CLIENTS_PER_PAGE + len(chunk)}."
@@ -979,7 +1019,8 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
                                   [("⬅️ Назад", f"cli:{svc}:{name}")]]), stamp=True)
         # Имя клиента уникально только внутри слоя: 'phone' может быть и в 2.0,
         # и в 3.0, и в ванили. Поэтому статистику всегда просим с origin.
-        origin = {"vanilla": "vanilla", "antizapret3": "awg3", "vpn3": "awg3"}.get(svc, "awg2")
+        origin = {"vanilla": "vanilla", "antizapret3": "awg3", "vpn3": "awg3",
+                  "antizapret31": "awg31", "vpn31": "awg31"}.get(svc, "awg2")
         args = ["client", name, origin]
         return await show(c, stats(*args),
                           kb([[("🔄 Обновить", f"clinfo:{svc}:{name}")],
@@ -1019,13 +1060,15 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         # если поднят и слой 3.0 — сперва спрашиваем версию протокола,
         # иначе оставляем прежний экран без лишнего шага
         _l2, _l3 = layers_available()
+        if has_parallel31():
+            rows = [[(title, "awgver:" + key)] for key, title, enabled in
+                    (("2", "AmneziaWG 2.0", _l2), ("3", "AmneziaWG " + primary_version(), _l3),
+                     ("31", "AmneziaWG 3.1", True)) if enabled]
+            return await show(c, "Выберите профиль", kb(rows + [back("clients:menu")]))
         if _l3 and _l2:
-            return await show(c, "Версия протокола:\n"
-                                 "<i>3.0 — header protection, content padding и"
-                                 " рандомные тайминги; нужны свежие клиенты.\n"
-                                 "2.0 — работает с любыми, включая старые.</i>",
+            return await show(c, "Выберите версию, которую поддерживает устройство",
                               kb([[("AmneziaWG 2.0", "awgver:2")],
-                                  [("AmneziaWG 3.0", "awgver:3")],
+                                  [(f"AmneziaWG {primary_version()}", "awgver:3")],
                                   back("clients:menu")]))
         suff = "3" if (_l3 and not _l2) else ""
         return await show(c, "AmneziaWG — тип:", kb([
@@ -1033,8 +1076,11 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
             [("🔒 Полный VPN", f"awgsvc:vpn{suff}")], back("clients:menu")]))
 
     if d.startswith("awgver:"):
-        suff = "3" if d.split(":", 1)[1] == "3" else ""
-        ver = "3.0" if suff else "2.0"
+        key = d.split(":", 1)[1]
+        if key not in ("2", "3", "31") or (key == "31" and not has_parallel31()):
+            return
+        suff = "" if key == "2" else key
+        ver = {"2": "2.0", "3": primary_version(), "31": "3.1"}[key]
         return await show(c, f"AmneziaWG {ver} — тип туннеля:", kb([
             [("🌐 AntiZapret (split)", f"awgsvc:antizapret{suff}")],
             [("🔒 Полный VPN", f"awgsvc:vpn{suff}")], back("awg:menu")]))
@@ -1055,14 +1101,16 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         rows = []
         if has_awg_layer():
             _l2, _l3 = layers_available()
+            if has_parallel31():
+                rows.extend([[(SVC_TITLE[svc], "temptype:" + svc)] for svc in ("antizapret31", "vpn31")])
             # подпись версии добавляем только когда слоёв два — иначе лишний шум
             v2 = " 2.0" if _l3 and _l2 else ""
             if _l2:
                 rows.append([(f"🌐 AWG{v2} AntiZapret", "temptype:antizapret")])
                 rows.append([(f"🔒 AWG{v2} Полный VPN", "temptype:vpn")])
             if _l3:
-                rows.append([("🌐³ AWG 3.0 AntiZapret", "temptype:antizapret3")])
-                rows.append([("🔒³ AWG 3.0 Полный VPN", "temptype:vpn3")])
+                rows.append([(f"🌐³ AWG {primary_version()} AntiZapret", "temptype:antizapret3")])
+                rows.append([(f"🔒³ AWG {primary_version()} Полный VPN", "temptype:vpn3")])
         if has_openvpn():
             rows.append([("📄 OpenVPN", "temptype:ovpn")])
         rows.append(back("clients:menu"))
@@ -1247,20 +1295,20 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
             # оба слоя: сперва спрашиваем, какому менять профиль
             return await show(c, "🛠 <b>Перенастройка обфускации</b>\nКакой слой:",
                               kb([[("AmneziaWG 2.0", "reconf:preset:2")],
-                                  [("AmneziaWG 3.0", "reconf3:preset")],
+                                  [("AmneziaWG " + primary_version(), "reconf3:preset")],
                                   back("upd:menu")]))
         if _l3 and not _l2:
             d = "reconf3:preset"
     if d in ("reconf:preset", "reconf:preset:2", "reconf3:preset"):
         p = "reconf3" if d.startswith("reconf3") else "reconf"
-        ttl = " 3.0" if p == "reconf3" else ""
+        ttl = " " + primary_version() if p == "reconf3" else ""
         # Для слоя 3.0 «поменьше шума» значит не то, что для 2.0: router и low
         # объявлены с header_protection=False, content_padding=None и
         # timings=False. Выбрав их, владелец получает слой 3.0 без единого
         # признака 3.0 — и потом ищет поломку там, где её нет.
         hint = ("\n\n⚠️ <b>router</b> и <b>low</b> — без header protection, "
-                "паддинга и таймингов: слой 3.0 на них работает как 2.0.\n"
-                "Полный набор 3.0 начинается с <b>medium</b>." if p == "reconf3" else "")
+                "паддинга и таймингов: без опций 3.1 слой работает как 2.0.\n"
+                "Полный набор функций начинается с <b>medium</b>." if p == "reconf3" else "")
         return await show(c, f"🛠 <b>Перенастройка обфускации{ttl}</b>\n"
                           f"Интенсивность:{hint}",
                           kb([[("router", f"{p}:p:router"), ("low", f"{p}:p:low")],
@@ -1278,12 +1326,17 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
                               [("mixed", f"{p}:t:{preset}:mixed")],
                               back(f"{p}:preset")]))
     if d.startswith("reconf:t:") or d.startswith("reconf3:t:") \
-            or d in ("obf:regen", "obf:regen:3"):
+            or d in ("obf:regen", "obf:regen:3", "obf:31:on", "obf:31:omit"):
         # Шаг подтверждения. Раньше выбор шаблона применял профиль СРАЗУ, и одно
         # случайное нажатие отключало всех клиентов слоя без единого вопроса.
         # Кнопка «новые сигнатуры» делала то же самое и вовсе без экрана: она
         # зовёт --regenerate, а тот сам ставит APPLY=1 и перезапускает интерфейсы.
-        if d.startswith("obf:regen"):
+        mode = d.split(":")[-1] if d.startswith("obf:31:") else ""
+        if mode:
+            v3, preset, tpl = True, "", ""
+            go = "obf:31:go:" + mode
+            btn, home = "Да, сменить antizapret3 и vpn3", "obf:menu"
+        elif d.startswith("obf:regen"):
             v3 = d.endswith(":3"); preset = ""; tpl = ""
             go = "obf:regen:go:3" if v3 else "obf:regen:go"
             btn, home = "🎲 Да, перевыпустить сигнатуры", "obf:menu"
@@ -1292,17 +1345,22 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
             v3 = p == "reconf3"
             go = f"{p}:go:{preset}:{tpl}"
             btn, home = "✅ Да, сменить профиль", f"{p}:preset"
-        ver, other = ("3.0", "2.0") if v3 else ("2.0", "3.0")
+        ver, other = ("3.x (antizapret3 и vpn3)", "2.0") if v3 else ("2.0", "3.x")
         n = layer_client_count(v3)
         who = (f"<b>{n}</b>" if n is not None
                else "<b>не удалось определить</b> — проверь <code>awg-client list</code>")
-        if preset:
+        if mode:
+            what = ("Включить RandomTrailers и DisableCookies. Нужны клиенты 3.1. "
+                    "Сервер перестанет отправлять cookie-ответы при нагрузке."
+                    if mode == "on" else "Убрать оба поля 3.1. Это создаст новый профиль.")
+            weak = ""
+        elif preset:
             what = f"Новый профиль: <b>{preset}</b> / {tpl}"
-            weak = ("\n⚠️ Пресет <b>{}</b> объявлен без header protection: слой 3.0 "
-                    "на нём обфусцирует ровно как 2.0.".format(preset)
+            weak = ("\n⚠️ Пресет <b>{}</b> объявлен без header protection. Слой awg3 "
+                    "сохранит выбранные опции 3.1.".format(preset)
                     if v3 and preset in OBF_WEAK_FOR_V3 else "")
         else:
-            what = ("Пресет остаётся прежним — меняются только сигнатуры "
+            what = ("Пресет остаётся прежним. Параметры генерируются заново "
                     "(I-пакеты и H-диапазоны).")
             weak = ""
         return await show(
@@ -1319,20 +1377,23 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
             kb([[(btn, go)], back(home)]))
 
     if d.startswith("reconf:go:") or d.startswith("reconf3:go:") \
-            or d.startswith("obf:regen:go"):
-        if d.startswith("obf:regen:go"):
+            or d.startswith("obf:regen:go") or d in ("obf:31:go:on", "obf:31:go:omit"):
+        mode = d.split(":")[-1] if d.startswith("obf:31:go:") else ""
+        if mode:
+            v3, preset, tpl = True, "", ""
+        elif d.startswith("obf:regen:go"):
             v3 = d.endswith(":3"); preset = ""; tpl = ""
         else:
             p, _, preset, tpl = d.split(":", 3)
             v3 = p == "reconf3"
-        ver = "3.0" if v3 else "2.0"
+        ver = "awg3" if v3 else "2.0"
         # Операция долгая: смена профиля перезапускает интерфейсы, а regen-all
         # на сотне клиентов идёт минутами. В обработчике callback её держать
         # нельзя — Telegram оборвёт запрос, а бот всё это время глухой.
         # Юнит заодно служит замком: второй админ получит отказ, а не гонку.
         unit = "awg-obf-reconf"
         logf = f"{LOG_DIR}/awg-obf-reconf.log"
-        rc, _, err = start_bg_unit(unit, obf_apply_cmd(v3, preset, tpl), logf)
+        rc, _, err = start_bg_unit(unit, obf_apply_cmd(v3, preset, tpl, mode), logf)
         if rc != 0:
             return await show(c, f"❌ {html.escape(err)[:400]}", kb([back("obf:menu")]))
         title = (f"🛠 <b>Меняю профиль {ver} на {preset}/{tpl}…</b>" if preset
@@ -1365,6 +1426,35 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         rows.append(back())
         return await show(c, body, kb(rows), stamp=True)
 
+    if d.startswith("parallel31:"):
+        if not has_parallel31():
+            return await show(c, "Отдельный слой 3.1 не установлен", kb([back("obf:menu")]))
+        action = d.split(":", 1)[1]
+        if action == "show":
+            _, out, err = run([OBF_SH, "--v31", "--show"])
+            rows = [[(p, "parallel31:ask:" + p)] for p in ("router", "low", "medium", "high", "paranoid")]
+            rows.append([("Обновить сигнатуры", "parallel31:ask:keep")])
+            rows.append(back("obf:menu"))
+            return await show(c, "<b>Отдельный слой 3.1</b>\n<code>" +
+                              html.escape((out or err)[:3300]) + "</code>\nВыберите новый пресет", kb(rows))
+        step, _, preset = action.partition(":")
+        if preset not in ("router", "low", "medium", "high", "paranoid", "keep"):
+            return
+        if step == "ask":
+            return await show(c, "Изменится только отдельный профиль 3.1. "
+                              "Всем его клиентам нужно будет заново импортировать конфиги.",
+                              kb([[("Да, сменить профиль 3.1", "parallel31:go:" + preset)],
+                                  back("parallel31:show")]))
+        if step != "go":
+            return
+        cmd = obf_apply_cmd(True, "" if preset == "keep" else preset, parallel=True)
+        logf = f"{LOG_DIR}/awg-obf-reconf.log"
+        rc, _, err = start_bg_unit("awg-obf-reconf", cmd, logf)
+        if rc:
+            return await show(c, html.escape(err)[:400], kb([back("obf:menu")]))
+        await watch_unit(c, "awg-obf-reconf", logf, "Обновляю отдельный профиль 3.1", "", back_cb="obf:menu")
+        return await show(c, obf_result_note(obf_result(), "3.1", logf), kb([back("obf:menu")]))
+
     if d == "obf:menu":
         # у слоёв 2.0 и 3.0 отдельные профили (obfuscation.env / obfuscation3.env):
         # разные интерфейсы, разные датапасы. Если стоят оба — показываем оба ряда.
@@ -1377,16 +1467,20 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
             rows.append([("👁 Показать 2.0", "obf:show"), ("🎲 Новые сигнатуры 2.0", "obf:regen")]
                         if _l3 else [("👁 Показать", "obf:show"),
                                      ("🎲 Новые сигнатуры", "obf:regen")])
+        if has_parallel31():
+            rows.append([("Отдельный профиль 3.1", "parallel31:show")])
         if _l3:
-            rows.append([("👁 Показать 3.0", "obf:show:3"),
-                         ("🎲 Новые сигнатуры 3.0", "obf:regen:3")])
+            if primary_version() == "3.0" and not has_parallel31():
+                rows.append([("Перевести действующий 3.0 на 3.1 с заменой конфигов", "obf:31:on")])
+            rows.append([("👁 Показать awg3", "obf:show:3"),
+                         ("🎲 Новые сигнатуры awg3", "obf:regen:3")])
         rows.append([("🛠 Сменить пресет", "reconf:preset")])
         rows.append(back())
         return await show(c, "🛡 Обфускация:", kb(rows))
     if d in ("obf:show", "obf:show:3"):
         v3 = d.endswith(":3")
         rc, out, err = run([OBF_SH] + (["--v3"] if v3 else []) + ["--show"], env=obf_env())
-        head = "🛡 <b>AmneziaWG 3.0</b>\n" if v3 else ""
+        head = f"🛡 <b>AmneziaWG {primary_version()}</b>\n" if v3 else ""
         return await show(c, f"{head}<code>{html.escape((out or err)[:3500])}</code>",
                           kb([back("obf:menu")]))
     if d == "backup:run":

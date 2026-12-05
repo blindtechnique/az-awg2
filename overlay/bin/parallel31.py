@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Add an independent userspace layer without reconfiguring existing interfaces."""
+import argparse
+import signal
+import shutil
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import tempfile
+from contextlib import ExitStack
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "obfuscation"))
+import awg3_obfuscate as gen
+import bot_upgrade
+
+DEST = Path("/opt/antizapret-awg")
+ETC = Path("/etc/amnezia/amneziawg")
+LOCK = Path("/run/antizapret-awg.lock")
+KNOT = Path("/etc/knot-resolver/kresd.conf")
+UNITS = Path("/etc/systemd/system")
+BIN = Path("/usr/local/bin")
+PRIMARY = [("antizapret3", "antizapret-awg3", "AZ3", "AZ_SUBNET"),
+           ("vpn3", "vpn-awg3", "VPN3", "VPN_SUBNET")]
+# (client service, interface, key prefix, previous subnet key)
+TARGETS = [("antizapret31", "az-awg31", "AZ31", "AZ3_SUBNET"),
+           ("vpn31", "vpn-awg31", "VPN31", "VPN3_SUBNET")]
+
+
+def run(*args, check=True, data=None):
+    return subprocess.run(args, check=check, input=data, text=True, stdout=subprocess.PIPE)
+
+
+def read_state(path):
+    values = {}
+    for line in path.read_text().splitlines():
+        key, sep, raw = line.partition("=")
+        if sep and re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+            values[key] = " ".join(shlex.split(raw, comments=True))
+    return values
+
+
+def atomic(path, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def replace(stack, path, data, mode=0o600):
+    if path.is_symlink():
+        raise ValueError(f"Не заменяю символьную ссылку {path}")
+    if path.exists():
+        stack.callback(atomic, path, path.read_bytes(), path.stat().st_mode & 0o777)
+    else:
+        stack.callback(path.unlink, missing_ok=True)
+    atomic(path, data, mode)
+
+
+def settings(prefix, iface, port, net, old):
+    base = str(net.network_address).rsplit(".", 1)[0]
+    return {prefix+"_IFACE": iface, prefix+"_PORT": port, prefix+"_SUBNET": base,
+            prefix+"_DNS": old[prefix[:-1]+"_DNS"], prefix+"_SPLIT": int(prefix.startswith("AZ"))}
+
+
+
+def allocate(old, requested, layers):
+    used = {int(v) for k, v in old.items() if "PORT" in k and v.isdigit()}
+    # Include ports redirected by AntiZapret even when ss has no listener.
+    used.update((22, 53, 80, 443, 504, 508, 540, 580, 1194, 50080, 50443, 51080, 51443, 52080, 52443))
+    for line in run("ss", "-Hlun").stdout.splitlines():
+        used.add(int(line.split()[-2].rsplit(":", 1)[1]))
+    networks = [ipaddress.ip_network(v + ".0/24") for k, v in old.items() if "SUBNET" in k and v]
+    for row in json.loads(run("ip", "-j", "-4", "route", "show", "table", "all").stdout):
+        dst = row.get("dst", "default")
+        if dst != "default":
+            networks.append(ipaddress.ip_network(dst, strict=False))
+    links = {r["ifname"] for r in json.loads(run("ip", "-j", "link", "show").stdout)}
+    ports = requested.split(",") if requested else ["auto"] * len(layers)
+    if len(ports) != len(layers):
+        raise ValueError("Нужно UDP-портов для 3.1: " + str(len(layers)))
+    result = []
+    for (svc, iface, prefix, source), raw in zip(layers, ports):
+        if iface in links or iface in old.values() or Path("/run/amneziawg", iface+".sock").exists():
+            raise ValueError(f"Интерфейс {iface} уже используется")
+        if raw == "auto":
+            free = sorted(set(range(20000, 60000)) - used)
+            if not free:
+                raise ValueError("Нет свободного UDP-порта")
+            port = secrets.choice(free)
+        else:
+            port = int(raw)
+        if not 1 <= port <= 65535 or port in used:
+            raise ValueError(f"Недопустимый или занятый UDP-порт {port}")
+        used.add(port)
+        base = ipaddress.ip_network(old[source] + ".0/24")
+        pool = base.supernet(new_prefix=16)
+        # Keep AntiZapret split and full tunnel addresses in their respective aggregates.
+        candidates = list(pool.subnets(new_prefix=24))
+        index = candidates.index(base) + 1
+        net = next((n for n in candidates[index:] + candidates[:index]
+                    if n.is_private and not any(n.overlaps(other) for other in networks)), None)
+        if net is None:
+            raise ValueError(f"Нет свободной /24 в {pool}")
+        networks.append(net)
+        result.append((svc, iface, prefix, port, net))
+    return result
+
+
+def deploy(stack, dest):
+    # Only management code. No package installation, kernel reload, global timers
+    # or replacement of the running Go executable.
+    names = [
+        "awg-backup.sh",
+        "awg-doctor.sh",
+        "awg-export.py",
+        "awg-obfuscation.sh",
+        "awg-selftest.py",
+        "awg_stats.py",
+        "awg3-datapath.sh",
+        "awg3-uapi.py",
+        "client-awg.sh",
+        "awg-doctor-deep.py",
+        "awg-knot-view.sh",
+        "awg-reintegrate.sh",
+        "awg2-verify-profile.py",
+        "awg-upstream-check.sh",
+        "az_setup_runner.py",
+    ]
+    for name in names:
+        replace(stack, dest / name, (ROOT / "bin" / name).read_bytes(), 0o755)
+    replace(stack, dest / "awg3_obfuscate.py",
+            (ROOT / "obfuscation/awg3_obfuscate.py").read_bytes(), 0o755)
+    replace(stack, dest / "awg_obfuscate.py",
+            (ROOT / "obfuscation/awg_obfuscate.py").read_bytes(), 0o755)
+
+
+def branch_name():
+    branch = os.environ.get("AWG_REPO_BRANCH") or "beta"
+    if not re.fullmatch(r"[A-Za-z0-9_./-]+", branch):
+        raise ValueError("Недопустимое имя ветки")
+    return branch
+
+
+def prepare_runtime(stack, dest, units, bindir):
+    if not shutil.which("amneziawg-go"):
+        print("Собираю amneziawg-go для 3.1. Модуль AWG2 останется загруженным.", flush=True)
+        subprocess.run(["bash", ROOT.parent / "patches/antizapret-awg-integration.sh",
+                        "--prepare-go31"], check=True, env=dict(os.environ, NEEDRESTART_MODE="l"))
+    template = units / "awg3@.service"
+    if not template.exists():
+        stack.callback(run, "systemctl", "daemon-reload")
+        replace(stack, template, (ROOT / "systemd/awg3@.service").read_bytes(), 0o644)
+        run("systemctl", "daemon-reload")
+    doctor = bindir / "awg-doctor"
+    if not os.path.lexists(doctor):
+        doctor.symlink_to(dest / "awg-doctor.sh")
+        stack.callback(doctor.unlink, missing_ok=True)
+    replace(stack, dest / ".layer-branch", (branch_name() + "\n").encode(), 0o644)
+    if shutil.which("git"):
+        rev = subprocess.run(["git", "-C", ROOT.parent, "rev-parse", "HEAD"],
+                             capture_output=True, text=True)
+        if rev.returncode == 0:
+            replace(stack, dest / ".layer-rev", rev.stdout.encode(), 0o644)
+
+
+def choose(title, choices, default):
+    values = list(choices)
+    print(title)
+    for index, value in enumerate(values, 1):
+        print(f"  {index}) {value}")
+    while True:
+        answer = input(f"Выбор [{default}] ").strip() or default
+        if answer in values:
+            return answer
+        if answer.isdecimal() and 1 <= int(answer) <= len(values):
+            return values[int(answer) - 1]
+        print("Выберите номер или название из списка.")
+
+
+def options(args):
+    interactive = sys.stdin.isatty() and not args.plan and not args.defaults
+    def option(value, title, choices, default):
+        if value is not None:
+            return value
+        return choose(title, choices, default) if interactive else default
+
+    preset = option(args.preset31, "Обфускация AWG 3.1. Для полного набора функций выберите medium или выше.",
+                    gen.PRESETS, "medium")
+    template = option(args.template31, "Мимикрия пакетов 3.1", ["auto", *gen.TEMPLATES], "auto")
+    fp = option(args.fp31, "Профиль браузера 3.1", gen.BFP, "chrome")
+    cookies = option(args.cookies31, "DisableCookies. Значение on отключает cookie-ответы при нагрузке.",
+                     ["on", "off"], "on")
+    host = args.host31
+    if host is None and interactive:
+        host = input("Домен для мимикрии 3.1 (Enter для автоматического выбора) ").strip()
+    if host and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", host):
+        raise ValueError("Укажите доменное имя без схемы и пути")
+    return preset, "" if template == "auto" else template, fp, cookies, host or ""
+
+
+def merge_state(original, fields):
+    # Replace only unused 3.x placeholders from earlier beta installations.
+    lines = [line for line in original.splitlines(keepends=True)
+             if line.partition("=")[0] not in fields]
+    return "".join(lines) + "\n" + "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in fields.items())
+
+
+def stop_new(unit):
+    run("systemctl", "disable", "--now", unit)
+    run("systemctl", "reset-failed", unit, check=False)
+
+
+def read_profile_flag(path, key):
+    return bot_upgrade.field(path.read_text(), "AWG_" + key)
+
+
+def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
+    services = etc / "services.env"
+    old = read_state(services)
+    if old.get("MODE") != "parallel":
+        raise ValueError("Для обновления без изменения AWG2 нужен режим parallel. Старые replace/keep оставлены без изменений")
+    if any((etc / name).exists() for name in (".restore-in-progress", ".migrate-in-progress")):
+        raise ValueError("Сначала завершите восстановление или миграцию")
+    primary = old.get("LAYER3", "0") == "0"
+    existing = etc / "obfuscation3.env"
+    if primary:
+        if old.get("LAYER2", "1") != "1" or not (etc / "obfuscation.env").is_file():
+            raise ValueError("Не найден действующий профиль AWG2")
+        for prefix in ("AZ", "VPN"):
+            if not all(old.get(prefix + "_" + k) for k in ("IFACE", "PORT", "SUBNET", "DNS")):
+                raise ValueError("Неполные параметры AWG2 в services.env")
+            if not (etc / (old[prefix + "_IFACE"] + ".conf")).is_file():
+                raise ValueError("Не найден конфиг AWG2 для " + prefix)
+        old = {k: v for k, v in old.items() if not k.startswith(("AZ3_", "VPN3_"))}
+    elif not existing.is_file():
+        raise ValueError("Нет сохранённого профиля 3.x")
+    already = old.get("LAYER31") == "1" or (
+        not primary and read_profile_flag(existing, "RandomTrailers") == "on")
+    interactive = sys.stdin.isatty() and not args.defaults and not args.plan
+    if already:
+        if old.get("LAYER31") == "1":
+            if primary or not all((etc / ("obfuscation31." + ext)).is_file() for ext in ("env", "meta")):
+                raise ValueError("Неполный профиль 3.1")
+            for _, iface, _, _ in TARGETS:
+                if not all((etc / (iface + ext)).is_file() for ext in (".conf", ".env", ".v3")):
+                    raise ValueError(f"Неполный слой 3.1 ({iface})")
+        print("3.1 уже настроен. Ключи, порты и профили сохраняются.")
+        if not args.plan:
+            edits = bot_upgrade.prepare(dest, units, interactive, branch_name())
+            with ExitStack() as stack:
+                deploy(stack, dest)
+                bot_upgrade.apply(edits, stack, replace, run)
+                stack.pop_all()
+        return
+    if any(k.startswith(("LAYER31", "IFACE31", "PORT31", "SUBNET31", "MTU31", "AZ31_", "VPN31_")) for k in old):
+        raise ValueError("В services.env уже есть параметры 3.1. Проверьте состояние перед добавлением")
+    if not knot.is_file():
+        raise ValueError(f"Нет конфигурации DNS AntiZapret {knot}")
+    resolvers = [unit for unit in ("kresd@1", "kresd@2", "knot-resolver")
+                 if run("systemctl", "is-active", "--quiet", unit, check=False).returncode == 0]
+    if not resolvers:
+        raise ValueError("Нет активной службы Knot Resolver")
+    layers = PRIMARY if primary else TARGETS
+    targets = allocate(old, args.ports31, layers)
+    mtu = int(old.get("MTU3") or 1380)
+    state = dict(LAYER3=1, MTU3=mtu) if primary else dict(LAYER31=1, MTU31=mtu)
+    profile_name = "obfuscation3" if primary else "obfuscation31"
+    paths = [etc / (profile_name + ".env"), etc / (profile_name + ".meta")]
+    for svc, iface, prefix, port, net in targets:
+        state.update(settings(prefix, iface, port, net, old))
+        paths.extend(etc / (iface + ext) for ext in (".conf", ".env", ".v3"))
+        paths.append(dest / "clients" / svc)
+        unit = "awg3@" + iface
+        if run("systemctl", "is-enabled", unit, check=False).returncode == 0 or \
+                run("systemctl", "is-active", "--quiet", unit, check=False).returncode == 0:
+            raise ValueError(f"Служба {unit} уже используется")
+        print(f"{svc}   {iface}   UDP {port}   {net}   MTU {mtu}")
+    for path in paths:
+        if os.path.lexists(path):
+            raise ValueError(f"Уже существует {path}. Перезапись запрещена")
+    preset, template, fp, cookies, host = options(args)
+    print(f"Профиль 3.1, {preset}, мимикрия {template or 'auto'}, {fp}. RandomTrailers=on, DisableCookies={cookies}.")
+    print("Действующие туннели сохраняются. При обновлении DNS-правил Knot возможна короткая пауза DNS.")
+    if args.plan:
+        print("Только план. Автоматический порт при установке может измениться.")
+        if not shutil.which("amneziawg-go"):
+            print("Будет установлен amneziawg-go.")
+        return
+    edits = bot_upgrade.prepare(dest, units, interactive, branch_name())
+    profile = gen.generate(preset=preset, template=template, fp=fp, custom_host=host,
+                           mtu=mtu, random_trailers="on", disable_cookies=cookies)
+    native = gen.to_interface_block(profile, v3=False)
+    native_keys = {gen.UAPI_NAMES[k] for k in gen.IFACE_KEYS_20}
+    extra = "\n".join(line for line in gen.to_uapi(profile).splitlines()
+                      if line.partition("=")[0] not in native_keys)
+    meta = f"META_PRESET={preset}\nMETA_TEMPLATE={template}\nMETA_FP={fp}\nMETA_HOST={host}\nMETA_MTU={mtu}\n"
+    with ExitStack() as rollback:
+        prepare_runtime(rollback, dest, units, bindir)
+        deploy(rollback, dest)
+        replace(rollback, paths[0], (gen.to_env(profile) + "\n").encode())
+        replace(rollback, paths[1], meta.encode())
+        for svc, iface, prefix, port, net in targets:
+            key = run("awg", "genkey").stdout.strip()
+            if not key or not run("awg", "pubkey", data=key + "\n").stdout.strip():
+                raise ValueError("Не удалось создать ключ нового интерфейса")
+            conf = (f"[Interface]\nPrivateKey = {key}\nAddress = {net[1]}/24\n"
+                    f"ListenPort = {port}\nMTU = {mtu}\n{native}\n")
+            env = f"SUBNET={net}\nPORT={port}\nMTU={mtu}\n"
+            env += "NAT=0\nDNS=" + shlex.quote(state[prefix+"_DNS"])
+            for ext, text in ((".conf", conf), (".env", env+"\n"), (".v3", extra+"\n")):
+                replace(rollback, etc / (iface + ext), text.encode())
+            unit = "awg3@" + iface
+            rollback.callback(stop_new, unit)
+            run("systemctl", "enable", "--now", unit)
+            run("systemctl", "is-active", "--quiet", unit)
+            addresses = json.loads(run("ip", "-j", "-4", "addr", "show", "dev", iface).stdout)
+            if not any(a["local"] == str(net[1]) and a["prefixlen"] == 24
+                       for link in addresses for a in link["addr_info"]):
+                raise ValueError(f"{iface}: нет адреса {net[1]}/24")
+            if run("awg", "show", iface, "listen-port").stdout.strip() != str(port):
+                raise ValueError(f"{iface}: не подтверждён UDP-порт {port}")
+            helper = dest / "awg3-uapi.py"
+            run(sys.executable, helper, "verify", iface, etc / (iface + ".v3"))
+        updated = merge_state(services.read_text(), state).encode()
+        original = knot.read_bytes()
+        restarted = []
+
+        def undo_dns():
+            if not knot.exists() or knot.read_bytes() != original:
+                # Keep the owner and permissions of the existing resolver configuration.
+                knot.write_bytes(original)
+            for unit in reversed(restarted):
+                if run("systemctl", "restart", unit, check=False).returncode:
+                    print(f"Проверьте восстановление DNS: {unit}", file=sys.stderr)
+
+        rollback.callback(undo_dns)
+        with tempfile.NamedTemporaryFile(dir=etc) as pending:
+            pending.write(updated)
+            pending.flush()
+            subprocess.run(["bash", dest / "awg-knot-view.sh"], check=True,
+                           env=dict(os.environ, AWG_SERVICES=pending.name, AWG_KRESD=str(knot),
+                                    AWG_DEFER_DNS="1"))
+        if knot.read_bytes() != original:
+            for resolver in resolvers:
+                restarted.append(resolver)
+                run("systemctl", "restart", resolver)
+                run("systemctl", "is-active", "--quiet", resolver)
+        replace(rollback, services, updated)
+        bot_upgrade.apply(edits, rollback, replace, run)
+        saved = dest / "install-state.env"
+        if primary and saved.is_file():
+            data = merge_state(saved.read_text(), dict(AWG_VER="both", AWG_PRESET3=preset,
+                                                       AWG_TEMPLATE3=template))
+            replace(rollback, saved, data.encode())
+        rollback.pop_all()
+    print("Сервисы для новых клиентов — " + ", ".join(t[0] for t in targets))
+    print("Слой 3.1 добавлен. Откройте указанные UDP-порты в сетевом экране сервера.")
+
+
+def interrupted(signum, _frame):
+    raise InterruptedError(f"Сигнал {signum}, установка прервана")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--add31", action="store_true")
+    action.add_argument("--refresh-bot", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--update", action="store_true")
+    parser.add_argument("--defaults", action="store_true", help="без вопросов, оставить всех администраторов")
+    parser.add_argument("--template31", choices=["auto", *gen.TEMPLATES])
+    parser.add_argument("--fp31", choices=gen.BFP)
+    parser.add_argument("--cookies31", choices=["on", "off"])
+    parser.add_argument("--host31")
+    parser.add_argument("--plan", action="store_true")
+    parser.add_argument("--ports31", help="UDP-порты по порядку через запятую, по умолчанию auto")
+    parser.add_argument("--preset31", choices=gen.PRESETS)
+    args = parser.parse_args()
+    if os.geteuid():
+        parser.error("Запустите от root")
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGHUP, interrupted)
+    os.umask(0o077)
+    try:
+        if args.plan:
+            install(args)
+        else:
+            with LOCK.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if args.refresh_bot:
+                    edits = bot_upgrade.prepare(DEST, UNITS, sys.stdin.isatty() and not args.defaults, branch_name())
+                    with ExitStack() as stack:
+                        bot_upgrade.apply(edits, stack, replace, run)
+                        stack.pop_all()
+                else:
+                    install(args)
+    except (EOFError, OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"Ошибка добавления 3.1: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

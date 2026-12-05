@@ -214,7 +214,7 @@ class DeepTest(unittest.TestCase):
                                     + "\nRekeyTimeout = 5-8"
                                     + "\nRejectAfterTime = 167-206"
                                     + "\nKeepaliveTimeout = 9-16"
-                                    + "\nMaxHandshakeAttempts = 17-19\nJc = 5")
+                                    + "\nRandomTrailers = on\nDisableCookies = off\nMaxHandshakeAttempts = 17-19\nJc = 5")
         daemon = MagicMock()
         def after_base(_pairs):
             self.assertIsNotNone(self.os.configured,
@@ -226,6 +226,8 @@ class DeepTest(unittest.TestCase):
             report = self.run_probe()
         self.assertTrue(any("handshake проходит" in r["text"] for r in report), report)
         self.assertEqual(popen.call_args.args[0][-3:], ["amneziawg-go", "-f", self.p.name])
+        self.assertIn("random_trailers=1", uapi.call_args.args[0])
+        self.assertIn("disable_cookies=0", uapi.call_args.args[0])
         self.assertIn("header_protection_key=" + "00" * 32, uapi.call_args.args[0])
         for pair in ["content_padding_addition=44-127", "rekey_after_time=117-140",
                      "rekey_timeout=5-8", "reject_after_time=167-206",
@@ -270,7 +272,8 @@ class DeepTest(unittest.TestCase):
         doctor = (ROOT / "overlay/bin/awg-doctor.sh").read_text()
         self.assertIn('"$OVERLAY/bin/awg-doctor-deep.py"', install)
         self.assertIn('python3 "$deep_impl" "$DOC_SVC"', doctor)
-        self.assertIn('DOC_SVC=vpn3;', doctor)
+        for service in ('vpn', 'vpn3', 'vpn31', 'antizapret31'):
+            self.assertIn(f'probe_tunnel {service} ', doctor)
 
     def test_dns_lookup_is_bounded_and_numeric_address_needs_no_dns(self):
         with patch.object(deep.subprocess, "run") as run:

@@ -40,7 +40,7 @@ def parse_conf(text: str) -> dict:
                 # параметры AmneziaWG 3.0 (у клиентов слоя 3.0)
                 "headerprotectionkey", "contentpaddingaddition",
                 "rekeyaftertime", "rekeytimeout", "rejectaftertime",
-                "keepalivetimeout", "maxhandshakeattempts"}
+                "keepalivetimeout", "maxhandshakeattempts", "randomtrailers", "disablecookies"}
     for line in text.splitlines():
         s = line.strip()
         if not s or s.startswith("#"):
@@ -54,7 +54,8 @@ def parse_conf(text: str) -> dict:
         key, val = s.split("=", 1)
         key = key.strip(); val = val.strip()
         if section == "interface" and key.lower() in awg_keys:
-            data["awg"][key] = val
+            canonical = {"randomtrailers": "RandomTrailers", "disablecookies": "DisableCookies"}
+            data["awg"][canonical.get(key.lower(), key)] = val
         data[section][key] = val
     return data
 
@@ -208,7 +209,7 @@ def build_amnezia_json(conf: dict, name: str) -> dict:
     # оттуда (AwgClientConfig::fromJson). Клиенты слоя 2.0 их просто не имеют.
     for k in ("HeaderProtectionKey", "ContentPaddingAddition", "RekeyAfterTime",
               "RekeyTimeout", "RejectAfterTime", "KeepaliveTimeout",
-              "MaxHandshakeAttempts"):
+              "MaxHandshakeAttempts", "RandomTrailers", "DisableCookies"):
         if k in awg:
             last_config[k] = awg[k]
 
@@ -246,6 +247,10 @@ def build_amnezia_json(conf: dict, name: str) -> dict:
         # (importController.cpp), так что мы просто повторяем его поведение.
         "isThirdPartyConfig": True,
     }
+    # Дублируем только явно заданные переключатели в серверной части.
+    for key in ("RandomTrailers", "DisableCookies"):
+        if key in last_config:
+            awg_container[key] = last_config[key]
     if protocol_version:
         awg_container["protocol_version"] = protocol_version
 

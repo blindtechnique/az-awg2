@@ -93,10 +93,13 @@ def _ifaces():
     # конфигов. Жёсткий дефолт "0" молча выключал опрос слоя 3.0 на установках,
     # где эта строка почему-либо не записалась: карточки 3.0 оставались пустыми
     # навсегда, и понять почему было невозможно.
+    layer31 = False
     layer3 = None
     try:
         for line in open(env, encoding="utf-8"):
             line = line.strip()
+            if line.startswith("LAYER31="):
+                layer31 = line.split("=", 1)[1].strip().strip("'\"") == "1"
             if line.startswith("AZ_IFACE="):
                 az = line.split("=", 1)[1].strip().strip("'\"")
             elif line.startswith("VPN_IFACE="):
@@ -122,6 +125,8 @@ def _ifaces():
                             for i in (az3, vpn3)) else "0"
     if layer3 == "1":
         result += [(az3, "awg", "awg3"), (vpn3, "awg", "awg3")]
+    if layer31:
+        result += [("az-awg31", "awg", "awg31"), ("vpn-awg31", "awg", "awg31")]
     # ванильные WG-интерфейсы добавляем только когда они НЕ совпадают с нашими
     # (в parallel/keep — не совпадают; в legacy replace наши имена = ванильные,
     #  отдельного ванильного слоя там нет). Опрашиваем через wg, если он есть.
@@ -466,7 +471,7 @@ def overview() -> str:
             online += 1 if is_on else 0
             dot = "🟢" if is_on else "⚪️"
             # 🅰️ ваниль AntiZapret · 🅾️ наш слой 2.0 · 🅾️³ наш слой 3.0
-            tag = {"vanilla": "🅰️", "awg3": "🅾️³"}.get(origin, "🅾️")
+            tag = {"vanilla": "🅰️", "awg31": "🅾️³·¹", "awg3": "🅾️³"}.get(origin, "🅾️")
             drow = c.execute("SELECT rx,tx FROM daily WHERE pubkey=? AND day=?",
                              (pk, today)).fetchone()
             td = human((drow[0] if drow else 0) + (drow[1] if drow else 0))
@@ -490,7 +495,7 @@ def dt(ts: int) -> str:
 
 # как подписывать слой клиента в карточке
 LAYER_TITLE = {"vanilla": "стоковый WG", "awg2": "AmneziaWG 2.0",
-               "awg3": "AmneziaWG 3.0", "openvpn": "OpenVPN"}
+               "awg31": "AmneziaWG 3.1", "awg3": "AmneziaWG 3.x", "openvpn": "OpenVPN"}
 
 
 def client(name: str, origin: str = None) -> str:

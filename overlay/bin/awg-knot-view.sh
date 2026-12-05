@@ -32,6 +32,9 @@ if [ "${LAYER3:-0}" = 1 ]; then
 fi
 
 # shellcheck disable=SC2086
+if [ "${LAYER31:-0}" = 1 ]; then
+    SUBNETS="$SUBNETS $AZ31_SUBNET $VPN31_SUBNET"
+fi
 out="$(python3 - "$KRESD" $SUBNETS <<'PY'
 import re, sys
 path = sys.argv[1]
@@ -70,7 +73,7 @@ for s in subnets:
     if r is None:
         missing.append(s)
     changed = changed or bool(r)
-if changed:
+if changed and not missing:
     open(path, "w").writelines(lines)
 if missing:
     sys.stderr.write("не нашёл, куда вставить view для: %s\n" % " ".join(missing))
@@ -84,8 +87,10 @@ PY
 
 case "$out" in
     patched)
+        # При добавлении слоя установщик сам по очереди перезапускает активные службы.
+        [ "${AWG_DEFER_DNS:-0}" != 1 ] || exit 0
         systemctl restart kresd@1 kresd@2 2>/dev/null \
-            || systemctl restart knot-resolver 2>/dev/null || true
+            || systemctl restart knot-resolver 2>/dev/null || { [ "${AWG_STRICT_DNS:-0}" != 1 ] || exit 1; }
         echo "[awg-knot-view] добавлены view для подсетей слоя, kresd перезапущен" ;;
     ok) ;;                                  # уже на месте — молчим
     *)

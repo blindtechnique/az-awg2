@@ -219,6 +219,12 @@ LISTRC["v"] = 0
 
 print("\n== 6. «Новые сигнатуры» тоже спрашивают ================================")
 STARTED.clear()
+for mode in ("on", "omit"):
+    inc("миграция требует подтверждения", cb("obf:31:" + mode), "перестанут работать")
+    inc("подтверждение режима", str(KB[-1]), "obf:31:go:" + mode)
+    cmd31 = B.obf_apply_cmd(True, mode=mode)[2]
+    inc("поля 3.1", cmd31, "--random-trailers " + mode + " --disable-cookies " + mode)
+    inc("обновляется только awg3", cmd31, "regen-all awg3")
 t = cb("obf:regen:3")
 inc("экран последствий показан", t, "перестанут работать")
 inc("сказано, что пресет прежний", t, "Пресет остаётся прежним")
@@ -255,6 +261,25 @@ inc("кнопка смены пресета", flat, "reconf:preset")
 inc("перегенерация названа честно", flat, "Новые сигнатуры")
 
 print()
+noinc("без отдельного слоя кнопки нет", flat, "parallel31:show")
+with open(SVCENV, "a", encoding="utf-8") as state:
+    state.write("LAYER31=1\n")
+cb("obf:menu")
+inc("отдельное управление", str(KB[-1]), "parallel31:show")
+cb("awg:menu")
+inc("выбор при выдаче", str(KB[-1]), "awgver:31" if IS_AZ else "awgsvc:awg31")
+if IS_AZ:
+    cb("awgver:31")
+    for svc in ("antizapret31", "vpn31"):
+        inc("тип туннеля", str(KB[-1]), "awgsvc:" + svc)
+cb("parallel31:ask:medium")
+inc("подтверждение отдельной смены", str(KB[-1]), "parallel31:go:medium")
+cb("parallel31:go:medium")
+cmd = STARTED[-1][1][2]
+inc("отдельный профиль", cmd, "--v31 --regenerate")
+inc("пересборка только нового слоя", cmd, "regen-all awg31;")
+noinc("без смены основного профиля", cmd, "--v3 ")
+noinc("без подмены пути", cmd, "AWG3_AZ_CONF=")
 if FAIL:
     print("=== ЕСТЬ ПАДЕНИЯ: %d ===" % len(FAIL))
     sys.exit(1)

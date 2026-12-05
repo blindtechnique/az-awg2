@@ -18,6 +18,7 @@ import time
 
 
 V3_KEYS = {
+    "randomtrailers": "random_trailers", "disablecookies": "disable_cookies",
     "headerprotectionkey": "header_protection_key",
     "contentpaddingaddition": "content_padding_addition",
     "rekeyaftertime": "rekey_after_time",
@@ -80,7 +81,11 @@ def prepare_config(source, target, layer):
         if key in V3_KEYS:
             if layer != 3:
                 raise ProbeError("в конфиге AWG2 обнаружены параметры AWG3")
-            if key == "headerprotectionkey":
+            if key in ("randomtrailers", "disablecookies"):
+                if value not in ("on", "off"):
+                    raise ProbeError("неверный переключатель AWG 3.1")
+                value = "1" if value == "on" else "0"
+            elif key == "headerprotectionkey":
                 decoded = base64.b64decode(value, validate=True)
                 if len(decoded) != 32:
                     raise ProbeError("неверный размер ключа header protection")
@@ -116,7 +121,7 @@ def prepare_config(source, target, layer):
 class Probe:
     def __init__(self, service, iface, gateway, awg_dir, dest, run_dir="/run"):
         self.service, self.iface = service, iface
-        self.layer = 3 if service == "vpn3" else 2
+        self.layer = 3 if service != "vpn" else 2
         self.gateway = str(ipaddress.IPv4Address(gateway))
         self.awg_dir, self.dest, self.run_dir = map(Path, (awg_dir, dest, run_dir))
         self.name = "doc" + secrets.token_hex(4)
@@ -333,7 +338,7 @@ class Probe:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("service", choices=("vpn", "vpn3"))
+    parser.add_argument("service", choices=("vpn", "vpn3", "vpn31", "antizapret31"))
     parser.add_argument("iface")
     parser.add_argument("gateway")
     parser.add_argument("awg_dir")

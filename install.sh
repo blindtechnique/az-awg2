@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh — установщик AntiZapret-AWG 2.0.
+# install.sh — установщик AntiZapret-AWG 2.0 и 3.1.
 #
 # МОДЕЛЬ: слой настоящего AmneziaWG 2.0 ПАРАЛЛЕЛЬНО уже установленному AntiZapret.
 # Ванильный AntiZapret не трогается ни байтом: wg-quick, порты 51443/51080,
@@ -16,15 +16,17 @@
 #        bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh)
 #
 # Флаги слоя AmneziaWG:
-#   --preset3 X        пресет обфускации ОТДЕЛЬНО для слоя 3.0 (по умолчанию —
+#   --awg31                     новый слой awg3 с RandomTrailers и DisableCookies
+#   --disable-cookies on|off|omit   для нового профиля. По умолчанию обе опции 3.1 включены
+#   --preset3 X        пресет обфускации ОТДЕЛЬНО для слоя 3.1 (по умолчанию —
 #                      тот же, что у 2.0). Пресеты router и low объявлены без
-#                      header protection: на них слой 3.0 вырождается в 2.0.
-#   --template3 Y      мимикрия отдельно для слоя 3.0
-#   --awg3-ports A,V   порты слоя 3.0 вручную (antizapret3,vpn3)
+#                      header protection. Для полного набора выберите medium или выше.
+#   --template3 Y      мимикрия отдельно для слоя 3.1
+#   --awg3-ports A,V   порты слоя 3.1 вручную (antizapret3,vpn3)
 #   --awg-ports A,V    зафиксировать порты вручную (antizapret,vpn),
 #                      по умолчанию — рандомные свободные с закреплением
-#   --awg 2|3|both     какие версии протокола ставить (по умолчанию спросит).
-#                      3.0 поднимается ОТДЕЛЬНЫМИ интерфейсами и не мешает 2.0
+#   --awg 2|3.1|both   какие версии протокола ставить (по умолчанию спросит).
+#                      3.1 поднимается ОТДЕЛЬНЫМИ интерфейсами и не мешает 2.0
 #   --preset X --template Y --fp Z   обфускация без вопросов
 #   --no-bot           не спрашивать про Telegram-бота
 #   --plan             показать, что сделает прогон, и ничего не делать
@@ -33,6 +35,8 @@
 #   --reconfigure      переспросить параметры заново (генерирует НОВЫЙ профиль
 #                      обфускации → клиентам нужно переимпортировать конфиги;
 #                      порты при этом НЕ меняются)
+#   --add31 [--plan] [--ports31 PORT,PORT] [--preset31 medium] [--defaults]
+#                      добавить 3.1 без перенастройки AWG2, сохранить бота
 #   --migrate          миграция со старых режимов replace/keep на parallel
 #                      (ключи клиентов сохраняются, конфиги нужно раздать заново)
 #   --install-bot [T A]  доустановить Telegram-бот ПОСЛЕ установки слоя.
@@ -52,7 +56,7 @@
 set -euo pipefail
 
 REPO_URL="https://github.com/blindtechnique/az-awg2"
-# ветка beta: слой AmneziaWG 3.0, awg-doctor, самотест, шифрование бэкапа.
+# ветка beta: слой AmneziaWG 3.1, awg-doctor, самотест, шифрование бэкапа.
 # Переключиться на стабильную: AWG_REPO_BRANCH=main bash install.sh
 REPO_BRANCH="${AWG_REPO_BRANCH:-beta}"
 UPSTREAM_REPO="https://github.com/GubernievS/AntiZapret-VPN.git"
@@ -62,7 +66,7 @@ STATE="/opt/antizapret-awg/install-state.env"
 INSTALL_BASE=0; NO_BOT=0; RECONFIGURE=0; UPDATE=0; MIGRATE=0; PLAN=0
 INSTALL_BOT=0; REMOVE_BOT=0; UNINSTALL=0
 CLI_PRESET=""; CLI_TEMPLATE=""; CLI_FP=""; CLI_PORTS=""
-# Слой 3.0 настраивается отдельно: у него своя обфускация и свои порты. Пусто
+# Слой 3.1 настраивается отдельно: у него своя обфускация и свои порты. Пусто
 # означает «взять как у 2.0» — так ведут себя все установки, сделанные раньше.
 CLI_PRESET3=""; CLI_TEMPLATE3=""; CLI_PORTS3=""
 # какие версии протокола поднимать: 2 | 3 | both
@@ -89,7 +93,14 @@ if [ ! -f "$SELF_DIR/patches/antizapret-awg-integration.sh" ]; then
     exec env AWG_NO_BOOTSTRAP=1 bash "$BOOT_DIR/repo/install.sh" "$@"
 fi
 REPO_DIR="$SELF_DIR"
+for arg in "$@"; do
+    if [ "$arg" = --add31 ]; then
+        export AWG_REPO_BRANCH="$REPO_BRANCH"
+        exec python3 -B "$REPO_DIR/overlay/bin/parallel31.py" "$@"
+    fi
+done
 
+CLI_TRAILERS=""; CLI_COOKIES=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --install-base) INSTALL_BASE=1; shift ;;
@@ -107,11 +118,16 @@ while [ $# -gt 0 ]; do
         --bot-admins) CLI_BOT_ADMINS="$2"; shift 2 ;;
         --awg-ports) CLI_PORTS="$2"; shift 2 ;;
         --awg3-ports) CLI_PORTS3="$2"; shift 2 ;;
+        --awg31) CLI_TRAILERS=on; CLI_COOKIES=on; shift ;;
+        --random-trailers|--disable-cookies)
+            case "${2:-}" in on|off|omit) ;; *) echo "$1 ожидает on, off или omit" >&2; exit 2 ;; esac
+            if [ "$1" = --random-trailers ]; then CLI_TRAILERS="$2"; else CLI_COOKIES="$2"; fi
+            shift 2 ;;
         --preset3) CLI_PRESET3="$2"; shift 2 ;;
         --template3) CLI_TEMPLATE3="$2"; shift 2 ;;
         --no-bot) NO_BOT=1; shift ;;
         --reconfigure) RECONFIGURE=1; shift ;;
-        --awg) CLI_AWG_VER="$2"; shift 2 ;;
+        --awg) CLI_AWG_VER="$2"; [ "$CLI_AWG_VER" != 3.1 ] || CLI_AWG_VER=3; shift 2 ;;
         --preset) CLI_PRESET="$2"; shift 2 ;;
         --template) CLI_TEMPLATE="$2"; shift 2 ;;
         --fp) CLI_FP="$2"; shift 2 ;;
@@ -361,25 +377,24 @@ collect_choices() {
     # --preset означает «поменяй обфускацию», а не «пересобери сервер»: он не
     # спрашивает ни MTU, ни домен, ни версию слоя — значит и менять её не
     # должен. Без этого одна такая команда на 2.0-сервере доставляла весь слой
-    # 3.0, а `--plan --preset X` показывал при этом прежние слои: план выходит
+    # 3.1, а `--plan --preset X` показывал при этом прежние слои: план выходит
     # ДО collect_choices и читает AWG_VER из state, а прогон переспрашивал.
     if [ -z "$AWG_VER" ] && [ -n "$CLI_PRESET" ] && [ "$RECONFIGURE" != 1 ]; then
         AWG_VER="$_saved_ver"
     fi
 
     # ── версия протокола ────────────────────────────────────────────────────
-    # 2.0 работает на kernel-модуле, 3.0 — только userspace (в модуле нет
-    # header protection и остального из 3.0). Слои независимы: разные
+    # 2.0 работает на kernel-модуле, 3.1 на userspace. Слои независимы: разные
     # интерфейсы, подсети и порты, поэтому «оба сразу» — рабочий вариант:
-    # клиентам со свежими приложениями выдаёшь 3.0, остальным 2.0.
+    # клиентам со свежими приложениями выдаёшь 3.1, остальным 2.0.
     if [ -z "$AWG_VER" ]; then
         echo "═══════════════════════════════════════════════════════════════"
         echo "  Какую версию AmneziaWG поднять?"
         echo
         echo "   1) 2.0        — как раньше: kernel-модуль, работает с любыми"
         echo "                   клиентами AmneziaWG, включая старые."
-        echo "   2) 3.0        — header protection, content padding, рандомные"
-        echo "                   тайминги. Датапас userspace (amneziawg-go),"
+        echo "   2) 3.1        — отдельный профиль для новых клиентов, случайные"
+        echo "                   хвосты пакетов. Датапас userspace (amneziawg-go),"
         echo "                   собирается из исходников. Нужны свежие клиенты."
         echo "   3) обе сразу  — два независимых слоя."
         echo "                   Клиент заводится в нужный одной командой."
@@ -405,8 +420,8 @@ collect_choices() {
         # сюда уезжали ЛОКАЛЬНЫЕ умолчания (TEMPLATE='', FP=chrome, MTU=1320,
         # HOST='', PRESET3='') и ложились в state поверх ответов владельца.
         # Сервер с мимикрией web, браузером firefox, MTU 1280 и отдельным
-        # пресетом 3.0 после одной команды `--preset paranoid` оказывался на
-        # авто/chrome/1320, а слой 3.0 переезжал на пресет слоя 2.0 — пустой
+        # пресетом 3.1 после одной команды `--preset paranoid` оказывался на
+        # авто/chrome/1320, а слой 3.1 переезжал на пресет слоя 2.0 — пустой
         # PRESET3 значит «как у 2.0». Вернуть было неоткуда: и install-state.env,
         # и obfuscation.meta уже перезаписаны.
         #
@@ -427,21 +442,18 @@ collect_choices() {
         echo "   1) router  2) low  3) medium [по умолч.]  4) high  5) paranoid"
         echo "   4) high — если провайдер режет WireGuard; 5) paranoid — жёсткие блокировки РФ"
         read -rp "Выбор [3]: " x; case "${x:-3}" in 1) PRESET=router;;2) PRESET=low;;4) PRESET=high;;5) PRESET=paranoid;;*) PRESET=medium;; esac
-        # У слоя 3.0 свой профиль, и «интенсивность» значит для него другое:
-        # router и low объявлены без header protection, паддинга и таймингов,
-        # то есть на них 3.0 отдаёт ровно то же, что 2.0, и смысла в отдельном
-        # слое не остаётся. Поэтому спрашиваем отдельно и говорим об этом прямо.
+        # У слоя 3.1 свой профиль.
         if [ "$AWG_VER" != 2 ]; then
             echo
-            echo "  Обфускация AmneziaWG 3.0 — отдельно от слоя 2.0"
+            echo "  Обфускация AmneziaWG 3.1 — отдельно от слоя 2.0"
             echo "   1) router  2) low  3) medium [по умолч.]  4) high  5) paranoid"
             echo "   ⚠️ router и low — БЕЗ header protection, паддинга и таймингов:"
-            echo "      слой 3.0 на них работает как 2.0. Полный 3.0 — от medium."
+            echo "      Для полного набора функций 3.1 выберите medium или выше."
             read -rp "Выбор [3]: " x3
             case "${x3:-3}" in 1) PRESET3=router;;2) PRESET3=low;;4) PRESET3=high;;5) PRESET3=paranoid;;*) PRESET3=medium;; esac
             case "$PRESET3" in
                 router|low)
-                    echo "   Выбран $PRESET3: слой 3.0 будет без header protection." ;;
+                    echo "   Выбран $PRESET3: слой 3.1 будет без header protection." ;;
             esac
         fi
         echo "  Мимикрия (под что маскировать): 0)авто 1)quic 2)tls 3)web 4)voip 5)dns 6)mixed"
@@ -479,12 +491,12 @@ collect_choices() {
             AZ_PORT_CHOICE="$PORT_ANSWER"
             ask_port "vpn (полный туннель)" "$AZ_PORT_CHOICE"
             VPN_PORT_CHOICE="$PORT_ANSWER"
-            # У слоя 3.0 свои интерфейсы и свои порты: спрашиваем их отдельно,
+            # У слоя 3.1 свои интерфейсы и свои порты: спрашиваем их отдельно,
             # иначе задать их вручную было нельзя вовсе — всегда рандом.
             if [ "$AWG_VER" != 2 ]; then
-                ask_port "antizapret3 (split, слой 3.0)" "$AZ_PORT_CHOICE"
+                ask_port "antizapret3 (split, слой 3.1)" "$AZ_PORT_CHOICE"
                 AZ3_PORT_CHOICE="$PORT_ANSWER"
-                ask_port "vpn3 (полный, слой 3.0)" "$AZ3_PORT_CHOICE"
+                ask_port "vpn3 (полный, слой 3.1)" "$AZ3_PORT_CHOICE"
                 VPN3_PORT_CHOICE="$PORT_ANSWER"
             fi
         fi
@@ -640,19 +652,6 @@ setup_bot() {  # вызывается из awg_layer при первичной �
 }
 
 # ── доустановка бота ОТДЕЛЬНО, после установки слоя (--install-bot) ───────────
-# Разовая миграция: у кого токен лежит в юните — переносим в bot.env и стираем.
-migrate_bot_env() {
-    local unit=/etc/systemd/system/awg-bot.service
-    [ -f "$unit" ] || return 0
-    grep -q '^Environment=AWG_BOT_TOKEN=' "$unit" || return 0
-    local tok adm
-    tok="$(grep -oP '^Environment=AWG_BOT_TOKEN=\K\S+' "$unit" || true)"
-    adm="$(grep -oP '^Environment=AWG_BOT_ADMINS=\K\S+' "$unit" || true)"
-    [ -n "$tok" ] || return 0
-    log "Переношу токен бота из юнита в $DEST/bot.env (юнит читается всеми)"
-    _deploy_bot "$tok" "$adm"
-}
-
 install_bot_only() {
     if [ ! -f /etc/amnezia/amneziawg/services.env ]; then
         log "Слой AmneziaWG ещё не установлен. Сначала: bash install.sh"
@@ -705,7 +704,7 @@ remove_bot_only() {
 awg_layer() {
     [ -f "$STATE" ] && . "$STATE"
     local P="${AWG_PRESET:-medium}" T="${AWG_TEMPLATE:-}" F="${AWG_FP:-chrome}"
-    # Пусто — значит слой 3.0 настраивается как 2.0. Так ведут себя установки,
+    # Пусто — значит слой 3.1 настраивается как 2.0. Так ведут себя установки,
     # сделанные до появления раздельных пресетов: у них в state только AWG_PRESET.
     local P3="${AWG_PRESET3:-}" T3="${AWG_TEMPLATE3:-}"
     local M="${AWG_MTU:-1320}" H="${AWG_HOST:-}"
@@ -714,10 +713,15 @@ awg_layer() {
     # install-state.env вместо запрошенных.
     local V="${AWG_VER:-both}"
     case "$CLI_AWG_VER" in 2|3|both) V="$CLI_AWG_VER" ;; esac
+    local version=3.1
+    if [ -s /etc/amnezia/amneziawg/obfuscation3.env ] &&
+       ! grep -Eq "^AWG_RandomTrailers=['\"]?on['\"]?$" /etc/amnezia/amneziawg/obfuscation3.env; then
+        version=3.0
+    fi
     case "$V" in
         2)    log "Слой AmneziaWG 2.0 параллельно ванили (обфускация $P/${T:-default}, MTU $M)…" ;;
-        3)    log "Слой AmneziaWG 3.0 параллельно ванили (userspace-датапас)…" ;;
-        both) log "Слои AmneziaWG 2.0 и 3.0 параллельно ванили…" ;;
+        3)    log "Слой AmneziaWG $version параллельно ванили (userspace-датапас)…" ;;
+        both) log "Слои AmneziaWG 2.0 и $version параллельно ванили…" ;;
     esac
     # ветку передаём вниз: integration запишет её в .layer-branch, и проверка
     # обновлений будет сравнивать с той же веткой, откуда ставили
@@ -733,8 +737,11 @@ awg_layer() {
     # --plan строит отчёт теми же функциями, что и реальный прогон,
     # и возвращается, ничего не изменив
     if [ "$PLAN" = 1 ]; then plan=--plan; fi
+    local -a options3=()
+    [ -z "${CLI_TRAILERS:-}" ] || options3+=(--random-trailers "$CLI_TRAILERS")
+    [ -z "${CLI_COOKIES:-}" ] || options3+=(--disable-cookies "$CLI_COOKIES")
     AWG_REPO_BRANCH="$REPO_BRANCH" \
-    bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --awg "$V" $rec $plan \
+    bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --awg "$V" $rec $plan "${options3[@]}" \
         --preset "$P" ${T:+--template "$T"} --fp "$F" --mtu "$M" ${H:+--host "$H"} \
         ${AZ_PORT_CHOICE:+--az-port "$AZ_PORT_CHOICE"} \
         ${VPN_PORT_CHOICE:+--vpn-port "$VPN_PORT_CHOICE"} \
@@ -746,13 +753,13 @@ awg_layer() {
     setup_stats
     setup_bot
     echo
-    log "✅ Готово. Ванильный AntiZapret работает как раньше, AmneziaWG 2.0 — параллельно."
+    log "✅ Готово. AmneziaWG работает параллельно штатным сервисам AntiZapret."
     log "   Порты AWG закреплены в /etc/amnezia/amneziawg/services.env"
     case "$V" in
         2) log "   Клиенты:  awg-client add myphone antizapret" ;;
-        3) log "   Клиенты:  awg-client add myphone antizapret3   (слой 3.0)" ;;
+        3) log "   Клиенты:  awg-client add myphone antizapret3   (слой $version)" ;;
         *) log "   Клиенты 2.0:  awg-client add myphone antizapret"
-           log "   Клиенты 3.0:  awg-client add myphone antizapret3" ;;
+           log "   Клиенты $version:  awg-client add myphone antizapret3" ;;
     esac
     log "   Проверка связности:  awg-doctor"
 }
@@ -764,17 +771,18 @@ update_layer() {
         log "Слой AmneziaWG ещё не установлен. Запусти без --update для установки."
         exit 1
     fi
-    log "Обновление AntiZapret-AWG (код и сервисы; обфускация, порты и клиенты НЕ трогаются)…"
-    migrate_bot_env
-    bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --update
-    setup_stats
-    if [ -f /etc/systemd/system/awg-bot.service ]; then
-        mkdir -p "$DEST/bot"
-        cp "$REPO_DIR/bot/awg_bot.py" "$DEST/bot/"
-        [ -d "$DEST/venv" ] && "$DEST/venv/bin/pip" install -q -r "$REPO_DIR/bot/requirements.txt" 2>/dev/null || true
-        systemctl restart awg-bot 2>/dev/null || true
-        log "Бот обновлён и перезапущен"
+    local dir=/etc/amnezia/amneziawg
+    if [ -t 0 ] && ! grep -q '^LAYER31=1' "$dir/services.env" &&
+       ! grep -Eq "^AWG_RandomTrailers=['\"]?on['\"]?$" "$dir/obfuscation3.env" 2>/dev/null; then
+        if ask_yn "Добавить AWG 3.1, сохранив все действующие подключения? [y/N] " n; then
+            AWG_REPO_BRANCH="$REPO_BRANCH" python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --add31
+            return
+        fi
     fi
+    log "Обновление кода без изменения профилей, портов и клиентов"
+    AWG_REPO_BRANCH="$REPO_BRANCH" bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --update
+    setup_stats
+    AWG_REPO_BRANCH="$REPO_BRANCH" python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --refresh-bot
     echo
     log "✅ Обновление завершено. Уже созданные клиенты работают как раньше —"
     log "   переимпортировать конфиги НЕ нужно."
@@ -822,7 +830,7 @@ remove_layer() {
     echo
     log "⚠️ Полное удаление слоя AmneziaWG:"
     log "   • интерфейсы $AZ_IFACE/$VPN_IFACE, порты, профиль обфускации;"
-    log "   • ВСЕ клиенты AWG 2.0 (ключи и конфиги в $DEST/clients);"
+    log "   • ВСЕ клиенты AWG (ключи и конфиги в $DEST/clients);"
     log "   • Telegram-бот, статистика, таймеры, симлинки awg-client/awg-backup;"
     log "   • ванильный AntiZapret (WireGuard/OpenVPN) продолжит работать как раньше."
     if [ -x "$DEST/awg-backup.sh" ] && ask_yn "Сделать бэкап слоя перед удалением? [Y/n]: " y; then
@@ -834,6 +842,9 @@ remove_layer() {
     systemctl disable --now awg-bot awg-stats.timer awg-expire.timer \
         awg-reintegrate.service 2>/dev/null || true
     systemctl stop awg-stats.service awg-expire.service 2>/dev/null || true
+    for i in "${AZ3_IFACE:-}" "${VPN3_IFACE:-}" "${AZ31_IFACE:-}" "${VPN31_IFACE:-}"; do
+        [ -z "$i" ] || systemctl disable --now "awg3@$i" 2>/dev/null || true
+    done
     for i in "$AZ_IFACE" "$VPN_IFACE"; do
         systemctl disable --now "awg-quick@$i" 2>/dev/null || true
         ip link del "$i" 2>/dev/null || true
@@ -852,10 +863,11 @@ remove_layer() {
 
     # DNS-view наших подсетей из kresd.conf (строки вида view:addr('X.Y.Z.1/24'…)
     local s gw
-    for s in "$AZ_SUBNET" "$VPN_SUBNET"; do
+    for s in "$AZ_SUBNET" "$VPN_SUBNET" "${AZ3_SUBNET:-}" "${VPN3_SUBNET:-}" "${AZ31_SUBNET:-}" "${VPN31_SUBNET:-}"; do
         [ -n "$s" ] || continue
-        gw="$s.1"
-        sed -i "\#view:addr('${gw}/#d" /etc/knot-resolver/kresd.conf 2>/dev/null || true
+        [[ "$s" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+        gw="${s//./[.]}"
+        sed -i "\\#view:addr('${gw}[.][01]/24'#d" /etc/knot-resolver/kresd.conf 2>/dev/null || true
     done
     systemctl restart kresd@1 2>/dev/null || true
 
@@ -880,14 +892,14 @@ menu_existing() {
     fi
     echo
     echo "═══════════════════════════════════════════════════════════════"
-    echo "  Слой AmneziaWG 2.0 уже установлен. Что сделать?"
+    echo "  AmneziaWG уже установлен. Что сделать?"
     echo "   1) Переустановить заново (переспросить ВСЕ параметры;"
     echo "      новая обфускация → конфиги клиентов раздать заново)"
     echo "   2) Обновить обфускацию (новый профиль, настройки прежние;"
     echo "      конфиги клиентов раздать заново)"
     echo "   3) Telegram-бот: установить / обновить токен / удалить"
-    echo "   4) Обновить слой — код и бот, обфускация/порты/клиенты"
-    echo "      НЕ трогаются, ничего не ломается  [по умолчанию]"
+    echo "   4) Обновить и при желании добавить 3.1. Действующие клиенты"
+    echo "      сохранят свои настройки  [по умолчанию]"
     echo "   5) Удалить слой полностью (ваниль останется работать)"
     echo "   0) Выход"
     local m b
@@ -951,7 +963,7 @@ plan_entry() {
     if ! base_installed; then
         log "AntiZapret не обнаружен — слой ставить не на что."
         log "План: сначала база (--install-base, сервер перезагрузится),"
-        log "затем этот же скрипт без флагов поставит слой."
+        log "затем запусти этот же скрипт с выбранными параметрами слоя."
         return 0
     fi
     awg_layer
@@ -959,11 +971,20 @@ plan_entry() {
 
 # ════════════════════════════════════════════════════════════════════════════
 main() {
+    if [ -n "$CLI_TRAILERS$CLI_COOKIES" ]; then
+        if [ "$UPDATE$MIGRATE$INSTALL_BASE$UNINSTALL$INSTALL_BOT$REMOVE_BOT" != 000000 ] ||
+           { [ "$CLI_AWG_VER" != 3 ] && [ "$CLI_AWG_VER" != both ]; } ||
+           layer_installed || [ -f "$STATE" ]; then
+            echo "Опции 3.1 установщика предназначены для нового слоя с --awg 3 или --awg both." >&2
+            echo "На установленном сервере используй --update. Явный переход описан в README." >&2
+            exit 2
+        fi
+    fi
     # При установке через bash <(curl…) stdin занят потоком скрипта, и read
     # берёт данные оттуда, а не с клавиатуры (симптом: «y» будто проигнорирован).
     # Если есть управляющий терминал и мы в интерактивном сценарии — привязываем
     # stdin к нему на весь диалог.
-    if [ -r /dev/tty ] && [ "$UPDATE" = 0 ] && [ "$MIGRATE" = 0 ] \
+    if has_tty && [ "$UPDATE" = 0 ] && [ "$MIGRATE" = 0 ] \
        && [ "$REMOVE_BOT" = 0 ] && [ "$PLAN" = 0 ]; then
         exec < /dev/tty
     fi
@@ -1032,7 +1053,7 @@ main() {
     if layer_installed && [ "$RECONFIGURE" = 0 ] && [ -z "$CLI_PRESET" ]; then
         menu_existing   # выполняет выбранное действие и завершает скрипт
     fi
-    log "Ставлю слой AmneziaWG 2.0 параллельно ванили (без перезагрузки)"
+    log "Ставлю AmneziaWG параллельно штатным сервисам (без перезагрузки)"
     collect_choices
     awg_layer
 }

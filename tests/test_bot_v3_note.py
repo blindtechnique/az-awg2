@@ -75,11 +75,11 @@ class FakeBot:
 B.bot = FakeBot()
 
 
-def hand_out(svc):
+def hand_out(svc, fields="HeaderProtectionKey = sample\n"):
     """Выдать клиенту конфиг слоя svc и вернуть весь текст, который он получил."""
     d = os.path.join(CLIENTS, svc)
     os.makedirs(d, exist_ok=True)
-    open(os.path.join(d, "%s-ann-am.conf" % svc), "w").write("[Interface]\n")
+    open(os.path.join(d, "%s-ann-am.conf" % svc), "w").write("[Interface]\n" + fields)
     SENT.clear()
     asyncio.run(B.send_awg_files(42, svc, "ann"))
     return "\n".join(t for _, t in SENT)
@@ -88,20 +88,16 @@ def hand_out(svc):
 print("== Слой 3.0: пояснение приходит ========================================")
 t = hand_out(V3_SVC)
 inc("названа версия, которую покажет приложение", t, "version 3.1")
-inc("сказано, что так и должно быть", t, "так и должно быть")
-inc("названа сборка, с которой это началось", t, "5.0.1.5")
-inc("сказано, что параметры отдаются полностью", t, "параметры 3.0 полностью")
+inc("названа сборка", t, "5.0.1.5")
+noinc("нет ложной версии у router", hand_out(V3_SVC, ""), "version 3.1")
+t = hand_out(V3_SVC, "RandomTrailers = on\nDisableCookies = off\n")
+inc("назван режим", t, "RandomTrailers=on")
+inc("выключенное поле сохранено", t, "DisableCookies=off")
 
 print("\n== Слой 2.0: лишнего не приходит =======================================")
 t = hand_out(V2_SVC)
 noinc("никакой 3.1", t, "3.1")
 noinc("и вообще ничего про версию", t, "version")
-
-print("\n== Подписи слоя НЕ переименованы ========================================")
-src = open(os.path.join(REPO, "bot", "awg_bot.py"), encoding="utf-8").read()
-inc("слой по-прежнему зовётся 3.0", src, "AmneziaWG 3.0")
-if IS_AZ:
-    noinc("нигде не заявлен слой 3.1", src.replace("version 3.1", ""), "AmneziaWG 3.1")
 
 print("\n== Подпись влезает в лимит Telegram (1024) ==============================")
 cap = [c for k, c in SENT if k == "doc"]

@@ -8,7 +8,7 @@
 #   client-awg.sh add   <name> [antizapret|vpn] [--ttl 2h]  # создать (TTL: 30m/2h/7d)
 #   client-awg.sh del   <name> [antizapret|vpn]    # удалить клиента
 #   client-awg.sh list  [antizapret|vpn]           # список
-#   client-awg.sh regen-all                        # пересоздать конфиги всех
+#   client-awg.sh regen-all [awg2|awg3|awg31]            # пересоздать конфиги всех
 #                                                    (после смены обфускации)
 #   client-awg.sh expire-check                     # удалить просроченные (по таймеру)
 # Профиль обфускации берётся из /etc/amnezia/amneziawg/obfuscation.env
@@ -92,7 +92,7 @@ resolve_service() {
     [ -f "$SERVICES" ] && . "$SERVICES"
     # LAYER=2 — kernel-модуль (обычные сервисы), LAYER=3 — userspace-датапас.
     # От него зависят и профиль обфускации, и MTU, и способ перезагрузки peers.
-    LAYER=2
+    LAYER=2; PROFILE_SUFFIX=3
     case "$svc" in
         antizapret)
             IFACE="${AZ_IFACE:-antizapret}"; SUBNET="${AZ_SUBNET:-10.29.8}"
@@ -101,16 +101,24 @@ resolve_service() {
             IFACE="${VPN_IFACE:-vpn}"; SUBNET="${VPN_SUBNET:-10.28.8}"
             PORT="${VPN_PORT:-51080}"; DNS_SRV="${VPN_DNS:-10.29.8.1}"; SPLIT="${VPN_SPLIT:-0}" ;;
         antizapret3)
-            [ "${LAYER3:-0}" = 1 ] || die "Слой 3.0 не установлен (install.sh --awg both)"
+            [ "${LAYER3:-0}" = 1 ] || die "Слой 3.x не установлен (install.sh --add31)"
             IFACE="${AZ3_IFACE:-antizapret-awg3}"; SUBNET="${AZ3_SUBNET:-10.29.10}"
             PORT="${AZ3_PORT:-0}"; DNS_SRV="${AZ3_DNS:-10.29.8.1}"; SPLIT="${AZ3_SPLIT:-1}"
             LAYER=3; MTU="${MTU3:-1380}" ;;
+        antizapret31|vpn31)
+            [ "${LAYER31:-0}" = 1 ] || die "Отдельный слой 3.1 не установлен"
+            LAYER=3; PROFILE_SUFFIX=31; MTU="$MTU31"
+            if [ "$svc" = vpn31 ]; then
+                IFACE="$VPN31_IFACE"; SUBNET="$VPN31_SUBNET"; PORT="$VPN31_PORT"; DNS_SRV="$VPN31_DNS"; SPLIT=0
+            else
+                IFACE="$AZ31_IFACE"; SUBNET="$AZ31_SUBNET"; PORT="$AZ31_PORT"; DNS_SRV="$AZ31_DNS"; SPLIT=1
+            fi ;;
         vpn3)
-            [ "${LAYER3:-0}" = 1 ] || die "Слой 3.0 не установлен (install.sh --awg both)"
+            [ "${LAYER3:-0}" = 1 ] || die "Слой 3.x не установлен (install.sh --add31)"
             IFACE="${VPN3_IFACE:-vpn-awg3}"; SUBNET="${VPN3_SUBNET:-10.28.10}"
             PORT="${VPN3_PORT:-0}"; DNS_SRV="${VPN3_DNS:-10.29.8.1}"; SPLIT="${VPN3_SPLIT:-0}"
             LAYER=3; MTU="${MTU3:-1380}" ;;
-        *) die "Неизвестный сервис: $svc (antizapret|vpn|antizapret3|vpn3)" ;;
+        *) die "Неизвестный сервис: $svc (antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31)" ;;
     esac
     SERVER_CONF="${AWG_DIR}/${IFACE}.conf"
     [ -f "$SERVER_CONF" ] || die "Нет серверного конфига $SERVER_CONF"
@@ -124,11 +132,15 @@ load_obfuscation() {
     # слоёв в одном процессе, и «залипшее» значение указало бы на чужой профиль.
     STATE_ENV="${AWG_DIR}/obfuscation.env"
     if [ "${LAYER:-2}" = 3 ]; then
-        STATE_ENV="${AWG_DIR}/obfuscation3.env"
+        STATE_ENV="${AWG_DIR}/obfuscation${PROFILE_SUFFIX:-3}.env"
         keys="$keys HeaderProtectionKey ContentPaddingAddition RekeyAfterTime"
-        keys="$keys RekeyTimeout RejectAfterTime KeepaliveTimeout MaxHandshakeAttempts"
+        keys="$keys RekeyTimeout RejectAfterTime KeepaliveTimeout MaxHandshakeAttempts RandomTrailers DisableCookies"
     fi
     [ -f "$STATE_ENV" ] || die "Нет $STATE_ENV — сначала запусти awg-obfuscation.sh"
+    # regen-all проходит оба слоя в одном процессе. Отсутствующее поле
+    # (включая I2–I5) не должно наследоваться из предыдущего профиля.
+    local field
+    for field in $keys; do local "AWG_$field="; done
     # shellcheck disable=SC1090
     . "$STATE_ENV"
     AWG_OBFUSCATION=""
@@ -374,8 +386,15 @@ regen_all() {
     # ПОСЛЕ resolve_service — она и выбирает obfuscation.env либо obfuscation3.env.
     # Ненужные сервисы отсеиваем ДО вызова: resolve_service/load_obfuscation
     # завершаются через die(), то есть уронили бы весь regen-all, а не итерацию.
-    for svc in antizapret vpn antizapret3 vpn3; do
+    case "${1:-}" in ""|awg2|awg3|awg31) ;; *) die "regen-all [awg2|awg3|awg31]" ;; esac
+    for svc in antizapret vpn antizapret3 vpn3 antizapret31 vpn31; do
+        case "${1:-}/$svc" in
+            /*|awg2/antizapret|awg2/vpn|awg3/*3|awg31/*31) ;;
+            *) continue ;;
+        esac
         case "$svc" in
+            *31) [ "${LAYER31:-0}" = 1 ] || continue
+                prof="${AWG_DIR}/obfuscation31.env"; v3=" --v31" ;;
             *3) [ "${LAYER3:-0}" = 1 ] || continue
                 prof="${AWG_DIR}/obfuscation3.env"; v3=" --v3" ;;
             *)  [ "${LAYER2:-1}" = 1 ] || continue
@@ -412,7 +431,7 @@ obf = {"Jc","Jmin","Jmax","S1","S2","S3","S4","H1","H2","H3","H4","I1","I2","I3"
        # ключи 3.0: их тоже вычищаем, иначе после смены профиля в конфиге
        # останется старый header protection и клиент не сойдётся с сервером
        "HeaderProtectionKey","ContentPaddingAddition","RekeyAfterTime","RekeyTimeout",
-       "RejectAfterTime","KeepaliveTimeout","MaxHandshakeAttempts"}
+       "RejectAfterTime","KeepaliveTimeout","MaxHandshakeAttempts","RandomTrailers","DisableCookies"}
 out, in_iface = [], False
 for line in txt:
     key = line.split("=",1)[0].strip() if "=" in line else ""
@@ -503,22 +522,22 @@ esac
 
 case "${1:-}" in
     add)
-        [ $# -ge 2 ] || die "Укажи имя: add <name> [antizapret|vpn|antizapret3|vpn3] [--ttl 2h]"
+        [ $# -ge 2 ] || die "Укажи имя: add <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31] [--ttl 2h]"
         name="$2"; svc="antizapret"; ttl=""
         shift 2
         while [ $# -gt 0 ]; do
             case "$1" in
                 --ttl) ttl="$2"; shift 2 ;;
-                antizapret|vpn|antizapret3|vpn3) svc="$1"; shift ;;
+                antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31) svc="$1"; shift ;;
                 # Раньше здесь стоял молчаливый `*) shift`, и любое незнакомое
                 # слово просто выбрасывалось: запрос на antizapret3 тихо создавал
                 # клиента 2.0 в другом каталоге. Теперь — явная ошибка.
-                *) die "Неизвестный аргумент '$1'. Сервисы: antizapret|vpn|antizapret3|vpn3, срок: --ttl 2h" ;;
+                *) die "Неизвестный аргумент '$1'. Сервисы: antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31, срок: --ttl 2h" ;;
             esac
         done
         add_client "$name" "$svc" "$ttl" ;;
     del)
-        [ $# -ge 2 ] || die "Укажи имя: del <name> [antizapret|vpn|antizapret3|vpn3]"
+        [ $# -ge 2 ] || die "Укажи имя: del <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31]"
         del_client "$2" "${3:-antizapret}"
         # вычистить из expiry
         # grep -v отдаёт 1, когда не напечатал НИ ОДНОЙ строки, — а это ровно
@@ -537,7 +556,7 @@ case "${1:-}" in
             esac
         fi ;;
     list)  list_clients "${2:-antizapret}" ;;
-    regen-all) regen_all ;;
+    regen-all) regen_all "${2:-}" ;;
     expire-check) expire_check ;;
     # Справка — это ШАПКА файла, а не все его комментарии: ниже по файлу
     # идут заметки для читателя кода, и владелец получал их вместо справки,

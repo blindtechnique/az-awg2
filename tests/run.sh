@@ -171,6 +171,9 @@ run "таблица компонентов сравнивает со своей 
 run "кнопка в боте сравнивает со своей веткой" \
     "$PY" tests/test_update_branch.py
 
+run "AmneziaWG 3.1, совместимость и откат" "$PY" tests/test_awg31.py
+run "Independent parallel 3.1" "$PY" tests/test_parallel31.py
+
 head_ "Бот"
 run "меню обфускации: предупреждение, фон, исход" "$PY" tests/test_bot_obfuscation.py
 run "постраничный список клиентов"                "$PY" tests/test_bot_paging.py

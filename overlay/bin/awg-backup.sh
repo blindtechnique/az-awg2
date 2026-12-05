@@ -117,6 +117,7 @@ do_backup() {
     # protection — без него восстановленный сервер не сойдётся с клиентами)
     cp "$AWG_DIR/obfuscation3.env" "$AWG_DIR/obfuscation3.meta" \
         "$stage/amneziawg/" 2>/dev/null || true
+    if [ -f "$AWG_DIR/obfuscation31.meta" ]; then cp "$AWG_DIR/obfuscation31.meta" "$stage/amneziawg/"; fi
     cp "$AWG_DIR"/*.v3 "$AWG_DIR"/*.env "$stage/amneziawg/" 2>/dev/null || true
     cp "$AZ"/config/*.txt "$stage/config/" 2>/dev/null || true
     cp /etc/knot-resolver/*.lua "$stage/knot/" 2>/dev/null || true
@@ -272,6 +273,11 @@ do_restore() {
     # Замок берём после проверки архива и ДО первой разрушающей записи: если
     # его не дождались, не тронуто ещё ничего и метка не поставлена.
     lock_wait 120 "восстановление" || return 1
+    if grep -Eq "^LAYER31=['\"]?1" "$AWG_DIR/services.env" 2>/dev/null &&
+       ! grep -Eq "^LAYER31=['\"]?1" "$stage/amneziawg/services.env" 2>/dev/null; then
+        err "В архиве нет действующего слоя 3.1. Восстановление остановлено до изменения файлов."
+        return 1
+    fi
     mkdir -p "$AWG_DIR" "$AZ/config" /etc/knot-resolver "$AZ/client" "$DEST"
     # Метка — по образцу .migrate-in-progress. Ставится ДО первой разрушающей
     # записи и снимается только если сервисы поднялись. Она переживает
@@ -361,6 +367,11 @@ do_restore() {
     if [ "${LAYER2:-1}" = 1 ]; then
         _svc "тоннель 2.0 не поднят, не подключится никто" \
             "awg-quick@${AZ_IFACE:-antizapret}" "awg-quick@${VPN_IFACE:-vpn}"
+    fi
+    if [ "${LAYER31:-0}" = 1 ]; then
+        systemctl enable "awg3@$AZ31_IFACE" "awg3@$VPN31_IFACE" || rc=1
+        _svc "тоннель 3.1 не поднят" "awg3@$AZ31_IFACE" "awg3@$VPN31_IFACE"
+        AWG_STRICT_DNS=1 bash "$DEST/awg-knot-view.sh" || rc=1
     fi
     if [ "${LAYER3:-0}" = 1 ]; then
         _svc "тоннель 3.0 не поднят" \

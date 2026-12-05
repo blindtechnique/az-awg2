@@ -294,7 +294,8 @@ import os
 from pathlib import Path
 import sys
 state = Path(os.environ["STUB_STATE"])
-(state / "deep-args").write_text(json.dumps(sys.argv[1:]))
+with (state / "deep-args").open("a") as stream:
+    print(json.dumps(sys.argv[1:]), file=stream)
 if (state / "deep-crash").exists():
     raise SystemExit(2)
 print((state / "deep-result").read_text(), end="")
@@ -304,11 +305,13 @@ printf 'OK|локальный handshake проходит (vpn)\n' > "$STUB_STATE
 bash "$W/deep-doctor/awg-doctor.sh" --deep --json > "$W/out"
 if [ "$(n_of FAIL)" = 0 ] &&
         grep -q 'локальный handshake проходит (vpn)' "$W/out" &&
-        grep -q '"vpn", "vpn-awg", "10.28.9.1"' "$STUB_STATE/deep-args"; then
+        grep -q '"vpn", "vpn-awg", "10.28.9.1"' "$STUB_STATE/deep-args" &&
+        grep -q '"vpn3", "vpn-awg3", "10.28.10.1"' "$STUB_STATE/deep-args"; then
     ok "AWG2 выбран, результат helper дошёл до JSON"
 else
     bad "сломана интеграция deep/AWG2" "$(texts_of FAIL)"
 fi
+: > "$STUB_STATE/deep-args"
 sed -i 's/^LAYER2=1/LAYER2=0/' "$AWG/services.env"
 rm -f "$AWG/antizapret-awg.conf" "$AWG/vpn-awg.conf"
 rm -f "$DEST/clients/antizapret/antizapret-alice-am.conf" \
