@@ -231,7 +231,10 @@ def healthy(c):
             addr(c, "vpn", 1), PEER, addr(c, "vpn")):
         return False
     for mode in ("az", "vpn"):
-        route = json.loads(run(*ns, "ip", "-j", "route", "get", "1.1.1.1", "from", addr(c, mode)))
+        try:
+            route = json.loads(run(*ns, "ip", "-j", "route", "get", "1.1.1.1", "from", addr(c, mode)))
+        except ValueError:
+            return False
         if not route or (route[0].get("gateway"), route[0].get("dev")) != (addr(c, "vpn", 1), PEER):
             return False
     return (owner.get("rules") == run("nft", "list", "table", "inet", "azvl")

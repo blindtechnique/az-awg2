@@ -92,6 +92,7 @@ def exercise(tmp, ips):
         import ipaddress
         backend = str(ipaddress.ip_network(settings["transit"])[2])
         cfg["outbounds"][0]["settings"]["vnext"][0].update(address=backend, port=14443)
+        target = "blocked.test" if "routing" in cfg else "93.184.216.34"
         cfg["inbounds"][0]["port"] = 10811
         path = tmp / "temporary-client.json"
         path.write_text(json.dumps(cfg))
@@ -101,7 +102,7 @@ def exercise(tmp, ips):
                 time.sleep(.4)
                 response = subprocess.run(["curl", "-fsS", "--max-time", "15" if allowed else "3",
                                            "--noproxy", "", "--socks5-hostname", "127.0.0.1:10811",
-                                           "http://93.184.216.34:8080/"], capture_output=True)
+                                           f"http://{target}:8080/"], capture_output=True)
                 assert proc.poll() is None and (response.returncode == 0) == allowed, response.stderr
             finally:
                 proc.terminate()
@@ -157,6 +158,20 @@ def exercise(tmp, ips):
     run(ctl, "doctor")
     assert run(*ns, "ip", "route", "show", "default").strip()
     print("Rejected mismatched Reality keys and repaired missing route", flush=True)
+
+    # Recreate the upstream mapping table as during a rules reload. VLESS must
+    # fail closed during the gap and recover without editing the upstream table.
+    mapping = run("nft", "list", "table", "ip", "antizapret")
+    run("nft", "delete", "table", "ip", "antizapret")
+    fails(ctl, "sync")
+    assert not Path("/tmp/vl-units/pid").exists()
+    subprocess.run(["nft", "-f", "-"], input=mapping, text=True, check=True)
+    run(ctl, "sync")
+    run(ctl, "doctor", "--domain", "blocked.test", "--probe-port", "8080")
+    fails(ctl, "doctor", "--domain", "direct.test", "--probe-port", "8080")
+    assert run("nft", "list", "table", "ip", "antizapret") == mapping
+    login(first["az"], True)
+    print("Recovered after upstream mapping reload", flush=True)
 
     # Interrupt the real writer exactly after publication and before activation.
     run(ctl, "add", "control")

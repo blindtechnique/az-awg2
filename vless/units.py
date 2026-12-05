@@ -60,7 +60,9 @@ MaxConnections=16
 [Install]
 WantedBy=sockets.target
 """,
-        "az-vless-feed@.service": f"""[Service]
+        "az-vless-feed@.service": f"""[Unit]
+PartOf=az-vless-feed.socket
+[Service]
 ExecStart=/usr/bin/python3 -I {ROOT}/feed.py
 StandardInput=socket
 StandardOutput=socket

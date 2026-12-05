@@ -184,9 +184,14 @@ def path_check(c, domain="", port=443, checked=False):
     if domain:
         p.hostname(domain)
         p.require(1 <= port <= 65535, "Неверный порт проверки")
-    return json.loads(net.run("ip", "netns", "exec", net.NS, "/usr/bin/python3", "-I",
-                              CURRENT / "probe.py", p.addr(c, "az"), p.addr(c, "az", 1),
-                              c["fake"], domain, str(port)))
+    result = json.loads(net.run("ip", "netns", "exec", net.NS, "/usr/bin/python3", "-I",
+                                CURRENT / "probe.py", p.addr(c, "az"), p.addr(c, "az", 1),
+                                c["fake"], domain, str(port)))
+    if "error" in result:
+        raise ValueError(result["error"])
+    p.require(result.get("dns") == "udp+tcp" and result.get("mapping") == ("tcp-ok" if domain else "not-probed"),
+              "Неполный результат проверки VLESS")
+    return result
 
 
 def activate(c, rebuild=False):

@@ -58,13 +58,24 @@ def addresses(data):
 
 if __name__ == "__main__":
     src, dns, fake, name, port = sys.argv[1:]
-    replies = [lookup(src, dns, name or "localhost", tcp) for tcp in (False, True)]
-    if name:
-        pool = ipaddress.IPv4Network(fake)
-        for reply in replies:
+    for tcp in (False, True):
+        protocol = "TCP" if tcp else "UDP"
+        try:
+            reply = lookup(src, dns, name or "localhost", tcp)
+            if not name:
+                continue
+            pool = ipaddress.IPv4Network(fake)
             ip = next((str(x) for x in addresses(reply) if x in pool), None)
-            if not ip:
-                raise SystemExit("Ожидался Fake IP")
+        except (OSError, ValueError, IndexError, struct.error):
+            print(json.dumps({"error": "Нет корректного ответа DNS AntiZapret по " + protocol}))
+            sys.exit(0)
+        if not ip:
+            print(json.dumps({"error": "DNS не выдал Fake IP по " + protocol}))
+            sys.exit(0)
+        try:
             with socket.create_connection((ip, int(port)), timeout=3, source_address=(src, 0)):
                 pass
+        except OSError:
+            print(json.dumps({"error": "Нет TCP-соединения через Fake IP. Проверьте mapping и доступность назначения"}))
+            sys.exit(0)
     print(json.dumps({"dns": "udp+tcp", "mapping": "tcp-ok" if name else "not-probed"}))
