@@ -320,6 +320,8 @@ rm -f "$DEST/clients/antizapret/antizapret-alice-am.conf" \
 printf 'OK|локальный handshake проходит (vpn3)\n' > "$STUB_STATE/deep-result"
 bash "$W/deep-doctor/awg-doctor.sh" --deep --json > "$W/out"
 if [ "$(n_of FAIL)" = 0 ] &&
+        [ "$(wc -l < "$STUB_STATE/deep-args")" = 2 ] &&
+        grep -q '"antizapret3", "antizapret-awg3", "10.29.10.1"' "$STUB_STATE/deep-args" &&
         grep -q '"vpn3", "vpn-awg3", "10.28.10.1"' "$STUB_STATE/deep-args"; then
     ok "сервер только с AWG3 передаёт helper правильный сервис и шлюз"
 else
@@ -329,16 +331,27 @@ printf 'WARN|проверка занята\n' > "$STUB_STATE/deep-result"
 if bash "$W/deep-doctor/awg-doctor.sh" --deep --strict --json >/dev/null; then
     bad "пропуск deep принят за успех" ""
 fi
+# На стенде остались два туннеля AWG3. Каждый вызов helper должен дать
+# ровно одну ошибку, включая случай аварийного завершения без вывода.
+both_failed() {
+    [ "$(n_of FAIL)" = 2 ] &&
+        [ "$(texts_of FAIL | grep -Fc "$1")" = 2 ] &&
+        [ "$(wc -l < "$STUB_STATE/deep-args")" = 2 ] &&
+        grep -q '"antizapret3", "antizapret-awg3", "10.29.10.1"' "$STUB_STATE/deep-args" &&
+        grep -q '"vpn3", "vpn-awg3", "10.28.10.1"' "$STUB_STATE/deep-args"
+}
+: > "$STUB_STATE/deep-args"
 printf 'OK|клиент создан\nFAIL|Endpoint не разрешается\n' > "$STUB_STATE/deep-result"
 bash "$W/deep-doctor/awg-doctor.sh" --deep --json > "$W/out"
-if [ "$(n_of FAIL)" = 1 ] && grep -q 'Endpoint не разрешается' "$W/out"; then
+if both_failed 'Endpoint не разрешается'; then
     ok "ошибка подготовки не теряется и не превращается в handshake failure"
 else
     bad "ошибка helper потеряна" "$(texts_of FAIL)"
 fi
 : > "$STUB_STATE/deep-crash"
+: > "$STUB_STATE/deep-args"
 bash "$W/deep-doctor/awg-doctor.sh" --deep --json > "$W/out"
-if [ "$(n_of FAIL)" = 1 ] && grep -q 'не удалось запустить локальный deep-тест' "$W/out"; then
+if both_failed 'не удалось запустить локальный deep-тест'; then
     ok "падение helper не даёт зелёную диагностику"
 else
     bad "падение helper скрыто" "$(texts_of FAIL)"
