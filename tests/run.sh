@@ -64,10 +64,11 @@ while IFS= read -r f; do
 done < <(git ls-files '*.sh' 2>/dev/null || find . -name '*.sh' -not -path './.git/*')
 [ "$syn" = 0 ] && ok "bash -n по всем .sh" || bad "bash -n по всем .sh"
 
-pyc="$("$PY" -m compileall -q bot overlay tests 2>&1)"
+pyc="$("$PY" -m compileall -q bot overlay tests vless 2>&1)"
 if [ -z "$pyc" ]; then ok "py_compile по всем .py"; else bad "py_compile по всем .py"; printf '%s\n' "$pyc" | sed 's/^/      /'; fi
 
 head_ "Установщик"
+run "VLESS: профили, изоляция, подписки и откат" "$PY" tests/test_vless.py
 run "askyn: ответ на вопрос про бота не теряется" \
     bash tests/test_install_askyn.sh install.sh
 run "слои: раздельные пресеты и порты 2.0/3.0" \

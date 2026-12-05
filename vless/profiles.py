@@ -1,0 +1,142 @@
+"""Pure Xray configuration builders. Never read AWG client keys."""
+import ipaddress as ip
+import re
+import secrets
+import time
+import uuid
+from urllib.parse import urlencode, urlsplit
+
+FLOW = "xtls-rprx-vision"
+# Xray removes this client-only suffix on the wire. Plain Vision rejects UDP/443.
+CLIENT_FLOW = FLOW + "-udp443"
+MODES = ("az", "vpn")
+NAME = r"[A-Za-z0-9_-]{1,32}"
+
+
+def require(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def hostname(s):
+    require(len(s) <= 253 and all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", x)
+                                  for x in s.split(".")), "Некорректный адрес или SNI")
+    return s
+
+
+def validate(c):
+    require(c["version"] == 1, "Неизвестный формат состояния")
+    hostname(c["host"])
+    hostname(c["sni"])
+    require(1 <= c["port"] <= 65535, "Некорректный TCP-порт")
+    if c["base"]:
+        u = urlsplit(c["base"])
+        require(u.scheme == "https" and u.hostname and not u.username and not u.password
+                and not u.query and not u.fragment and re.fullmatch(r"[/a-zA-Z0-9_-]*", u.path)
+                and u.port != 0, "Нужен HTTPS URL подписки без параметров")
+        hostname(u.hostname)
+    for k in ("private", "public"):
+        require(re.fullmatch(r"[\w-]{43}", c[k], re.ASCII), "Некорректный ключ Reality")
+    require(re.fullmatch("[a-f0-9]{16}", c["sid"]), "Некорректный shortId")
+    ids, tokens = set(), set()
+    for name, user in c["users"].items():
+        require(re.fullmatch(NAME, name) and type(user["expires"]) is int
+                and re.fullmatch("[a-f0-9]{64}", user["token"]), "Некорректный клиент")
+        require(user["token"] not in tokens, "Повтор токена")
+        tokens.add(user["token"])
+        for mode in MODES:
+            uid = user[mode]
+            require(str(uuid.UUID(uid)) == uid and uid not in ids, "Повтор UUID")
+            ids.add(uid)
+
+
+def new_user(days=0):
+    require(0 <= days <= 36500, "Срок от 0 до 36500 дней")
+    return dict(az=str(uuid.uuid4()), vpn=str(uuid.uuid4()), token=secrets.token_hex(32),
+                expires=int(time.time()) + days * 86400 if days else 0)
+
+
+def active(u):
+    return not u["expires"] or u["expires"] > time.time()
+
+
+def routes(text, fake):
+    nets = []
+    for field in text.replace(",", " ").split():
+        net = ip.IPv4Network(field, strict=False)
+        require(net.prefixlen > 0, "Обнаружен маршрут по умолчанию в списке AZ")
+        nets.append(str(net))
+    require(fake in nets, "Список маршрутов не содержит активный Fake IP")
+    return list(dict.fromkeys(nets))
+
+
+def addr(c, mode, n=2):
+    return str(ip.IPv4Network(c[mode])[n])
+
+
+def rule(tag, **match):
+    return dict(type="field", outboundTag=tag, **match)
+
+
+def reality(c, server=False):
+    settings = (dict(target=c["sni"] + ":443", serverNames=[c["sni"]],
+                     privateKey=c["private"], shortIds=[c["sid"]]) if server else
+                dict(serverName=c["sni"], password=c["public"], shortId=c["sid"], fingerprint="chrome"))
+    return dict(network="tcp", security="reality", realitySettings=settings)
+
+
+def server(c):
+    clients, rules = [], [rule("az-dns", inboundTag=["resolver"])]
+    # Xray 26 blocks private and benchmarking destinations by default for
+    # remote users. Only the actual AZ pool and its DNS need exceptions.
+    allow_dns = dict(action="allow", ip=[addr(c, "az", 1) + "/32"], port=53)
+    for mode in MODES:
+        emails = []
+        for name, u in c["users"].items():
+            if active(u):
+                email = name + "@" + mode
+                emails.append(email)
+                clients.append(dict(id=u[mode], email=email, flow=FLOW))
+        if emails:
+            rules.append(rule(mode, user=emails))
+    # The DNS outbound must not recursively invoke the built-in resolver.
+    return dict(log=dict(loglevel="warning"), stats={},
+                policy=dict(levels={"0": dict(statsUserUplink=True, statsUserDownlink=True)}),
+                api=dict(tag="api", listen="127.0.0.1:10085", services=["StatsService"]),
+                dns=dict(servers=[addr(c, "az", 1)], tag="resolver", queryStrategy="UseIPv4"),
+                inbounds=[dict(listen=addr(c, "vpn"), port=14443, protocol="vless",
+                               settings=dict(clients=clients, decryption="none"), streamSettings=reality(c, True))],
+                outbounds=[dict(protocol="blackhole", tag="deny"),
+                           dict(protocol="freedom", tag="az-dns", sendThrough=addr(c, "az"),
+                                settings=dict(finalRules=[allow_dns])),
+                           dict(protocol="freedom", tag="az", sendThrough=addr(c, "az"),
+                                streamSettings=dict(sockopt=dict(domainStrategy="ForceIPv4")),
+                                settings=dict(finalRules=[allow_dns, dict(action="allow", ip=[c["fake"]])])),
+                           dict(protocol="freedom", tag="vpn", sendThrough=addr(c, "vpn"))],
+                routing=dict(rules=rules))
+
+
+def client(c, u, mode, nets):
+    proxy = dict(protocol="vless", tag="proxy", streamSettings=reality(c),
+                 settings=dict(vnext=[dict(address=c["host"], port=c["port"],
+                                           users=[dict(id=u[mode], encryption="none", flow=CLIENT_FLOW)])]))
+    cfg = dict(log=dict(loglevel="warning"),
+               inbounds=[dict(listen="127.0.0.1", port=10808, protocol="socks", settings=dict(udp=True))],
+               outbounds=[proxy])
+    if mode == "az":
+        dns = addr(c, "az", 1)
+        cfg["dns"] = dict(servers=[dns], queryStrategy="UseIPv4", tag="resolver")
+        cfg["outbounds"] += [dict(protocol="freedom", tag="direct",
+                                 streamSettings=dict(sockopt=dict(domainStrategy="ForceIPv4")),
+                                 settings=dict(finalRules=[dict(action="block", ip=[c["fake"]])])),
+                             dict(protocol="blackhole", tag="deny")]
+        cfg["routing"] = dict(domainStrategy="IPOnDemand", rules=[
+            rule("proxy", inboundTag=["resolver"]), rule("proxy", ip=[dns + "/32"] + nets),
+            rule("direct", ip=["0.0.0.0/0"]), rule("deny", network="tcp,udp")])
+    return cfg
+
+
+def link(c, u, name):
+    q = urlencode(dict(type="tcp", security="reality", flow=FLOW, fp="chrome",
+                       pbk=c["public"], sni=c["sni"], sid=c["sid"], encryption="none"))
+    return f"vless://{u['vpn']}@{c['host']}:{c['port']}?{q}#VPN-{name}"

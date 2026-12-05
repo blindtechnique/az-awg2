@@ -71,6 +71,7 @@ _pending_restore = set()
 class Flow(StatesGroup):
     name = State()
     azcfg_input = State()
+    vless_name = State()
 
 
 # какой config-файл AntiZapret редактирует админ (chat_id → имя файла)
@@ -636,6 +637,7 @@ def menu_header() -> str:
 def main_menu() -> InlineKeyboardMarkup:
     return kb([
         [("👥 Клиенты", "clients:menu")],
+        *([[("🔐 VLESS Reality", "vl:menu")]] if os.access(VLESS, os.X_OK) else []),
         [("ℹ️ Информация", "info:server"), ("🩺 Диагностика", "doctor:run")],
         [("⚙️ Настройки AntiZapret", "azcfg:menu")],
         [("🔄 Обновление", "upd:menu")],
@@ -1150,6 +1152,108 @@ async def on_azcfg_input(m: Message, state: FSMContext):
                                     [("⚙️ К настройкам", "azcfg:menu")]]))
 
 
+VLESS = "/usr/local/bin/az-vless"
+
+
+async def vl_call(*args):
+    rc, out, _ = await asyncio.to_thread(run, [VLESS, *args])
+    if rc:
+        raise RuntimeError("VLESS")
+    return json.loads(out) if out else None
+
+
+async def vl_send(message, name):
+    import tempfile
+    from pathlib import Path
+    data = await vl_call("export", name)
+    with tempfile.TemporaryDirectory() as td:
+        for mode in ("az", "vpn"):
+            path = Path(td, f"{mode}-{name}.json")
+            path.write_text(json.dumps(data[mode], indent=2), encoding="utf-8")
+            await message.answer_document(FSInputFile(str(path)), protect_content=True)
+        for field, label in (("link", "Полный VLESS"), ("subscription", "Подписка AZ")):
+            value = data[field]
+            if not value:
+                continue
+            await message.answer(f"{label}\n<code>{html.escape(value)}</code>", parse_mode="HTML",
+                                 disable_web_page_preview=True, protect_content=True)
+            path = Path(td, field + ".png")
+            try:
+                await asyncio.to_thread(subprocess.run, ["qrencode", "-o", str(path)], input=value.encode(),
+                                        check=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                await message.answer("QR недоступен. Ссылка отправлена выше.")
+            else:
+                await message.answer_photo(FSInputFile(str(path)), caption=label, protect_content=True)
+
+
+@dp.message(Flow.vless_name, F.text)
+async def vl_name(m: Message, state: FSMContext):
+    if not is_admin(m.chat.id) or m.chat.type != "private" or m.from_user.id != m.chat.id:
+        return
+    parts = m.text.strip().split()
+    if (len(parts) not in (1, 2) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", parts[0])
+            or (len(parts) == 2 and not re.fullmatch(r"[1-9][0-9]{0,3}", parts[1]))):
+        return await m.answer("Введите имя и, при необходимости, срок в днях. Например, ivan 7")
+    await state.clear()
+    try:
+        await vl_call("add", parts[0], "--days", parts[1] if len(parts) == 2 else "0")
+    except RuntimeError:
+        return await m.answer("Создание не подтверждено. Проверьте список и диагностику VLESS.", reply_markup=main_menu())
+    await m.answer("Клиент создан. Повторная выдача доступна в меню VLESS.", reply_markup=main_menu())
+    await vl_send(m, parts[0])
+
+
+async def vl_menu(c, state, action):
+    if c.message.chat.type != "private" or c.from_user.id != c.message.chat.id:
+        return await c.message.answer("VLESS доступен администратору в личном чате.")
+    await state.clear()
+    nav = kb([back("vl:menu")])
+    try:
+        op, _, name = action.partition(":")
+        if op == "add":
+            await state.set_state(Flow.vless_name)
+            return await show(c, "Введите имя. Для временного клиента добавьте срок в днях, например ivan 7.", nav)
+        if op == "doctor":
+            info = await vl_call("doctor")
+            return await show(c, html.escape(json.dumps(info, indent=2)), nav)
+        users = await vl_call("list")
+        if op in ("menu", "page"):
+            page = int(name) if name.isdigit() else 0
+            start = page * 10
+            rows = [[("➕ Создать", "vl:add"), ("🩺 Диагностика", "vl:doctor")]]
+            rows.extend([((n + (" ⏳" if users[n] else "")), "vl:user:" + n)] for n in sorted(users)[start:start+10])
+            if page:
+                rows.append([("←", f"vl:page:{page-1}")])
+            if start + 10 < len(users):
+                rows.append([("→", f"vl:page:{page+1}")])
+            return await show(c, "VLESS Reality", kb(rows + [back()]))
+        if name not in users:
+            return await show(c, "Клиент недоступен.", nav)
+        if op == "send":
+            return await vl_send(c.message, name)
+        if op in ("delete", "rotate"):
+            label = "Удалить оба профиля" if op == "delete" else "Заменить ссылку подписки"
+            return await show(c, f"{label} для {name}?", kb([
+                [("Подтвердить", f"vl:ok-{op}:{name}")], back("vl:user:" + name)]))
+        if op in ("ok-delete", "ok-rotate"):
+            await vl_call(op[3:], name)
+            return await show(c, "Готово. После замены ссылки скачайте новые данные.", nav)
+        stats = await vl_call("stats")
+        lines = [name, "Трафик с запуска Xray, байт"]
+        for mode in ("az", "vpn"):
+            prefix = f"user>>>{name}@{mode}>>>traffic>>>"
+            lines.append(f"{mode.upper()} ↑ {stats.get(prefix+'uplink', 0)} ↓ {stats.get(prefix+'downlink', 0)}")
+        if users[name]:
+            lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(users[name])))
+        return await show(c, "\n".join(lines), kb([
+            [("📥 Профили и ссылки", "vl:send:" + name)],
+            [("Заменить ссылку подписки", "vl:rotate:" + name)],
+            [("Удалить", "vl:delete:" + name)], back("vl:menu")]))
+    except (RuntimeError, ValueError, OSError):
+        return await show(c, "Операция VLESS не подтверждена. Проверьте список и az-vless doctor.", kb([back()]))
+
+
 # ── все callbacks (через show() — редактирование одного сообщения) ───────────
 
 @dp.callback_query()
@@ -1158,6 +1262,9 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await c.answer("⛔️", show_alert=True)
     d = c.data or ""
     await c.answer()
+
+    if d.startswith("vl:"):
+        return await vl_menu(c, state, d[3:])
 
     if d == "menu:main":
         await state.clear()

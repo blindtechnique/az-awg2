@@ -62,6 +62,18 @@
 # терминала (автоматизация) выполняется безопасное обновление (--update).
 set -euo pipefail
 
+# Dispatch before any AWG setup, downloads, migration or service management.
+case "${1:-}" in
+    --vless|--vless-update|--vless-settings|--vless-remove)
+        action=${1#--vless}
+        action=${action#-}
+        shift
+        module="$(dirname "${BASH_SOURCE[0]}")/vless/manage.py"
+        [[ -f "$module" ]] || { echo "Для VLESS запустите install.sh из локальной копии alpha" >&2; exit 2; }
+        exec python3 "$module" "${action:-install}" "$@"
+        ;;
+esac
+
 REPO_URL="https://github.com/blindtechnique/az-awg2"
 # ветка beta: слой AmneziaWG 3.1, awg-doctor, самотест, шифрование бэкапа.
 # Переключиться на стабильную: AWG_REPO_BRANCH=main bash install.sh

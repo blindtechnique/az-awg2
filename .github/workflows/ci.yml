@@ -5,7 +5,7 @@ name: CI
 # разбирают настоящие файлы репозитория.
 on:
   push:
-    branches: [main, beta]
+    branches: [main, beta, alpha]
   pull_request:
   workflow_dispatch:
 
