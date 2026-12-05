@@ -71,9 +71,17 @@ def stock(prefix, op):
     run("iptables", "-t", "nat", op, "POSTROUTING", "-o", "outside", "-s", prefix + ".28.0.0/15", "-j", "MASQUERADE")
 
 
-def exercise(prefix, fake):
+def exercise(prefix, fake, backend):
     client = pair("postawg", "az-awg-test", prefix + ".29.9.1", prefix + ".29.9.2")
-    run("nft", "-f", "-", data=f"""
+    nat = ["iptables", "-t", "nat"]
+    jump = ["PREROUTING", "-s", prefix + ".28.0.0/15", "-d", fake + ".0.0/15", "-j", "ANTIZAPRET-MAPPING"]
+    if backend == "iptables-chain":
+        run(*nat, "-N", "ANTIZAPRET-MAPPING")
+        run(*nat, "-A", *jump)
+        run(*nat, "-A", "ANTIZAPRET-MAPPING", "-d", fake + ".0.7", "-j", "DNAT",
+            "--to-destination", "93.184.216.34")
+    else:
+        run("nft", "-f", "-", data=f"""
 table ip antizapret {{
  map mapping {{ type ipv4_addr : ipv4_addr; elements = {{ {fake}.0.7 : 93.184.216.34 }}; }}
  chain mapping_hook {{
@@ -86,7 +94,9 @@ table ip antizapret {{
     net.IPS = Path("/tmp/ips")
     net.IPS.write_text(", " + fake + ".0.0/15")
     c = {"port": 8443}
-    net.discover(c, fresh=True)
+    report = {}
+    net.discover(c, fresh=True, report=report)
+    assert report["backend"] == backend and report["warp"]["policies"] == []
     ns = ["ip", "netns", "exec", net.NS]
 
     def fetch(vless):
@@ -103,9 +113,14 @@ table ip antizapret {{
             list(pool.map(fetch, [False, True] * 12))
     net.down()
     fetch(False)
-    print(prefix, fake, "forwarding before/during/after, concurrent flows and isolated ingress OK")
+    print(backend, prefix, fake, "forwarding before/during/after, concurrent flows and isolated ingress OK")
     run("ip", "netns", "del", "postawg")
-    run("nft", "delete", "table", "ip", "antizapret")
+    if backend == "iptables-chain":
+        run(*nat, "-D", *jump)
+        run(*nat, "-F", "ANTIZAPRET-MAPPING")
+        run(*nat, "-X", "ANTIZAPRET-MAPPING")
+    else:
+        run("nft", "delete", "table", "ip", "antizapret")
     stock(prefix, "-D")
 
 
@@ -117,4 +132,5 @@ if __name__ == "__main__":
     wan = pair("wan", "outside", "93.184.216.1", "93.184.216.34")
     with listener(wan, "8080"):
         for case in [("10", "10.30"), ("172", "172.30"), ("172", "198.18")]:
-            exercise(*case)
+            for backend in ("nft-map", "iptables-chain"):
+                exercise(*case, backend)

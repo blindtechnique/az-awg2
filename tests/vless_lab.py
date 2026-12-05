@@ -112,11 +112,23 @@ table ip antizapret {
     before = run("nft", "list", "table", "ip", "antizapret")
     n.IPS = tmp / "ips"
     n.IPS.write_text(", 198.18.0.0/15, 93.184.216.34/32")
-    c = m.initial(argparse.Namespace(host="127.0.0.1", sni="lab.test", port=18443, base=""), m.XR)
+    c = m.initial(argparse.Namespace(host="127.0.0.1", sni="lab.test", port=443, base=""), m.XR)
+    # An existing TCP service (such as x-ui) must keep its listener. UDP 443
+    # can stay bound throughout the real Reality test.
+    udp443 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp443.bind(("0.0.0.0", 443))
+    with socket.create_server(("0.0.0.0", 443)) as occupied:
+        try:
+            n.discover(c, fresh=True, check_port=True)
+        except ValueError as exc:
+            assert "TCP 443" in str(exc), exc
+        else:
+            raise AssertionError("Occupied TCP 443 accepted")
+        assert occupied.getsockname()[1] == 443
     nets = n.discover(c, fresh=True, check_port=True)
     run("nft", "-f", "-", data="""
 table ip conflict {
- set taken { type inet_service; elements = {18443}; }
+ set taken { type inet_service; elements = {443}; }
  chain pre {
   type nat hook prerouting priority dstnat; policy accept;
   tcp dport @taken redirect to :50443
@@ -194,7 +206,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
 """)
     start("dnsmasq", "-k", "--no-resolv", "--no-hosts", "--bind-interfaces", "--user=root",
           "--server=/slow.test/127.0.0.1#15353", "--listen-address=127.1.1.1", "--address=/localhost/127.0.0.1",
-          "--address=/blocked.test/" + fake, "--address=/direct.test/93.184.216.35")
+          "--address=/warp.test/198.18.0.10", "--address=/blocked.test/" + fake, "--address=/direct.test/93.184.216.35")
     sessions = [awg_session(os.environ["AWG_PEER"], v) for v in (True, False)] if os.getenv("AWG_PEER") else []
     for exchange in sessions:
         exchange()
@@ -205,7 +217,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     tmp.chmod(0o755)
     start(*ns, "setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups",
           "xray", "run", "-c", str(tmp / "srv.json"))
-    start("systemd-socket-activate", "-l", "127.0.0.1:18443", "/usr/lib/systemd/systemd-socket-proxyd",
+    start("systemd-socket-activate", "-l", "127.0.0.1:443", "/usr/lib/systemd/systemd-socket-proxyd",
           p.addr(c, "transit") + ":14443")
     time.sleep(.6)
     for mode in p.MODES:
@@ -262,7 +274,13 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     assert not any(n.present())
     print("Stats, cleanup and existing interface OK")
     from vless_lifecycle import exercise
-    exercise(tmp, n.IPS)
+    exercise(tmp, n.IPS, sessions)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.sendto(b"still-bound", ("127.0.0.1", 443))
+        udp443.settimeout(1)
+        assert udp443.recv(64) == b"still-bound"
+    udp443.close()
+    print("TCP 443 conflict rejected, UDP 443 remained available", flush=True)
     for exchange in sessions:
         exchange()
     assert before == run("nft", "list", "table", "ip", "antizapret")

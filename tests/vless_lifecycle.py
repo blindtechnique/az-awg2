@@ -58,7 +58,7 @@ esac
 """
 
 
-def exercise(tmp, ips):
+def exercise(tmp, ips, sessions):
     import network as n
     if not Path("/.dockerenv").exists() or os.getenv("AZ_DISPOSABLE_LAB") != "1":
         raise RuntimeError("Only in vless_lab")
@@ -86,15 +86,15 @@ def exercise(tmp, ips):
         result = subprocess.run(cmd, capture_output=True)
         assert result.returncode != 0, cmd[:2]
 
-    def login(profile, allowed):
+    def login(profile, allowed, target=None, expected_source=None):
         cfg = json.loads(json.dumps(profile))
         settings = json.loads(run(ctl, "settings"))
         import ipaddress
         backend = str(ipaddress.ip_network(settings["transit"])[2])
         cfg["outbounds"][0]["settings"]["vnext"][0].update(address=backend, port=14443)
         mode = "az" if "routing" in cfg else "vpn"
-        target = "blocked.test" if mode == "az" else "93.184.216.34"
-        expected_source = str(ipaddress.ip_network(settings[mode])[2])
+        target = target or ("blocked.test" if mode == "az" else "93.184.216.34")
+        expected_source = expected_source or str(ipaddress.ip_network(settings[mode])[2])
         cfg["inbounds"][0]["port"] = 10811
         path = tmp / "temporary-client.json"
         path.write_text(json.dumps(cfg))
@@ -125,9 +125,19 @@ def exercise(tmp, ips):
             finally:
                 proc.terminate()
 
-    run(*install, *opts, "--plan")
-    assert not Path(ctl).exists()
-    run(*install, *opts, *args)
+    import vless_warp
+    with vless_warp.legacy_mapping(run):
+        plan = json.loads(run(*install, *opts, "--plan"))
+        assert plan["backend"] == "iptables-chain" and not Path(ctl).exists()
+        run(*install, *opts, *args)
+        assert json.loads(run(ctl, "doctor"))["backend"] == "iptables-chain"
+        # The earlier Reality listener still owns TCP 443. A failed move
+        # must leave this installation serving on the original port.
+        fails(ctl, "settings", "--port", "443")
+        assert json.loads(run(ctl, "doctor"))["port"] == plan["port"]
+    run(ctl, "sync")
+    assert json.loads(run(ctl, "doctor"))["backend"] == "nft-map"
+    print("Installed with empty iptables chains, rejected busy TCP 443, migrated to nft map", flush=True)
     run("systemd-analyze", "verify", *map(str, Path("/etc/systemd/system").glob("az-vless-*")))
     run(ctl, "add", "alice", "--days", "1")
     run(ctl, "doctor", "--domain", "blocked.test", "--probe-port", "8080")
@@ -191,6 +201,8 @@ def exercise(tmp, ips):
     login(first["az"], True)
     login(first["vpn"], True)
     print("Recovered after upstream mapping reload", flush=True)
+
+    vless_warp.exercise(run, fails, ctl, login, first, sessions)
 
     # Interrupt the real writer exactly after publication and before activation.
     run(ctl, "add", "control")

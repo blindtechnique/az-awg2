@@ -11,6 +11,7 @@ import fcntl
 from contextlib import contextmanager
 import tempfile
 import ports
+import upstream
 
 from profiles import addr, require, routes
 
@@ -46,14 +47,6 @@ def run(*args, data=None):
     return p.stdout
 
 
-def mapping(text):
-    pairs = re.findall(r"ip saddr ([\d.]+)/15 ip daddr ([\d.]+/15) dnat (?:ip )?to ip daddr map @mapping", text)
-    require(len(pairs) == 1 and pairs[0][0] in ("10.28.0.0", "172.28.0.0"),
-            "Нужен штатный nft mapping_hook AntiZapret. Сеть не изменена")
-    src, fake = pairs[0]
-    return src.split(".")[0], str(ip.IPv4Network(fake))
-
-
 def allocate(prefix, used, mode):
     second = 29 if mode == "az" else 28
     for i in range(240, 15, -1):
@@ -75,8 +68,12 @@ def redirected(text, port):
     return False
 
 
-def discover(c, fresh=False, check_port=False):
-    prefix, fake = mapping(run("nft", "list", "chain", "ip", "antizapret", "mapping_hook"))
+def discover(c, fresh=False, check_port=False, report=None):
+    # Inspect the same snapshot for mapping and NAT collisions. Dynamic entries
+    # are owned by AntiZapret and never become part of our configuration.
+    items = json.loads(run("nft", "-j", "-n", "--terse", "list", "ruleset"))["nftables"]
+    iptables = run("iptables-save", "-t", "nat")
+    backend, prefix, fake, verified = upstream.detect(items, iptables)
     nets = routes(IPS.read_text(), fake)
     require(Path("/proc/sys/net/ipv4/ip_forward").read_text().strip() == "1", "Выключен IPv4 forwarding")
     used = []
@@ -107,7 +104,6 @@ def discover(c, fresh=False, check_port=False):
             not any(transit.overlaps(s) for s in occupied), "Занята транзитная сеть VLESS")
     require(c["fake"] == fake, "Изменился Fake IP. Нужна перенастройка VLESS")
     port = c["port"]
-    iptables = run("iptables-save", "-t", "nat")
     for proto in ("udp", "tcp"):
         require(any(line.startswith("-A PREROUTING ") and f"-s {prefix}.29.0.0/16 " in line
                     and f"-p {proto} " in line and "--dport 53 " in line
@@ -115,9 +111,11 @@ def discover(c, fresh=False, check_port=False):
                 "Не найден штатный DNS DNAT AntiZapret для " + proto)
     # Omit potentially large dynamic Fake IP maps during the periodic check.
     require(not redirected(iptables, port), f"TCP {port} занят перенаправлением NAT")
-    ports.check(run, port)
+    ports.check(run, port, items, verified)
     if check_port:
         require(not run("ss", "-H", "-ltn", "sport", "=", f":{port}").strip(), f"TCP {port} занят")
+    if report is not None:
+        report.update(backend=backend, warp=upstream.warp(run, c, items, iptables))
     return nets
 
 

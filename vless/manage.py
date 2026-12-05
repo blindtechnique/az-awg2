@@ -16,6 +16,7 @@ import tempfile
 import time
 
 import network as net
+import upstream
 import profiles as p
 import units
 
@@ -28,7 +29,7 @@ CTL = Path(units.CTL)
 UNIT = Path("/etc/systemd/system")
 XR = CURRENT / "xray"
 SRC = Path(__file__).resolve().parent
-FILES = ("manage.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py")
+FILES = ("manage.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py", "upstream.py")
 CORE = "az-vless.service"
 NETWORK = "az-vless-net.service"
 ENTRY = "az-vless-entry.socket"
@@ -443,6 +444,8 @@ def parser():
     a.add_argument("admin", type=int)
     a = sub.add_parser("doctor")
     a.add_argument("--domain", default="")
+    a.add_argument("--require-warp-route", choices=p.MODES,
+                   help="Проверить выбор таблицы и NAT для заданной политики. Фактический внешний IP проверяется отдельно")
     a.add_argument("--probe-port", type=int, default=443)
     for cmd in ("list", "stats", "sync", "remove", "net-up", "net-down", "net-check"):
         sub.add_parser(cmd)
@@ -464,9 +467,11 @@ def main(a):
             p.hostname(a.host)
             p.hostname(a.sni)
             p.require(1 <= a.port <= 65535, "Некорректный TCP-порт")
-        net.discover(c, fresh=not a.restore, check_port=True)
+        report = {}
+        net.discover(c, fresh=not a.restore, check_port=True, report=report if a.plan else None)
         if a.plan:
-            print(json.dumps({k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")}))
+            report.update({k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})
+            print(json.dumps(report))
             return
         p.require(a.xray and a.sha256, "Укажите --xray и --sha256")
         release = stage(a.xray, a.sha256)
@@ -517,13 +522,15 @@ def main(a):
             return
         apply(restored)
     elif cmd == "doctor":
-        nets = net.discover(c)
+        report = {}
+        nets = net.discover(c, report=report)
         p.require(applied(c), "Не подтверждено поколение Xray")
         ready()
         checks = path_check(c, a.domain, a.probe_port)
+        upstream.check_routes(net.run, c, net.DEV, report["warp"], a.require_warp_route)
         for path, data in build(c, nets, XR).items():
             p.require(path.read_bytes() == data, "Устарел " + path.name)
-        print(json.dumps(dict(checks, **{k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})))
+        print(json.dumps(dict(checks, **report, **{k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})))
     elif cmd == "list":
         print(json.dumps({n: u["expires"] for n, u in c["users"].items() if p.active(u)}))
     elif cmd == "stats":

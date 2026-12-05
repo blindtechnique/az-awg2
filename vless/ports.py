@@ -2,6 +2,8 @@
 import json
 import re
 
+import upstream
+
 
 def contains(value, port, lookup):
     if isinstance(value, int):
@@ -23,24 +25,7 @@ def contains(value, port, lookup):
     raise ValueError("Не удалось разобрать условие порта nft")
 
 
-def upstream_mapping(rule):
-    if (rule["family"], rule["table"], rule["chain"]) != ("ip", "antizapret", "mapping_hook"):
-        return False
-    # Only exempt the source-restricted address map verified by discover().
-    dst = {"payload": {"protocol": "ip", "field": "daddr"}}
-    translation = {"dnat": {"addr": {"map": {"key": dst, "data": "@mapping"}}}}
-    expr = rule["expr"]
-    if len(expr) != 3 or expr[-1] != translation:
-        return False
-    src, target = (e.get("match", {}) for e in expr[:2])
-    return (src.get("left") == {"payload": {"protocol": "ip", "field": "saddr"}}
-            and src.get("op") == target.get("op") == "=="
-            and src.get("right") in [{"prefix": {"addr": a, "len": 15}} for a in ("10.28.0.0", "172.28.0.0")]
-            and target.get("left") == dst)
-
-
-def check(run, port):
-    items = json.loads(run("nft", "-j", "-n", "--terse", "list", "ruleset"))["nftables"]
+def check(run, port, items, verified):
     # Non-prerouting base chains cannot receive jumps. Keep checking ordinary
     # chains conservatively, including those reached through verdict maps.
     unrelated = {(c["family"], c["table"], c["name"]) for item in items
@@ -50,9 +35,10 @@ def check(run, port):
         if not rule or rule["family"] not in ("ip", "inet"):
             continue
         expr = rule["expr"]
-        if not any(k in e for e in expr for k in ("redirect", "dnat", "vmap")):
+        if not any(any(k in e for k in ("redirect", "dnat", "vmap"))
+                   or e.get("xt", {}).get("name") in ("DNAT", "REDIRECT") for e in expr):
             continue
-        if (rule["family"], rule["table"], rule["chain"]) in unrelated or upstream_mapping(rule):
+        if (rule["family"], rule["table"], rule["chain"]) in unrelated or upstream.rule_id(rule) in verified:
             continue
         where = f'{rule["table"]}/{rule["chain"]}'
 

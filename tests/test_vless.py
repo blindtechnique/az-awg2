@@ -28,6 +28,7 @@ import manage as m
 import network as n
 import profiles as p
 import units
+import upstream
 
 
 def fixture():
@@ -48,12 +49,63 @@ class Profiles(unittest.TestCase):
 
     def test_alt(self):
         c = self.c
-        for src, fake in (("10", "10.30"), ("172", "172.30"), ("172", "198.18")):
-            text = f"ip saddr {src}.28.0.0/15 ip daddr {fake}.0.0/15 dnat to ip daddr map @mapping"
-            self.assertEqual(n.mapping(text), (src, fake+".0.0/15"))
         self.assertEqual(n.allocate("172", [ipaddress.ip_network(c["az"])], "az"), "172.29.239.0/24")
+
+    def test_dynamic_mapping_validation(self):
+        def match(field, value):
+            return {"match": {"left": upstream.field(field), "op": "==", "right": value}}
+
+        chain = upstream.CHAIN
+        base = dict(family="ip", table="nat")
+        entry = dict(base, chain="PREROUTING", handle=1, expr=[
+            match("saddr", {"prefix": {"addr": "10.28.0.0", "len": 15}}),
+            match("daddr", {"prefix": {"addr": "10.30.0.0", "len": 15}}),
+            {"counter": {}}, {"jump": {"target": chain}}])
+        row = dict(base, chain=chain, handle=2, expr=[
+            match("daddr", "10.30.0.7"), {"counter": {}}, {"xt": {"type": "target", "name": "DNAT"}}])
+        items = [{"chain": dict(base, name="PREROUTING", type="nat", hook="prerouting", prio=-100)},
+                 {"chain": dict(base, name=chain)}, {"rule": entry}]
+        nat = (":ANTIZAPRET-MAPPING - [0:0]\n"
+               "-A PREROUTING -s 10.28.0.0/15 -d 10.30.0.0/15 -j ANTIZAPRET-MAPPING\n")
+        self.assertEqual(upstream.detect(items, nat)[:3], ("iptables-chain", "10", "10.30.0.0/15"))
+        items.append({"rule": row})
+        nat += "-A ANTIZAPRET-MAPPING -d 10.30.0.7/32 -j DNAT --to-destination 93.184.216.34"
+        for action in ({"xt": {"type": "target", "name": "DNAT"}}, {"dnat": {"addr": "93.184.216.34"}}):
+            row["expr"][-1] = action
+            verified = upstream.detect(items, nat)[3]
+            n.ports.check(None, 443, items, verified)
+            with self.assertRaises(ValueError):
+                upstream.detect(items, nat + ":443")
+            with self.assertRaises(ValueError):
+                upstream.detect(items + [{"rule": entry}], nat)
+            with self.assertRaises(ValueError):
+                upstream.detect(items, nat.replace("10.30.0.7", "10.32.0.7"))
+        row["expr"][-1]["dnat"]["port"] = 443
         with self.assertRaises(ValueError):
-            n.mapping("unknown / old backend")
+            upstream.detect(items, nat)
+        with self.assertRaises(ValueError):
+            upstream.detect([], "")
+
+    def test_warp_snat(self):
+        nat = "-A POSTROUTING -m mark --mark 0x4/0x6 -o warp-vpn -j MASQUERADE"
+        self.assertTrue(upstream.snat_present(nat, "warp-vpn", "10.28.240.2", "0x4"))
+        self.assertFalse(upstream.snat_present(nat, "warp-vpn", "10.28.240.2", "0x2"))
+        self.assertFalse(upstream.snat_present(nat, "outside", "10.28.240.2", "0x4"))
+        self.assertFalse(upstream.snat_present(nat + " -p udp", "warp-vpn", "10.28.240.2", "0x4"))
+
+    def test_wrong_warp_route_is_visible(self):
+        report = {"policies": [dict(mode="az", table="13335", mark="0x2",
+                                   default_devices=["warp-antizapret"], snat_devices=["warp-antizapret"])]}
+
+        def lookup(*args):
+            self.assertIn("172.29.240.2", args)
+            self.assertIn("0x2", args)
+            return json.dumps([{"dev": "eth0"}])
+
+        upstream.check_routes(lookup, self.c, n.DEV, report)
+        self.assertFalse(report["policies"][0]["route_and_nat"])
+        with self.assertRaises(ValueError):
+            upstream.check_routes(lookup, self.c, n.DEV, report, "az")
 
     def test_ports(self):
         for rule in ("-A PREROUTING -p tcp --dport 443 -j DNAT --to :50443",
@@ -64,7 +116,7 @@ class Profiles(unittest.TestCase):
         self.assertIn("38443", units.units(self.c)[m.ENTRY])
 
     def test_nat_scope_and_sets(self):
-        rule = dict(family="ip", table="antizapret", chain="mapping_hook", expr=[
+        rule = dict(family="ip", table="antizapret", chain="mapping_hook", handle=12, expr=[
             {"match": {"left": {"payload": {"protocol": "tcp", "field": "dport"}},
                        "op": "in", "right": "@incoming"}},
             {"redirect": {"port": 9443}}])
@@ -75,15 +127,16 @@ class Profiles(unittest.TestCase):
                 {"set": {"name": "incoming", "elem": [80, {"range": [8440, 8444]}]}}]
             return json.dumps({"nftables": rows})
 
+        items = [{"chain": chain}, {"rule": rule}]
         with self.assertRaises(ValueError):
-            n.ports.check(nft, 8443)
-        n.ports.check(nft, 8445)
+            n.ports.check(nft, 8443, items, set())
+        n.ports.check(nft, 8445, items, set())
         chain["hook"] = "output"
-        n.ports.check(nft, 8443)
+        n.ports.check(nft, 8443, items, set())
         chain["hook"] = "prerouting"
         rule["expr"].pop(0)
         with self.assertRaises(ValueError):
-            n.ports.check(nft, 8443)
+            n.ports.check(nft, 8443, items, set())
 
     def test_separation(self):
         c, u = self.c, self.u
