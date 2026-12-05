@@ -32,10 +32,13 @@ class Restore(unittest.TestCase):
         self.lock = self.r / "lock"
         self.env = dict(os.environ, PATH=str(self.r) + ":" + os.environ["PATH"],
                         AWG_LOCK=str(self.lock), LOG=str(self.log), ETC=str(self.e))
-        for d in (self.d, self.e, self.az, self.knot):
+        for d in (self.d, self.e, self.az, self.knot, self.r / "obfuscation"):
             d.mkdir()
-        for name in ("awg_archive.py", "awg_state.py", "awg-backup.sh", CLI):
+        for name in ("awg_archive.py", "awg_rollback.py", "awg_state.py", "awg-backup.sh", CLI):
             text = (BIN / name).read_text()
+            if name == "awg_rollback.py":
+                text = text.replace("/usr/local/bin", str(self.r / "usr/local/bin"))
+                text = text.replace("/etc/systemd/system", str(self.r / "etc/systemd/system"))
             for old, new in [("/etc/amnezia/amneziawg", self.e), (DEST, self.d),
                              ("/root/antizapret", self.az), ("/etc/knot-resolver", self.knot),
                              ("/etc/openvpn/easyrsa3", self.r / "pki"),
