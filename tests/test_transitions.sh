@@ -18,6 +18,7 @@ ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 cd "$ROOT" || exit 1
 
 WORK="$(mktemp -d)"
+export AWG_LOCK="$WORK/clients.lock"
 trap 'rm -rf "$WORK"' EXIT
 
 # Model a successful AWG2 service load. Runtime failures and divergence have

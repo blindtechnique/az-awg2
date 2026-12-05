@@ -57,6 +57,7 @@ bad() { printf '  ✘ %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "$2"; fail=
 head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
 W="$(mktemp -d)"
+export AWG_LOCK="$W/clients.lock"
 mkdir -p "$W/etc-orig"
 mount --rbind /etc "$W/etc-orig" 2>/dev/null || { echo "  · не подложить /etc"; exit 0; }
 for d in /etc /root /opt /usr/local; do

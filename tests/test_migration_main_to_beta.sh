@@ -24,6 +24,7 @@ if ! git rev-parse --verify --quiet "$BASE_REF^{commit}" >/dev/null; then
 fi
 
 WORK="$(mktemp -d)"
+export AWG_LOCK="$WORK/clients.lock"
 trap 'rm -rf "$WORK"' EXIT
 
 # Both reference and candidate see the same successful synthetic AWG2 load.
