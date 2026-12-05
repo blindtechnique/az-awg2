@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -107,6 +109,27 @@ class Profiles(unittest.TestCase):
         with patch.object(bot, "vl_call", new_callable=AsyncMock) as call:
             asyncio.run(bot.vl_menu(SimpleNamespace(message=msg), None, "send:alice"))
             call.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("qrencode") and shutil.which("zbarimg"), "QR tools unavailable")
+    def test_bot_export_roundtrip(self):
+        with patch.object(n, "discover", return_value=[self.c["fake"]]):
+            data = m.export(self.c, "alice")
+        seen = {}
+
+        async def document(path, **kwargs):
+            self.assertTrue(kwargs["protect_content"])
+            seen[path.name] = json.loads(path.read_text())
+
+        async def photo(path, **kwargs):
+            self.assertTrue(kwargs["protect_content"])
+            seen[path.name] = subprocess.check_output(
+                ["zbarimg", "-q", "--raw", path], stderr=subprocess.DEVNULL, text=True).strip()
+
+        msg = SimpleNamespace(answer=AsyncMock(), answer_document=document, answer_photo=photo)
+        with patch.object(bot, "vl_call", AsyncMock(return_value=data)), patch.object(bot, "FSInputFile", Path):
+            asyncio.run(bot.vl_send(msg, "alice"))
+        self.assertEqual(seen, {"az-alice.json": data["az"], "vpn-alice.json": data["vpn"],
+                                "link.png": data["link"], "subscription.png": data["subscription"]})
 
     def test_bot_hidden_when_disabled(self):
         with patch.object(bot, "kb", side_effect=lambda rows: rows), patch.object(bot, "layers_available", return_value=(True, False)):
