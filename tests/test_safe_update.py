@@ -1,6 +1,8 @@
 """Exercise the update gate with real signed archives and isolated service stubs."""
+import fcntl
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,14 +22,26 @@ class Update(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.calls = []
+        self.ctl = []
+        self.enabled = set()
+        self.running = {"unit", "awg-bot"}
+        self.local = self.root / "bin"
+        self.local.mkdir()
+        self.system = self.root / "units"
+        self.system.mkdir()
+        if su.rollback.AZ:
+            az = patch.object(ar, "AZ", self.root / "az")
+            az.start()
+            self.addCleanup(az.stop)
         self.fault = ""
         for mock in (patch.multiple(su, ETC=self.root / "etc", DEST=self.root / "opt",
-                                    UNIT=self.root / "unit", LOCK=self.root / "lock",
-                                    active=lambda name: True, run=self.command),
+                                    UNIT=self.system / "awg-bot.service", LOCK=self.root / "lock",
+                                    active=self.running.__contains__, run=self.command),
+                     patch.multiple(su.rollback, LOCAL=self.local, SYSTEM=self.system, enabled=self.enabled.__contains__),
                      patch.multiple(ar, snapshot_extra=lambda folder: None,
                                     validate=lambda *args: {"wg": ("unit", 123, "vpn", "2")},
                                     verify_live=lambda *args: self.calls.append("live")),
-                     patch.dict(os.environ, AWG_REPO_BRANCH="beta", BACKUP_PASS="",
+                     patch.dict(os.environ, AWG_REPO_BRANCH="beta", BACKUP_PASS="", AWG_LOCK=str(self.root / "lock"),
                                 AWG_BACKUP_DIR=str(self.root)), patch.object(os, "geteuid", return_value=0)):
             mock.start()
             self.addCleanup(mock.stop)
@@ -35,9 +49,26 @@ class Update(unittest.TestCase):
         (su.ETC / "services.env").write_text("PORT=123\n")
         (su.DEST / "clients").mkdir(parents=True)
         (su.DEST / "clients/old.conf").write_text("original")
+        (su.DEST / "awg-doctor.sh").write_text("old doctor")
+        (su.DEST / "awg-doctor.sh").chmod(0o751)
+        (su.DEST / (su.PREFIX + "rev")).write_text("old revision")
+        (self.local / "awg-client").symlink_to("previous")
         su.UNIT.write_text("Environment=AWG_BOT_TOKEN=fake\nEnvironment=AWG_BOT_ADMINS=11,22\n")
 
     def command(self, *args, **kwargs):
+        if args[0] == "systemctl":
+            self.ctl.append(args[1:])
+            if args[1] == "restart" and self.fault == "restart":
+                raise subprocess.CalledProcessError(1, args)
+            if args[1] in ("restart", "start"):
+                self.running.add(args[2])
+            if args[1] == "enable":
+                self.enabled.add(args[2])
+            if args[1] == "disable":
+                self.enabled.discard(args[2])
+            if args[1] == "stop":
+                self.running.discard(args[2])
+            return
         if args[0] == "git":
             value = "beta" if "branch" in args else "a" * (12 if "--short=12" in args else 40)
             return subprocess.CompletedProcess(args, 0, value)
@@ -48,6 +79,8 @@ class Update(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, args)
             stage = self.root / "snapshot"
             ar.snapshot(stage, su.ETC, su.DEST)
+            self.assertIn("--for-update", args)
+            su.rollback.capture(stage / ar.STATE, su.DEST)
             ar.include_legacy_bot(stage / ar.STATE, su.UNIT)
             key = su.DEST / ".backup-signing-key"
             ar.seal(stage, key)
@@ -56,6 +89,21 @@ class Update(unittest.TestCase):
                 key.write_bytes(os.urandom(32))
         elif args[2] == "--update":
             self.calls.append("update")
+            with su.LOCK.open("a") as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (su.DEST / "awg-doctor.sh").write_text("new doctor")
+            (su.DEST / "awg-doctor.sh").chmod(0o755)
+            (self.local / "awg-client").unlink()
+            (self.local / "awg-client").symlink_to("new")
+            (self.local / "amneziawg-go").write_text("new binary")
+            if self.fault == "settings":
+                self.running.add("awg-expire.timer")
+                self.enabled.add("awg-expire.timer")
+                (su.ETC / "services.env").write_text("PORT=999")
+                (su.DEST / "expiry.tsv").unlink()
+                with sqlite3.connect(su.DEST / "stats.db") as db:
+                    db.execute("DELETE FROM traffic")
             if self.fault == "update":
                 raise subprocess.CalledProcessError(1, args)
             for name, value in (("branch", "beta"), ("rev", "a" * 12)):
@@ -65,10 +113,15 @@ class Update(unittest.TestCase):
             su.UNIT.write_text("EnvironmentFile=bot.env\n")
             admins = "11" if self.fault == "admins" else "11,22"
             (su.DEST / "bot.env").write_text(f"AWG_BOT_TOKEN=fake\nAWG_BOT_ADMINS={admins}\n")
+        elif args[1] == su.BIN / "awg-doctor.sh":
+            self.calls.append("recheck")
+            self.assertEqual(args[2:], ("--deep", "--strict"))
+            if self.fault == "recheck":
+                raise subprocess.CalledProcessError(1, args)
         else:
             self.assertEqual(args[1:], (su.DEST / "awg-doctor.sh", "--deep", "--strict"))
             self.calls.append("doctor")
-            if self.fault == "doctor":
+            if self.fault in ("doctor", "recheck", "restart"):
                 raise subprocess.CalledProcessError(1, args)
             if self.fault == "client":
                 (su.DEST / "clients/old.conf").write_text("modified")
@@ -82,11 +135,57 @@ class Update(unittest.TestCase):
 
     def fails(self, fault, calls):
         self.fault = fault
-        with self.assertRaises((RuntimeError, ValueError, subprocess.CalledProcessError)):
-            su.main(ROOT)
+        if fault in ("backup", "signature"):
+            with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                su.main(ROOT)
+            self.assertFalse(self.ctl)
+        else:
+            with self.assertRaises(su.UpdateFailure) as result:
+                su.main(ROOT)
+            self.assertEqual(result.exception.code, 3 if fault in ("restart", "recheck") else 2)
+            if fault != "restart":
+                calls.append("recheck")
+                if fault != "recheck":
+                    calls.append("live")
+            self.assertIn(("restart", "unit"), self.ctl)
+            self.assertEqual((su.DEST / "awg-doctor.sh").read_text(), "old doctor")
+            self.assertEqual((su.DEST / "awg-doctor.sh").stat().st_mode & 0o777, 0o751)
+            self.assertEqual((su.DEST / (su.PREFIX + "rev")).read_text(), "old revision")
+            self.assertEqual(os.readlink(self.local / "awg-client"), "previous")
+            self.assertFalse((self.local / "amneziawg-go").exists())
+            self.assertEqual((su.DEST / "clients/old.conf").read_text(), "original")
+            self.assertIn("Environment=AWG_BOT_ADMINS=11,22", su.UNIT.read_text())
+            self.assertFalse((su.DEST / "bot.env").exists())
         self.assertEqual(self.calls, calls)
         if fault != "backup":
-            self.assertTrue(list(self.root.glob("*/backup.tar.gz")))
+            self.assertTrue(list(self.root.glob("*/backup.tar.gz*")))
+
+    def test_settings_stats_expiry_and_timers(self):
+        self.running.add("awg-stats.timer")
+        self.enabled.add("awg-stats.timer")
+        with sqlite3.connect(su.DEST / "stats.db") as db:
+            db.execute("CREATE TABLE traffic (bytes INTEGER)")
+            db.execute("INSERT INTO traffic VALUES (123)")
+        (su.DEST / "expiry.tsv").write_text("phone\tvpn\t2000000000\n")
+        self.fails("settings", ["backup", "update"])
+        self.assertEqual((su.ETC / "services.env").read_text(), "PORT=123\n")
+        self.assertEqual((su.DEST / "expiry.tsv").read_text(), "phone\tvpn\t2000000000\n")
+        with sqlite3.connect(su.DEST / "stats.db") as db:
+            self.assertEqual(db.execute("SELECT bytes FROM traffic").fetchone(), (123,))
+        self.assertEqual(self.enabled, {"awg-stats.timer"})
+        self.assertIn("awg-stats.timer", self.running)
+        self.assertNotIn("awg-expire.timer", self.running)
+
+    def test_failed_restart(self):
+        self.fails("restart", ["backup", "update", "doctor"])
+
+    def test_failed_recheck_does_not_loop(self):
+        self.fails("recheck", ["backup", "update", "doctor"])
+
+    def test_preserve_stopped_bot(self):
+        self.running.discard("awg-bot")
+        self.fails("doctor", ["backup", "update", "doctor"])
+        self.assertNotIn(("start", "awg-bot"), self.ctl)
 
     def test_without_bot(self):
         su.UNIT.unlink()

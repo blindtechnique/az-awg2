@@ -675,7 +675,9 @@ def main():
         if args.plan:
             operation(args)
         else:
-            with LOCK.open("a") as lock:
+            # safe-update holds the public lock throughout backup and recovery.
+            lock_path = Path(os.environ.get("AWG_LOCK", LOCK)) if args.refresh_bot else LOCK
+            with lock_path.open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if args.refresh_bot:
                     edits = bot_upgrade.prepare(DEST, UNITS, sys.stdin.isatty() and not args.defaults, branch_name())

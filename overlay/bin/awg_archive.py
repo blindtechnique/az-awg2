@@ -681,6 +681,7 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     backup = sub.add_parser("backup")
     backup.add_argument("file", type=Path, nargs="?")
+    backup.add_argument("--for-update", action="store_true", help=argparse.SUPPRESS)
     backup.add_argument("--include-legacy-bot", action="store_true")
     backup.add_argument("--encrypt", action="store_true")
     backup.add_argument("--telegram", action="store_true")
@@ -708,6 +709,10 @@ def main():
             require(not (args.etc / ".restore-in-progress").exists(),
                     "Сначала завершите прерванное восстановление")
             snapshot(folder, args.etc, args.dest)
+            if args.for_update:
+                require(not args.telegram, "Копия для отката доступна только локально")
+                import awg_rollback
+                awg_rollback.capture(folder / STATE, args.dest)
             if args.include_legacy_bot and not args.telegram:
                 include_legacy_bot(folder / STATE, Path("/etc/systemd/system/awg-bot.service"))
             config = folder / "amneziawg"
