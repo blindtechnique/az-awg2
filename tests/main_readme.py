@@ -4,8 +4,10 @@ import re
 import sys
 
 source = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf8")
-if "> **Это ветка `beta`." in source:
-    start = source.index("> **Это ветка `beta`.")
+source = re.sub(r"(?m)^(?:\*\*Локальная alpha\*\*|> В этой локальной ветке VLESS).*\n\n", "", source)
+warning = re.search(r"(?m)^> \*\*(?:Это ветка|Базовая ветка AWG —) `beta`\.", source)
+if warning:
+    start = warning.start()
     source = source[:start] + source[source.index("## Сохранение клиентов", start):]
     start = source.index("## Ветки `main` и `beta`")
     source = source[:start] + source[source.index("## Диагностика", start):]

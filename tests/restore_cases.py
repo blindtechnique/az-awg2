@@ -162,6 +162,7 @@ esac''')
         path.with_name(self.svc + "-alpha.vpn").write_text("vpn://stale")
         self.call("awg-backup.sh", "backup", self.file, fail=True)
         # A rollback snapshot must preserve the old bytes even if the cache is stale.
+        self.call("awg-backup.sh", "backup", self.file, "--for-update")
         import sys
         subprocess.run([sys.executable, self.d / "awg-export.py", "--check-profiles", path.parent.parent],
                        env=self.env, check=True)
