@@ -92,18 +92,36 @@ def exercise(tmp, ips):
         import ipaddress
         backend = str(ipaddress.ip_network(settings["transit"])[2])
         cfg["outbounds"][0]["settings"]["vnext"][0].update(address=backend, port=14443)
-        target = "blocked.test" if "routing" in cfg else "93.184.216.34"
+        mode = "az" if "routing" in cfg else "vpn"
+        target = "blocked.test" if mode == "az" else "93.184.216.34"
+        expected_source = str(ipaddress.ip_network(settings[mode])[2])
         cfg["inbounds"][0]["port"] = 10811
         path = tmp / "temporary-client.json"
         path.write_text(json.dumps(cfg))
-        with subprocess.Popen(["xray", "run", "-c", path], stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL) as proc:
+        with (open(tmp / "client-test.log", "w") as log,
+              subprocess.Popen(["xray", "run", "-c", path], stdout=log, stderr=log) as proc):
             try:
-                time.sleep(.4)
+                # Wait only for the local listener. Never retry a failed request
+                # or warm up the server with a different profile.
+                for _ in range(60):
+                    if proc.poll() is not None:
+                        break
+                    try:
+                        with socket.create_connection(("127.0.0.1", 10811), timeout=.2):
+                            break
+                    except OSError:
+                        time.sleep(.05)
+                else:
+                    raise AssertionError("Local SOCKS listener never started")
                 response = subprocess.run(["curl", "-fsS", "--max-time", "15" if allowed else "3",
                                            "--noproxy", "", "--socks5-hostname", "127.0.0.1:10811",
                                            f"http://{target}:8080/"], capture_output=True)
-                assert proc.poll() is None and (response.returncode == 0) == allowed, response.stderr
+                if proc.poll() is not None or (response.returncode == 0) != allowed:
+                    for log_path in (tmp / "client-test.log", Path("/tmp/vl-xray-log")):
+                        print(log_path.read_text()[-2400:], flush=True)
+                    raise AssertionError(response.stderr)
+                if allowed:
+                    assert response.stdout.decode().strip() == expected_source
             finally:
                 proc.terminate()
 
@@ -171,6 +189,7 @@ def exercise(tmp, ips):
     fails(ctl, "doctor", "--domain", "direct.test", "--probe-port", "8080")
     assert run("nft", "list", "table", "ip", "antizapret") == mapping
     login(first["az"], True)
+    login(first["vpn"], True)
     print("Recovered after upstream mapping reload", flush=True)
 
     # Interrupt the real writer exactly after publication and before activation.
