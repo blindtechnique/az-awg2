@@ -119,6 +119,12 @@ do_backup() {
         "$stage/amneziawg/" 2>/dev/null || true
     if [ -f "$AWG_DIR/obfuscation31.meta" ]; then cp "$AWG_DIR/obfuscation31.meta" "$stage/amneziawg/"; fi
     cp "$AWG_DIR"/*.v3 "$AWG_DIR"/*.env "$stage/amneziawg/" 2>/dev/null || true
+    # services.env includes per-layer Endpoint overrides. Never report a valid backup
+    # when the best-effort wildcard copy above failed to save the service plan.
+    if [ -f "$AWG_DIR/services.env" ] && ! cmp -s "$AWG_DIR/services.env" "$stage/amneziawg/services.env"; then
+        err "Не удалось сохранить services.env с адресами клиентов"
+        return 1
+    fi
     cp "$AZ"/config/*.txt "$stage/config/" 2>/dev/null || true
     cp /etc/knot-resolver/*.lua "$stage/knot/" 2>/dev/null || true
     cp "$AZ"/custom*.sh "$stage/custom/" 2>/dev/null || true

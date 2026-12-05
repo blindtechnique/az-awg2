@@ -74,6 +74,7 @@ mkdir -p "$CL/antizapret" "$CL/vpn"
 # ── стенд: уже установленный сервер в режиме parallel ───────────────────────
 cat > "$AWG/services.env" <<EOS
 MODE=parallel
+AWG_ENDPOINT2=two.example.org
 LAYER2=1
 LAYER3=0
 AZ_IFACE=antizapret-awg
@@ -89,6 +90,9 @@ VPN_SPLIT=0
 MTU=1320
 MTU3=1280
 EOS
+# Локальный шаблон AntiZapret исключает сетевой запрос к ipify.
+mkdir -p /etc/wireguard/templates
+printf 'Endpoint = base.example.org:41234\n' > /etc/wireguard/templates/antizapret-client-am.conf
 # профиль, с которым конфиги были выданы
 printf "AWG_Jc='4'\nAWG_Jmin='8'\nAWG_Jmax='120'\nAWG_S1='80'\nAWG_S2='90'\n" > "$AWG/obfuscation.env"
 for s in antizapret vpn; do
@@ -176,6 +180,8 @@ case "$cl" in
     *"Jc=4"*) bad "клиенты так и остались на старом профиле" "$cl" ;;
     *) ok "все клиенты переведены на профиль сервера: $cl" ;;
 esac
+grep -qx 'AWG_ENDPOINT2=two.example.org' "$AWG/services.env" \
+    && ok "сохранён адрес выдачи 2.0" || bad "потерян адрес выдачи 2.0"
 keys="$(grep -h '^PrivateKey' "$CL"/antizapret/*-am.conf | sort | tr '\n' ' ')"
 case "$keys" in
     *CL1*CL2*CL3*) ok "ключи клиентов при этом не тронуты" ;;

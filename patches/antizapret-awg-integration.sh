@@ -702,9 +702,9 @@ write_services() {
         exit 1
     fi
     mkdir -p "$AWG_DIR"; umask 077
-    local extra31=""
+    local preserved=""
     if [ -f "$SERVICES" ]; then
-        extra31="$(grep -E '^(LAYER31|MTU31|(AZ31|VPN31)_(IFACE|PORT|SUBNET|DNS|SPLIT))=' "$SERVICES" || true)"
+        preserved="$(grep -E '^(AWG_ENDPOINT(2|3|31)|LAYER31|MTU31|(AZ31|VPN31)_(IFACE|PORT|SUBNET|DNS|SPLIT))=' "$SERVICES" || true)"
     fi
     cat > "$SERVICES.new" <<EOF
 # режим интеграции AmneziaWG (читается client-awg.sh и awg-reintegrate.sh)
@@ -735,7 +735,7 @@ VPN3_DNS=$SERVER_DNS
 VPN3_SPLIT=0
 MTU3=$MTU3
 EOF
-    if [ -n "$extra31" ]; then printf '%s\n' "$extra31" >> "$SERVICES.new"; fi
+    if [ -n "$preserved" ]; then printf '%s\n' "$preserved" >> "$SERVICES.new"; fi
     mv -f "$SERVICES.new" "$SERVICES"
 }
 

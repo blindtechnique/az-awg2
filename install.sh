@@ -35,6 +35,10 @@
 #   --reconfigure      переспросить параметры заново (генерирует НОВЫЙ профиль
 #                      обфускации → клиентам нужно переимпортировать конфиги;
 #                      порты при этом НЕ меняются)
+#   --endpoints        выбрать адрес выдачи отдельно для 2.0 и 3.1
+#   --endpoint2 HOST / --endpoint31 HOST с --endpoints или --add31
+#                      домен, IPv4 или auto (адрес из AntiZapret)
+#                      старые файлы меняются только с подтверждением
 #   --add31 [--plan] [--ports31 PORT,PORT] [--preset31 medium] [--defaults]
 #                      добавить 3.1 без перенастройки AWG2, сохранить бота
 #   --migrate          миграция со старых режимов replace/keep на parallel
@@ -94,7 +98,7 @@ if [ ! -f "$SELF_DIR/patches/antizapret-awg-integration.sh" ]; then
 fi
 REPO_DIR="$SELF_DIR"
 for arg in "$@"; do
-    if [ "$arg" = --add31 ]; then
+    if [ "$arg" = --add31 ] || [ "$arg" = --endpoints ]; then
         export AWG_REPO_BRANCH="$REPO_BRANCH"
         exec python3 -B "$REPO_DIR/overlay/bin/parallel31.py" "$@"
     fi
@@ -480,7 +484,7 @@ collect_choices() {
         echo "  Домен для мимикрии I-пакетов: 1) авто (пул доступных из РФ) [реком.]"
         echo "                                2) свой домен"
         read -rp "  Выбор [1]: " dm; case "${dm:-1}" in
-            2) read -rp "    Домен (напр. yandex.ru): " HOST;; *) HOST="";;
+            2) read -rp "    Домен для мимикрии, не адрес подключения (напр. yandex.ru): " HOST;; *) HOST="";;
         esac
         if [ -z "$CLI_PORTS" ]; then
             echo
@@ -752,6 +756,7 @@ awg_layer() {
     [ "$PLAN" = 1 ] && return 0
     setup_stats
     setup_bot
+    if [ -t 0 ]; then configure_endpoints; fi
     echo
     log "✅ Готово. AmneziaWG работает параллельно штатным сервисам AntiZapret."
     log "   Порты AWG закреплены в /etc/amnezia/amneziawg/services.env"
@@ -765,6 +770,10 @@ awg_layer() {
 }
 
 # ── обновление кода без переконфигурации (обфускация, порты и клиенты не меняются)
+configure_endpoints() {
+    AWG_REPO_BRANCH="$REPO_BRANCH" python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --endpoints
+}
+
 update_layer() {
     base_installed || { log "AntiZapret не установлен — нечего обновлять"; exit 1; }
     if [ ! -f /etc/amnezia/amneziawg/services.env ]; then
@@ -783,6 +792,7 @@ update_layer() {
     AWG_REPO_BRANCH="$REPO_BRANCH" bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --update
     setup_stats
     AWG_REPO_BRANCH="$REPO_BRANCH" python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --refresh-bot
+    if [ -t 0 ]; then configure_endpoints; fi
     echo
     log "✅ Обновление завершено. Уже созданные клиенты работают как раньше —"
     log "   переимпортировать конфиги НЕ нужно."
@@ -901,6 +911,7 @@ menu_existing() {
     echo "   4) Обновить и при желании добавить 3.1. Действующие клиенты"
     echo "      сохранят свои настройки  [по умолчанию]"
     echo "   5) Удалить слой полностью (ваниль останется работать)"
+    echo "   6) Адрес подключения клиентов 2.0 и 3.1 (домен или IP)"
     echo "   0) Выход"
     local m b
     read -rp "Выбор [4]: " m
@@ -938,6 +949,7 @@ menu_existing() {
             fi
             ;;
         5) remove_layer ;;
+        6) configure_endpoints ;;
         0) log "Выход" ;;
         *) update_layer ;;
     esac

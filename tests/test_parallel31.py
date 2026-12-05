@@ -1,4 +1,7 @@
 import os
+import importlib.util
+import json
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
@@ -144,7 +147,7 @@ class Independent(unittest.TestCase):
         old = self.snapshot()
         self.args.defaults = False
         self.args.preset31 = None
-        answers = ["high", "web", "firefox", "off", "example.org", "", "да", "bad", "22,33"]
+        answers = ["high", "web", "firefox", "off", "example.org", "new.example.org", "", "3", "", "да", "bad", "22,33"]
         with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", side_effect=answers):
             self.install()
         for f, data in old.items():
@@ -153,6 +156,8 @@ class Independent(unittest.TestCase):
         self.assertTrue(self.services.read_bytes().startswith(original))
         self.assertEqual(p.read_state(self.services)["LAYER3"], "1")
         self.assertNotIn("LAYER31", p.read_state(self.services))
+        for key in ("AWG_ENDPOINT2", "AWG_ENDPOINT3"):
+            self.assertEqual(p.read_state(self.services)[key], "new.example.org")
         self.assertEqual(self.active, {"awg3@antizapret-awg3", "awg3@vpn-awg3"})
         self.assertEqual(self.bot_restarts, 1)
         self.assertEqual(p.read_state(self.envfile)["AWG_BOT_ADMINS"], "11,22,33")
@@ -266,7 +271,7 @@ esac''',
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   start_new_session=True, text=True) as proc:
                 try:
-                    os.write(master, b"y\nmedium\nauto\nchrome\non\n\n\ny\n33\n")
+                    os.write(master, b"y\nmedium\nauto\nchrome\non\n\n1\n\n2\nnew.example.org\n\ny\n33\n")
                     output, _ = proc.communicate(timeout=25)
                 finally:
                     if proc.poll() is None:
@@ -276,6 +281,24 @@ esac''',
             os.close(slave)
         self.assertEqual(proc.returncode, 0, output)
         self.assertNotIn("123:fake", output)
+        self.assertIn("Адрес подключения", output)
+        self.assertEqual(p.read_state(self.services)["AWG_ENDPOINT3"], "new.example.org")
+        self.assertFalse(p.read_state(self.services).get("AWG_ENDPOINT2"))
+        installed_bot = self.dest / "bot/awg_bot.py"
+        installed_bot.write_text("# previous version")
+        original_env = self.envfile.read_bytes()
+        for flags in (["--plan"], []):
+            before_change = self.services.read_bytes()
+            result = subprocess.run(command + ["--endpoints", "--endpoint2", "other.example.org",
+                                               "--defaults", *flags], cwd=self.d, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            if flags:
+                self.assertEqual(self.services.read_bytes(), before_change)
+                self.assertEqual(installed_bot.read_text(), "# previous version")
+        self.assertEqual(installed_bot.read_bytes(), (repo / "bot/awg_bot.py").read_bytes())
+        self.assertEqual(self.envfile.read_bytes(), original_env)
+        self.assertEqual(p.read_state(self.services)["AWG_ENDPOINT2"], "other.example.org")
+        self.assertEqual(p.read_state(self.services)["AWG_ENDPOINT3"], "new.example.org")
         self.assertIn("Оставить всех", output)
         self.assertIn("Добавить ещё", output)
         self.assertEqual(p.read_state(self.envfile)["AWG_BOT_ADMINS"], "11,22,33")
@@ -285,6 +308,103 @@ esac''',
         for f in (self.d / "obfuscation.env", self.d / "vpn-awg.conf",
                   self.dest / "clients/antizapret/antizapret-new-am.conf"):
             self.assertEqual(f.read_bytes(), before[f])
+
+    def test_endpoint_input(self):
+        validate = p.client_endpoints.validate
+        self.assertEqual(validate("auto"), "")
+        self.assertEqual(validate("new.example.org"), "new.example.org")
+        self.assertEqual(validate("192.0.2.1"), "192.0.2.1")
+        for bad in ("", "https://host", "host:123", "a/b", "a..b", "-bad", "1.2.3.999",
+                    "vpn name", "$(id)", "host\nX=y", "x';id"):
+            with self.assertRaises(ValueError, msg=bad):
+                validate(bad)
+
+    def test_issue_and_readdress(self):
+        self.legacy()
+        self.args.endpoint2 = "old.example.org"
+        self.args.endpoint31 = "three.example.org"
+        self.install()
+        setup = self.d / "setup"
+        setup.write_text("WIREGUARD_HOST=base.example.org\n")
+        client = self.dest / "client"
+        client.write_text((ROOT / "bin/client-awg.sh").read_text()
+                          .replace("/root/antizapret/setup", str(setup))
+                          .replace("/etc/amnezia/amneziawg", str(self.d)).replace(str(p.DEST), str(self.dest)))
+        (self.d / "obfuscation.env").write_text("AWG_Jc=4\n")
+        stub = self.d / "awg"
+        stub.write_text("#!/bin/sh\necho sample\n")
+        stub.chmod(0o700)
+        env = dict(os.environ, AWG_LOCK=str(self.d / "lock"), PATH=str(self.d) + ":" + os.environ["PATH"])
+        def issue(service, name, host):
+            result = subprocess.run(["bash", client, "add", name, service], cwd=self.d, env=env,
+                                    capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            conf = self.dest / "clients" / service / (service + "-" + name + "-am.conf")
+            self.assertIn("Endpoint = " + host + ":", conf.read_text())
+            return conf
+
+        for svc in ("antizapret", "vpn"):
+            (self.dest / "clients" / svc / (svc + "-new-am.conf")).unlink()
+        old = issue("antizapret", "phone", "old.example.org")
+        full = issue("vpn", "laptop", "old.example.org")
+        three = issue("vpn3", "tablet", "three.example.org")
+        issue("antizapret3", "phone", "three.example.org")
+        before = {path: path.read_bytes() for path in (old, full, three, self.d / "vpn-awg.conf")}
+        self.args.endpoint2 = "new.example.org"
+        self.args.endpoint31 = None
+        p.configure_endpoints(self.args, self.d, self.dest)
+        for path, data in before.items():
+            self.assertEqual(path.read_bytes(), data)
+        issue("vpn", "next", "new.example.org")
+        before[self.d / "vpn-awg.conf"] = (self.d / "vpn-awg.conf").read_bytes()
+        self.args.defaults = False
+        with patch.object(sys.stdin, "isatty", return_value=True), patch(
+                "builtins.input", side_effect=["y", "", ""]):
+            p.configure_endpoints(self.args, self.d, self.dest)
+        self.assertEqual(three.read_bytes(), before[three])
+        self.assertEqual((self.d / "vpn-awg.conf").read_bytes(), before[self.d / "vpn-awg.conf"])
+        decode = runpy.run_path(str(ROOT / "bin/awg-export.py"))["decode_vpn_uri"]
+        for path in (old, full):
+            self.assertEqual(path.read_bytes(), before[path].replace(b"old.example.org", b"new.example.org"))
+            base = path.name[:-len("-am.conf")]
+            uri = path.with_name(base + ".vpn").read_text().strip()
+            data = decode(uri)["containers"][0]["awg"]
+            self.assertEqual(json.loads(data["last_config"])["config"], path.read_text())
+            if importlib.util.find_spec("segno"):
+                for ext in (".png", "-vpn.png"):
+                    self.assertTrue(path.with_name(base + ext).read_bytes().startswith(b"\x89PNG"))
+        # Reissuing a saved 3.1 client in Telegram reads this same file and URI.
+        self.args.endpoint31 = "moved.example.org"
+        self.args.endpoint2 = None
+        with patch.object(sys.stdin, "isatty", return_value=True), patch(
+                "builtins.input", side_effect=["", "", "y"]):
+            p.configure_endpoints(self.args, self.d, self.dest)
+        self.assertEqual(three.read_bytes(), before[three].replace(b"three.example.org", b"moved.example.org"))
+        uri = three.with_name("vpn3-tablet.vpn").read_text().strip()
+        payload = decode(uri)
+        self.assertEqual(payload["hostName"], "moved.example.org")
+        self.assertEqual(json.loads(payload["containers"][0]["awg"]["last_config"])["config"], three.read_text())
+        self.args.defaults = True
+        self.args.endpoint31 = None
+        self.args.endpoint2 = "auto"
+        p.configure_endpoints(self.args, self.d, self.dest)
+        issue("vpn", "base", "base.example.org")
+        setup.write_text("WIREGUARD_HOST=changed.example.org\n")
+        issue("vpn", "follow", "changed.example.org")
+        issue("vpn3", "fixed", "moved.example.org")
+
+    def test_rewrite_failure_rolls_back(self):
+        self.legacy()
+        self.args.defaults = False
+        self.args.endpoint2 = "target.example.org"
+        first = self.dest / "clients/antizapret/antizapret-new-am.conf"
+        first.write_text("[Interface]\nPrivateKey = test\nAddress = 10.0.0.2/32\n[Peer]\n"
+                         "PublicKey = test\nEndpoint = old.example.org:12345\nAllowedIPs = 0.0.0.0/0\n")
+        before = self.snapshot()
+        with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="y"):
+            with self.assertRaisesRegex(ValueError, "Endpoint"):
+                p.configure_endpoints(self.args, self.d, self.dest)
+        self.assertEqual(self.snapshot(), before)
 
     def test_admin_removal_needs_confirmation(self):
         with patch("builtins.input", side_effect=["n", "33", "", ""]):
@@ -319,6 +439,7 @@ esac''',
         self.assertEqual(self.dns_calls, ["kresd@1", "kresd@2", "kresd@2", "kresd@1"])
 
     def test_independent(self):
+        self.args.endpoint31 = "separate.example.org"
         old = self.snapshot()
         self.install()
         dns = (self.d / "knot").read_text()
@@ -356,6 +477,8 @@ esac''',
         self.assertEqual(len(clients), len(p.TARGETS))
         for cfg in clients:
             self.assertTrue(cfg.with_name(cfg.name.replace("-am.conf", ".vpn")).is_file())
+            self.assertIn("Endpoint = separate.example.org:", cfg.read_text())
+            self.assertNotIn("AWG_ENDPOINT3", p.read_state(self.services))
             self.assertIn("RandomTrailers = on", cfg.read_text())
             self.assertIn("DisableCookies = on", cfg.read_text())
         for path, data in old.items():

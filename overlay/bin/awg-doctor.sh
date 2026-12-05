@@ -206,17 +206,11 @@ check_ports() {  # check_ports <имя> <объявленный порт> <ка�
 }
 
 
-# Объявленный адрес — из живого файла ванили, как его берут client-awg.sh и
-# бот. НЕ из $AWG_DIR/server_host: тот приезжает из архива и после переноса
-# содержит адрес старой машины — сверка молчала бы ровно тогда, когда нужна.
+# По умолчанию берём актуальный адрес AntiZapret. Свой адрес задаётся для каждой пары сервисов.
 AZ_HOST="$( [ -f /root/antizapret/setup ] && . /root/antizapret/setup 2>/dev/null; printf '%s' "${WIREGUARD_HOST:-}" )"
 
 # ── хост в выданных конфигах ────────────────────────────────────────────────
-# Endpoint пишется ровно в одном месте (add_client) и всегда из единственного
-# объявленного хоста. Значит несовпадение — всегда настоящее расхождение, и
-# сверка эта не ходит в сеть: файл против файла, без ложных тревог за NAT.
-# regen-all его НЕ чинит: он правит только строки обфускации, сохраняя ключи,
-# IP и peer, — поэтому в подсказке сказано «раздать заново», а не «пересобрать».
+# Ранее выданные конфиги могут намеренно остаться на старом домене.
 ep_host() {  # ep_host <строка Endpoint без имени поля>
     local e="$1"
     case "$e" in
@@ -265,7 +259,7 @@ check_client_hosts() {  # check_client_hosts <объявленный хост> <
         ok "$label: у всех $n конфигов Endpoint на $want"
     else
         warn "$label: $diff_n из $n конфигов выданы на другой адрес ($sample), объявлен $want"
-        warn "  этим клиентам надо раздать конфиги заново — regen-all адрес не меняет"
+        warn "  если старый адрес недоступен, обновите файлы через install.sh --endpoints и раздайте их заново — regen-all адрес не меняет"
     fi
 }
 
@@ -684,8 +678,8 @@ if [ "$LAYER2" = 1 ]; then
     # исправном сервере — и проверка, заданная им, жаловалась на всех подряд.
     check_ports "${AZ_IFACE:-antizapret-awg}" "${AZ_PORT:-}" "$DEST/clients/antizapret" AZ_PORT
     check_ports "${VPN_IFACE:-vpn-awg}" "${VPN_PORT:-}" "$DEST/clients/vpn" VPN_PORT
-    check_client_hosts "$AZ_HOST" "$DEST/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
-    check_client_hosts "$AZ_HOST" "$DEST/clients/vpn" "${VPN_IFACE:-vpn-awg}"
+    check_client_hosts "${AWG_ENDPOINT2:-$AZ_HOST}" "$DEST/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
+    check_client_hosts "${AWG_ENDPOINT2:-$AZ_HOST}" "$DEST/clients/vpn" "${VPN_IFACE:-vpn-awg}"
     check_peers "$AWG_DIR/${AZ_IFACE:-antizapret-awg}.conf" "$DEST/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
     check_peers "$AWG_DIR/${VPN_IFACE:-vpn-awg}.conf" "$DEST/clients/vpn" "${VPN_IFACE:-vpn-awg}"
     check_client_mtu "${MTU:-}" "$DEST/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
@@ -706,8 +700,8 @@ if [ "$LAYER3" = 1 ]; then
     check_iface_env "${VPN3_IFACE:-vpn-awg3}" "${VPN3_SUBNET:-}" "${VPN3_PORT:-}" "" ""
     check_ports "${AZ3_IFACE:-antizapret-awg3}" "${AZ3_PORT:-}" "$DEST/clients/antizapret3" AZ3_PORT
     check_ports "${VPN3_IFACE:-vpn-awg3}" "${VPN3_PORT:-}" "$DEST/clients/vpn3" VPN3_PORT
-    check_client_hosts "$AZ_HOST" "$DEST/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
-    check_client_hosts "$AZ_HOST" "$DEST/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
+    check_client_hosts "${AWG_ENDPOINT3:-$AZ_HOST}" "$DEST/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
+    check_client_hosts "${AWG_ENDPOINT3:-$AZ_HOST}" "$DEST/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
     check_peers "$AWG_DIR/${AZ3_IFACE:-antizapret-awg3}.conf" "$DEST/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
     check_peers "$AWG_DIR/${VPN3_IFACE:-vpn-awg3}.conf" "$DEST/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
     check_client_mtu "${MTU3:-}" "$DEST/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
@@ -830,7 +824,7 @@ inspect31() {
     check_iface_env "$iface" "$subnet" "$port" "" ""
     check_live "$iface" "$AWG_DIR/$iface.conf"
     check_ports "$iface" "$port" "$dir" "$port_key"
-    check_client_hosts "$AZ_HOST" "$dir" "$iface"
+    check_client_hosts "${AWG_ENDPOINT31:-$AZ_HOST}" "$dir" "$iface"
     check_peers "$AWG_DIR/$iface.conf" "$dir" "$iface"
     check_client_mtu "${MTU31:-}" "$dir" "$iface"
     if [ ! -s "$profile" ] || [ ! -s "$AWG_DIR/$iface.v3" ]; then

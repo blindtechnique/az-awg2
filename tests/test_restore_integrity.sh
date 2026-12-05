@@ -167,6 +167,9 @@ AZ_IFACE=antizapret-awg
 VPN_IFACE=vpn-awg
 AZ_PORT=41234
 VPN_PORT=42345
+AWG_ENDPOINT2=two.example.org
+AWG_ENDPOINT3=three.example.org
+AWG_ENDPOINT31=parallel.example.org
 EOS
 printf "AWG_Jc='4'\n" > "$AWG/obfuscation.env"
 printf '[Interface]\nPrivateKey = SRV_KEY\nListenPort = 41234\n' > "$AWG/antizapret-awg.conf"
@@ -261,7 +264,13 @@ grep -q 'Job failed' "$W/r2.log" && ok "причина от systemd доехал
 
 # ═══════════════════════════════════════════════════════════════════════════
 head_ "6. Успешное восстановление снимает метку и возвращает ноль"
+sed -i 's/example.org/changed.invalid/g' "$AWG/services.env"
 bash "$BK" restore "$W/bk.tar.gz" >"$W/r3.log" 2>&1; rc=$?
+if [ "$(grep -c '^AWG_ENDPOINT.*[.]example[.]org$' "$AWG/services.env")" = 3 ]; then
+    ok "адреса выдачи всех профилей восстановлены из архива"
+else
+    bad "адреса выдачи не восстановлены" "проверь services.env"
+fi
 [ "$rc" = 0 ] && ok "код возврата 0" || bad "успешный прогон отдал $rc" "$(tail -3 "$W/r3.log")"
 [ -f "$MARK" ] && bad "метка осталась после успешного прогона" "доктор будет пугать зря" \
     || ok "метка снята"

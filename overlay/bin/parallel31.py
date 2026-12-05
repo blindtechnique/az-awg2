@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "obfuscation"))
 import awg3_obfuscate as gen
 import bot_upgrade
+import client_endpoints
 
 DEST = Path("/opt/antizapret-awg")
 ETC = Path("/etc/amnezia/amneziawg")
@@ -205,7 +206,7 @@ def options(args):
                      ["on", "off"], "on")
     host = args.host31
     if host is None and interactive:
-        host = input("Домен для мимикрии 3.1 (Enter для автоматического выбора) ").strip()
+        host = input("Адрес подключения задаётся дальше.\nДомен для мимикрии 3.1 [Enter — авто] ").strip()
     if host and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", host):
         raise ValueError("Укажите доменное имя без схемы и пути")
     return preset, "" if template == "auto" else template, fp, cookies, host or ""
@@ -225,6 +226,51 @@ def stop_new(unit):
 
 def read_profile_flag(path, key):
     return bot_upgrade.field(path.read_text(), "AWG_" + key)
+
+
+def endpoint_slot(old, etc):
+    if old.get("LAYER31") == "1":
+        return "31"
+    profile = etc / "obfuscation3.env"
+    if old.get("LAYER3") == "1" and profile.is_file() and read_profile_flag(profile, "RandomTrailers") == "on":
+        return "3"
+    return None
+
+
+def configure_endpoints(args, etc=ETC, dest=DEST):
+    services = etc / "services.env"
+    old = read_state(services)
+    if old.get("MODE") != "parallel":
+        raise ValueError("Для настройки адресов нужен режим parallel")
+    if any((etc / name).exists() for name in (".restore-in-progress", ".migrate-in-progress")):
+        raise ValueError("Сначала завершите восстановление или миграцию")
+    interactive = sys.stdin.isatty() and not args.defaults and not args.plan
+    fields, rewrites = client_endpoints.choose(args, old, endpoint_slot(old, etc), dest, interactive)
+    if args.plan:
+        print("Только план. Файлы не изменены.")
+        return
+    if not (fields or rewrites):
+        return
+    with ExitStack() as stack:
+        # A VPS upgrading from main may still have a client generator that ignores overrides.
+        for name in ("client-awg.sh", "awg-export.py", "awg-backup.sh", "awg-doctor.sh",
+                     "awg-doctor-deep.py", "awg3-uapi.py"):
+            source = ROOT / "bin" / name
+            target = dest / name
+            if not target.exists() or target.read_bytes() != source.read_bytes():
+                replace(stack, target, source.read_bytes(), 0o755)
+        if fields:
+            replace(stack, services, merge_state(services.read_text(), fields).encode())
+        client_endpoints.apply(rewrites, dest, stack, replace)
+        # Older bots show only the AntiZapret host. Refresh code without editing
+        # bot.env, administrator IDs or systemd settings.
+        script = dest / "bot/awg_bot.py"
+        if (UNITS / "awg-bot.service").is_file() and script.is_file():
+            code = (ROOT.parent / "bot/awg_bot.py").read_bytes()
+            if script.read_bytes() != code:
+                bot_upgrade.apply([(script, code, 0o755)], stack, replace, run)
+        stack.pop_all()
+    print("Настройки адресов сохранены. Туннели продолжают работать.")
 
 
 def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
@@ -258,10 +304,14 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
                 if not all((etc / (iface + ext)).is_file() for ext in (".conf", ".env", ".v3")):
                     raise ValueError(f"Неполный слой 3.1 ({iface})")
         print("3.1 уже настроен. Ключи, порты и профили сохраняются.")
+        fields, rewrites = client_endpoints.choose(args, old, endpoint_slot(old, etc), dest, interactive)
         if not args.plan:
             edits = bot_upgrade.prepare(dest, units, interactive, branch_name())
             with ExitStack() as stack:
                 deploy(stack, dest)
+                if fields:
+                    replace(stack, services, merge_state(services.read_text(), fields).encode())
+                client_endpoints.apply(rewrites, dest, stack, replace)
                 bot_upgrade.apply(edits, stack, replace, run)
                 stack.pop_all()
         return
@@ -294,6 +344,8 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
     preset, template, fp, cookies, host = options(args)
     print(f"Профиль 3.1, {preset}, мимикрия {template or 'auto'}, {fp}. RandomTrailers=on, DisableCookies={cookies}.")
     print("Действующие туннели сохраняются. При обновлении DNS-правил Knot возможна короткая пауза DNS.")
+    fields, rewrites = client_endpoints.choose(args, old, "3" if primary else "31", dest, interactive)
+    state.update(fields)
     if args.plan:
         print("Только план. Автоматический порт при установке может измениться.")
         if not shutil.which("amneziawg-go"):
@@ -359,6 +411,7 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
                 run("systemctl", "restart", resolver)
                 run("systemctl", "is-active", "--quiet", resolver)
         replace(rollback, services, updated)
+        client_endpoints.apply(rewrites, dest, rollback, replace)
         bot_upgrade.apply(edits, rollback, replace, run)
         saved = dest / "install-state.env"
         if primary and saved.is_file():
@@ -378,6 +431,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--add31", action="store_true")
+    action.add_argument("--endpoints", action="store_true", help="изменить адреса выдачи без перезапуска туннелей")
+    parser.add_argument("--endpoint2", help="домен, IPv4 или auto для AWG 2.0")
+    parser.add_argument("--endpoint31", help="домен, IPv4 или auto для AWG 3.1")
     action.add_argument("--refresh-bot", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--update", action="store_true")
     parser.add_argument("--defaults", action="store_true", help="без вопросов, оставить всех администраторов")
@@ -389,6 +445,12 @@ def main():
     parser.add_argument("--ports31", help="UDP-порты по порядку через запятую, по умолчанию auto")
     parser.add_argument("--preset31", choices=gen.PRESETS)
     args = parser.parse_args()
+    if args.endpoints and (args.update or any((args.template31, args.fp31, args.cookies31, args.host31,
+                                               args.ports31, args.preset31))):
+        parser.error("--endpoints меняет только адреса подключения")
+    if args.refresh_bot and (args.plan or args.endpoint2 is not None or args.endpoint31 is not None):
+        parser.error("Для адресов используйте --endpoints")
+    operation = configure_endpoints if args.endpoints else install
     if os.geteuid():
         parser.error("Запустите от root")
     signal.signal(signal.SIGTERM, interrupted)
@@ -396,7 +458,7 @@ def main():
     os.umask(0o077)
     try:
         if args.plan:
-            install(args)
+            operation(args)
         else:
             with LOCK.open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -406,9 +468,9 @@ def main():
                         bot_upgrade.apply(edits, stack, replace, run)
                         stack.pop_all()
                 else:
-                    install(args)
+                    operation(args)
     except (EOFError, OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
-        parser.exit(1, f"Ошибка добавления 3.1: {exc}\n")
+        parser.exit(1, f"Ошибка настройки AWG: {exc}\n")
 
 
 if __name__ == "__main__":

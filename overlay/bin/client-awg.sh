@@ -232,7 +232,11 @@ add_client() {
     local cpriv cpub cpsk cip host
     cpriv="$(awg genkey)"; cpub="$(printf '%s' "$cpriv" | awg pubkey)"
     cpsk="$(awg genpsk)"; cip="$(next_ip)"
-    host="$(server_host)"
+    local endpoint_key=AWG_ENDPOINT2
+    if [ "$LAYER" = 3 ]; then endpoint_key="AWG_ENDPOINT$PROFILE_SUFFIX"; fi
+    host="${!endpoint_key:-}"
+    [ -n "$host" ] || host="$(server_host)"
+    [ -n "$host" ] || die "Не удалось определить адрес сервера. Запустите install.sh --endpoints"
 
     local allowed dns
     if [ "$SPLIT" = 1 ]; then
@@ -557,6 +561,7 @@ case "${1:-}" in
         fi ;;
     list)  list_clients "${2:-antizapret}" ;;
     regen-all) regen_all "${2:-}" ;;
+    endpoint-default) server_host ;;
     expire-check) expire_check ;;
     # Справка — это ШАПКА файла, а не все его комментарии: ниже по файлу
     # идут заметки для читателя кода, и владелец получал их вместо справки,

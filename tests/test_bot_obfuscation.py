@@ -264,6 +264,15 @@ print()
 noinc("без отдельного слоя кнопки нет", flat, "parallel31:show")
 with open(SVCENV, "a", encoding="utf-8") as state:
     state.write("LAYER31=1\n")
+    if IS_AZ:
+        state.write("AWG_ENDPOINT2=two.example.org\nAWG_ENDPOINT31=three.example.org\n")
+if IS_AZ:
+    inc("адрес 2.0", B.menu_header(), "two.example.org")
+    inc("адрес отдельного 3.1", B.menu_header(), "three.example.org")
+    with tempfile.NamedTemporaryFile(mode="w") as saved:
+        saved.write("[Peer]\nEndpoint = retained.example.org:52131\n")
+        saved.flush()
+        inc("подпись сохранённого файла", B.endpoint_note(saved.name), "retained.example.org:52131")
 cb("obf:menu")
 inc("отдельное управление", str(KB[-1]), "parallel31:show")
 cb("awg:menu")
