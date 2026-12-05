@@ -181,6 +181,9 @@ class Update(unittest.TestCase):
         with patch.object(su, "run", crash), self.assertRaises(SystemExit):
             su.main(ROOT)
         self.assertTrue((su.JOURNAL / "pending.json").exists())
+        self.assertEqual((su.JOURNAL / "pending.json").stat().st_mode & 0o777, 0o600)
+        for suffix in (".service", ".timer"):
+            self.assertEqual((self.system / (su.WATCH + suffix)).stat().st_mode & 0o777, 0o644)
         self.assertTrue((su.JOURNAL / "bin/safe_update.py").exists())
         self.assertIn(("enable", "--now", su.WATCH + ".timer"), self.ctl)
 

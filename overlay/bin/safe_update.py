@@ -182,6 +182,7 @@ WantedBy=timers.target
               path.read_text().startswith(content.splitlines()[0] + "\n" + content.splitlines()[1] + "\n")),
               f"Уже существует чужой файл {path}")
         archive.atomic(path, content.encode())
+        path.chmod(0o644)  # Public systemd definitions contain no credentials.
     run("systemctl", "daemon-reload")
     (JOURNAL / "manual").unlink(missing_ok=True)
     data = dict(archive=str(target), digest=digest(target), before=before,
