@@ -20,6 +20,9 @@ vpn:// — «best-effort» для основного приложения (JSON-
 """
 
 import argparse
+from contextlib import ExitStack
+from pathlib import Path
+import tempfile
 import base64
 import json
 import os
@@ -285,7 +288,158 @@ def decode_vpn_uri(uri: str) -> dict:
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
+
+# The .conf is authoritative. Never recover keys or individual I1 from a QR.
+def validate_profile(text, label):
+    markers = re.findall(r"(?m)^[ \t]*#\s*awg-client-preset\s*=\s*(\S*)[ \t]*$", text)
+    if not markers:
+        if "# awg-client-preset" in text:
+            raise ValueError(f"{label}: повреждена отметка пресета")
+        return
+    def bad():
+        raise ValueError(f"{label}: повреждены отметка пресета, MTU или параметры I1/J")
+    if len(re.findall(r"(?m)^[ \t]*#[ \t]*awg-client-preset\b", text)) != 1 or len(markers) != 1 or "# awg-client-preset = " + markers[0] not in text.splitlines():
+        bad()
+    values = {}
+    for line in text.split("[Peer]", 1)[0].splitlines():
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key in ("MTU", "Jc", "Jmin", "Jmax", "I1", "I2", "I3", "I4", "I5"):
+            if key in values:
+                bad()
+            values[key] = value.strip()
+    packet = values.pop("I1", "")
+    if values != dict(MTU="1280", Jc="0", Jmin="16", Jmax="120"):
+        bad()
+    import client_testa
+    if markers[0] == "testa":
+        if not re.fullmatch(r"<b 0x[cC][0-9a-fA-F]0000000108[0-9a-fA-F]{2388}>", packet):
+            bad()
+        if not client_testa.valid_initial(bytes.fromhex(packet[5:-1])):
+            bad()
+    else:
+        if packet != client_testa.PACKETS.get(markers[0]):
+            bad()
+
+
+def verify_uri(uri, text, label):
+    try:
+        data = decode_vpn_uri(uri)
+        last = json.loads(data["containers"][0]["awg"]["last_config"])
+        if last["config"].replace("\r\n", "\n").strip() != text.strip():
+            raise ValueError
+        parsed = parse_conf(text)
+        for key, value in parsed["awg"].items():
+            if key in last and str(last[key]) != str(value):
+                raise ValueError
+        if "# awg-client-preset" in text:
+            expected = build_amnezia_json(parsed, "check")
+            reference = json.loads(expected["containers"][0]["awg"]["last_config"])
+            if any(last.get(k) != value for k, value in reference.items() if k != "config"):
+                raise ValueError
+            if any(data.get(k) != expected.get(k) for k in ("dns1", "dns2", "hostName")):
+                raise ValueError
+    except Exception:
+        raise ValueError(f"{label}: ссылка vpn:// не соответствует конфигурации. Пересоберите экспорт") from None
+
+
+def put_file(path, data):
+    if data is None:
+        path.unlink(missing_ok=True)
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def publish(conf, raw, undo):
+    if not raw or b"[Interface]" not in raw or b"[Peer]" not in raw:
+        raise ValueError(f"{conf.name}: неполный конфиг")
+    name = conf.name[:-len("-am.conf")]
+    text = raw.decode().replace("\r\n", "\n")
+    validate_profile(text, conf.name)
+    uri = build_vpn_uri(parse_conf(text), name)
+    verify_uri(uri, text, conf.name)
+    changes = {conf.with_name(name + ".vpn"): (uri + "\n").encode()}
+    with tempfile.TemporaryDirectory(dir=conf.parent) as tmp:
+        for suffix, payload in ((".conf.png", text), (".vpn.png", uri)):
+            image = Path(tmp) / "qr.png"
+            try:
+                data = image.read_bytes() if write_qr(payload, str(image)) else None
+            except QrUnavailable:
+                data = None
+            changes[conf.with_name(name + suffix)] = data
+    changes[conf] = raw
+    for path, data in changes.items():
+        if path.is_symlink():
+            raise ValueError(f"Символьная ссылка {path}")
+        old = path.read_bytes() if path.exists() else None
+        if old != data:
+            undo.callback(put_file, path, old)
+            put_file(path, data)
+
+
+def tree(root, mode):
+    # Historical x-vpn.png can belong to either of two clients. Recreate
+    # both outputs from private configs before dropping ambiguous old caches.
+    with ExitStack() as undo:
+        obsolete, current = set(), set()
+        for conf in sorted(root.glob("*/*-am.conf")):
+            name = conf.name[:-len("-am.conf")]
+            if conf.is_symlink() or conf.parent.is_symlink():
+                raise ValueError(f"Символьная ссылка {conf}")
+            raw = conf.read_bytes()
+            text = raw.decode().replace("\r\n", "\n")
+            validate_profile(text, conf.name)
+            link = conf.with_name(name + ".vpn")
+            if mode == "--check-profiles":
+                continue
+            if mode in ("--repair-tree", "--migrate-tree"):
+                rebuild = mode == "--repair-tree" or not link.exists() or any(
+                    conf.with_name(name + ext).exists() for ext in (".png", "-vpn.png"))
+                if not rebuild:
+                    try:
+                        verify_uri(link.read_text().strip(), text, conf.name)
+                    except ValueError:
+                        rebuild = True
+                if rebuild:
+                    publish(conf, raw, undo)
+                obsolete.update(conf.with_name(name + ext) for ext in (".png", "-vpn.png"))
+                current.update(conf.with_name(name + ext) for ext in (".conf.png", ".vpn.png"))
+            elif link.exists():
+                verify_uri(link.read_text().strip(), text, conf.name)
+        for path in obsolete - current:
+            if path.is_file() and not path.is_symlink():
+                undo.callback(put_file, path, path.read_bytes())
+                path.unlink()
+        undo.pop_all()
+
+
+def managed():
+    if len(sys.argv) != 3 or sys.argv[1] not in ("--publish", "--repair-tree", "--check-tree", "--check-profiles", "--migrate-tree"):
+        return False
+    path = Path(sys.argv[2])
+    try:
+        if sys.argv[1] == "--publish":
+            with ExitStack() as undo:
+                publish(path, sys.stdin.buffer.read(), undo)
+                undo.pop_all()
+        else:
+            tree(path, sys.argv[1])
+    except (ValueError, OSError, KeyError) as exc:
+        sys.exit(f"Экспорт: {exc}")
+    return True
+
 def main():
+    if managed():
+        return
     ap = argparse.ArgumentParser(description="AmneziaWG .conf → QR + vpn:// URI")
     ap.add_argument("conf", help="путь к клиентскому .conf")
     ap.add_argument("--name", default="", help="имя профиля (для описания)")
@@ -295,7 +449,15 @@ def main():
     ap.add_argument("--vpn-uri", action="store_true", help="сгенерировать vpn:// URI")
     ap.add_argument("--all", action="store_true", help="всё сразу")
     ap.add_argument("--print-uri", action="store_true", help="печатать URI в stdout")
+    ap.add_argument("--snapshot", action="store_true", help="проверенный комплект для выдачи")
     args = ap.parse_args()
+    if args.snapshot:
+        if not args.name or Path(args.name).name != args.name:
+            ap.error("Некорректное имя")
+        with ExitStack() as undo:
+            publish(Path(args.outdir) / (args.name + "-am.conf"), Path(args.conf).read_bytes(), undo)
+            undo.pop_all()
+        return
 
     with open(args.conf, "r", encoding="utf-8") as f:
         text = f.read()
@@ -309,7 +471,7 @@ def main():
     qr_missing = False
 
     if do_qr:
-        qr_path = base + ".png"
+        qr_path = base + ".conf.png"
         try:
             ok = write_qr(text, qr_path)
         except QrUnavailable as exc:
@@ -325,7 +487,7 @@ def main():
         uri = build_vpn_uri(conf, name)
         with open(base + ".vpn", "w", encoding="utf-8") as f:
             f.write(uri + "\n")
-        vpn_qr = base + "-vpn.png"
+        vpn_qr = base + ".vpn.png"
         try:
             ok = write_qr(uri, vpn_qr)
         except QrUnavailable as exc:

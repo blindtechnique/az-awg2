@@ -19,7 +19,7 @@ import tarfile
 import tempfile
 import time
 
-from awg_state import atomic, protect, remove_peer, set_expiry
+from awg_state import atomic, protect, remove_exports, remove_peer, set_expiry
 
 PROJECT = "AntiZapret-AWG"
 STATE = "awgstate"
@@ -419,6 +419,15 @@ def pubkey(text):
                text=True, capture_output=True).stdout.strip()
 
 
+def exports(root, dest, mode="--check-tree"):
+    if not any(root.glob("*/*-am.conf")):
+        return
+    python = dest / "venv/bin/python"
+    cmd = [python if python.is_file() else sys.executable, Path(__file__).with_name("awg-export.py"),
+           mode, root]
+    subprocess.run(cmd, check=True)
+
+
 def clients(folder, services):
     """Validate saved keys and remove expired access before restarting any service."""
     config, exports = folder / "amneziawg", folder / CLIENTS
@@ -457,8 +466,7 @@ def clients(folder, services):
             if deadlines.get((name, svc), float("inf")) <= time.time():
                 remove_peer(server, key)
                 set_expiry(ledger, name, svc, "")
-                for ext in ("-am.conf", ".vpn", ".png", "-vpn.png"):
-                    (path.parent / (svc + "-" + name + ext)).unlink(missing_ok=True)
+                remove_exports(path.parent / (svc + "-" + name))
                 log(f"Истёк срок {svc}/{name}, доступ исключён из восстановления")
                 continue
             require(key in peers and field(data, "PublicKey") == public and
@@ -583,7 +591,7 @@ def saved_endpoints(folder, dest, plan, slots, args):
             import client_endpoints as endpoints
             checked = endpoints.validate(host)
             require(checked, "Задайте конкретный адрес")
-            endpoints.rewrite_clients(different, dest, None, lambda _, path, data: atomic(path, data),
+            endpoints.rewrite_clients(different, dest, None, lambda _, path, data: atomic(path, data) if data is not None else path.unlink(missing_ok=True),
                                       lambda data: endpoints.change_endpoint(data, host=checked, port=port))
             log(f"Подготовлена замена на {expected} в конфигурациях, ссылках и QR. "
                 "Раздайте файлы заново после восстановления.")
@@ -637,6 +645,7 @@ def apply(folder, etc, dest, args):
         (folder / CLIENTS).mkdir(parents=True, exist_ok=True)
     timed = clients(folder, services)
     saved_endpoints(folder, dest, plan, active, args)
+    exports(folder / CLIENTS, dest, "--repair-tree")
     if timed:
         for action in ("is-enabled", "is-active"):
             run("systemctl", action, "--quiet", "awg-expire.timer")
@@ -795,6 +804,7 @@ def main():
                 if not (probe / name).exists():
                     shutil.copytree(folder / name, probe / name, copy_function=os.link)
             clients(probe, services)
+            exports(probe / CLIENTS, args.dest, "--check-profiles" if args.for_update else "--check-tree")
             seal(folder, key)
             print(publish(folder, output, args.encrypt or bool(os.environ.get("BACKUP_PASS"))))
         else:

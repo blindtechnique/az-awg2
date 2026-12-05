@@ -1,0 +1,51 @@
+name: Release checks
+on:
+  push:
+    branches: [main, beta]
+    tags: ['v*']
+  pull_request:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - run: sudo apt-get update && sudo apt-get install -y python3-cryptography
+      - run: bash tests/interop/run.sh
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: sudo /usr/bin/python3 tests/test_sigkill.py --systemd
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        headers: [linux-headers-generic, linux-headers-7.0.0-38-generic, linux-headers-generic-hwe-24.04]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build both DKMS sources in an isolated Ubuntu container
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo ubuntu:24.04 bash -ec '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3 dkms kmod build-essential gcc-13 "$1"
+            bash tests/kernel-build.sh
+          ' bash "${{ matrix.headers }}"

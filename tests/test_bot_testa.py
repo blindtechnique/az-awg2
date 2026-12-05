@@ -92,7 +92,7 @@ class ClientPresets(unittest.TestCase):
             path.parent.mkdir()
             for label in ("TestA", "TestB", "TestC", ""):
                 path.write_text("# awg-client-preset = " + label.lower() if label else "[Interface]")
-                asyncio.run(bot.send_awg_files(42, "vpn", "phone"))
+                asyncio.run(bot.send_snapshot(42, "vpn", "phone", str(path), "", ""))
                 caption = send.await_args.kwargs["caption"]
                 self.assertEqual([x for x in ("TestA", "TestB", "TestC") if x in caption],
                                  [label] if label else [])
@@ -110,6 +110,43 @@ class ClientPresets(unittest.TestCase):
         for offset in (96, 112):
             self.assertEqual(packet[offset:offset+12].hex(), "c00c000100010000012c0004")
 
+    def test_delivery_rebuilds_from_selected_conf(self):
+        import importlib.util
+        import runpy
+        exporter = Path(client_testa.__file__).with_name("awg-export.py")
+        decode = runpy.run_path(str(exporter))["decode_vpn_uri"]
+        import json
+        sent = []
+        async def document(chat, path, **kwargs):
+            sent.append(Path(path).read_bytes())
+        photos = []
+        async def photo(chat, path, **kwargs):
+            import shutil, subprocess
+            if shutil.which("zbarimg"):
+                photos.append(subprocess.check_output(["zbarimg", "--quiet", "--raw", str(path)]).rstrip())
+            self.assertTrue(Path(path).read_bytes().startswith(b"\x89PNG"))
+        async def message(chat, text, **kwargs):
+            if text.startswith("<code>"):
+                uri = text[6:-7]
+                sent.append(json.loads(decode(uri)["containers"][0]["awg"]["last_config"])["config"].encode())
+        with tempfile.TemporaryDirectory() as root, patch.object(bot, "CLIENT_DIR", root), \
+                patch.object(bot, "EXPORT_PY", str(exporter)), \
+                patch.object(bot, "FSInputFile", side_effect=lambda p, **kw: p), \
+                patch.object(bot.bot, "send_document", document), \
+                patch.object(bot.bot, "send_photo", photo, create=True), patch.object(bot.bot, "send_message", message):
+            svc = "awg2" if (ROOT / "bin").exists() else "vpn"
+            base = Path(root) / svc
+            base.mkdir()
+            raw = b"[Interface]\nPrivateKey = selected\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = server\nEndpoint = example.org:1234\n"
+            (base / (svc + "-alice-vpn-am.conf")).write_bytes(raw)
+            for suffix in (".png", ".conf.png", ".vpn"):
+                (base / (svc + "-alice-vpn" + suffix)).write_bytes(b"wrong client")
+            asyncio.run(bot.send_awg_files(42, svc, "alice-vpn"))
+            self.assertEqual(sent, [raw, raw])
+            import shutil
+            if shutil.which("zbarimg") and importlib.util.find_spec("segno"):
+                self.assertEqual(photos, [raw.rstrip()])
+
     def test_large_uri(self):
         with tempfile.TemporaryDirectory() as root, patch.object(bot, "CLIENT_DIR", root), \
                 patch.object(bot.bot, "send_document", new_callable=AsyncMock) as send, \
@@ -117,7 +154,7 @@ class ClientPresets(unittest.TestCase):
             path = Path(root) / "vpn/vpn-phone.vpn"
             path.parent.mkdir()
             path.write_text("vpn://" + "a" * 4500)
-            asyncio.run(bot.send_awg_files(42, "vpn", "phone"))
+            asyncio.run(bot.send_snapshot(42, "vpn", "phone", "", "", str(path)))
             file.assert_called_once_with(str(path), filename="phone-vpn.txt")
             send.assert_awaited_once()
 

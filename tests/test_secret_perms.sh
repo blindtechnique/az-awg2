@@ -42,7 +42,7 @@ if [ -z "$AC" ]; then
 else
     n_umask="$(printf '%s\n' "$AC" | grep -n 'umask 077' | head -1 | cut -d: -f1)"
     n_mkdir="$(printf '%s\n' "$AC" | grep -n 'mkdir -p "$outdir"' | head -1 | cut -d: -f1)"
-    n_conf="$(printf '%s\n' "$AC" | grep -n 'write "$conf"' | head -1 | cut -d: -f1)"
+    n_conf="$(printf '%s\n' "$AC" | grep -n -- '--publish "$conf"' | head -1 | cut -d: -f1)"
     if [ -z "$n_umask" ]; then
         bad "в add_client нет umask 077" "профили родятся 0644 — ключи прочтёт любой локальный пользователь"
     elif [ -n "$n_mkdir" ] && [ "$n_umask" -lt "$n_mkdir" ]; then
@@ -55,7 +55,7 @@ else
     else
         bad "umask 077 не предшествует записи профиля" "файл родится 0644"
     fi
-    printf '%s\n' "$AC" | grep -q 'write "$conf"' \
+    printf '%s\n' "$AC" | grep -q -- '--publish "$conf"' \
         && ok "профиль записан через закрытый временный файл" \
         || bad "нет атомарной записи профиля" "umask спасает только новый файл, но не перезапись поверх старого"
 fi

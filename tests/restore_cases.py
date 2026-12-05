@@ -42,7 +42,8 @@ class Restore(unittest.TestCase):
                              ("/etc/wireguard/ips", self.r / "ips")]:
                 text = text.replace(old, str(new))
             (self.d / name).write_text(text)
-        (self.d / "awg-export.py").write_text("")
+        shutil.copyfile(BIN / "awg-export.py", self.d / "awg-export.py")
+        shutil.copyfile(BIN / "client_testa.py", self.d / "client_testa.py")
         (self.d / "awg-knot-view.sh").write_text("exit 0\n")
         (self.az / "setup").write_text("WIREGUARD_HOST=old.example\n")
         (self.az / "doall.sh").write_text("exit 0\n")
@@ -54,8 +55,9 @@ if [ "$1" = restart ] && [ "$KILL" = yes ]; then kill -9 "$PPID"; exit 1; fi
  pubkey) sed 's/^/pub-/' ;;
  genkey) echo "key-$$" ;;
  genpsk) echo psk ;;
- set) [ "$FAIL" != remove ] ;;
+ set) [ "$FAIL" != remove ] && [ "$FAIL" != activate ] ;;
  show) case "$3" in
+    allowed-ips) [ "$FAIL" != readback ] && awk '/^PublicKey/{k=$3} /^AllowedIPs/{print k,$3}' "$ETC/$2.conf" ;;
     listen-port) awk '/^ListenPort/{print $3}' "$ETC/$2.conf" ;;
     public-key) awk '/^PrivateKey/{print "pub-" $3}' "$ETC/$2.conf" ;;
     peers) awk '/^PublicKey/{print $3}' "$ETC/$2.conf" ;;
@@ -123,6 +125,92 @@ esac''')
         for path, data in saved.items():
             if path.suffix == ".conf" and path != self.profile:
                 self.assertEqual(path.read_bytes(), data)
+
+    def test_peer_failure_and_retry_keeps_keys(self):
+        for failure in ("activate", "readback"):
+            self.env["FAIL"] = failure
+            self.call(CLI, "add", failure, self.svc, "--client-preset", "testa", fail=True)
+            path = self.profile.with_name(f"{self.svc}-{failure}-am.conf")
+            data = path.read_bytes()
+            self.env.pop("FAIL")
+            self.call(CLI, "activate", failure, self.svc)
+            self.assertEqual(data, path.read_bytes())
+
+    def test_export_failure_is_not_success(self):
+        before = {p: p.read_bytes() for p in self.profile.parent.iterdir()}
+        (self.d / "awg-export.py").write_text("raise OSError('write failed')\n")
+        self.call(CLI, "regen-all", fail=True)
+        self.call(CLI, "add", "broken", self.svc, fail=True)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.profile.parent.iterdir()})
+        self.assertNotIn("# broken", self.conf.read_text())
+
+    def test_invalid_profile_and_stale_link(self):
+        self.call(CLI, "add", "alpha", self.svc, "--client-preset", "testa")
+        path = self.profile.with_name(self.svc + "-alpha-am.conf")
+        good = path.read_text()
+        path.write_text("\n".join(x for x in good.splitlines() if not x.startswith("I1 =")))
+        self.call("awg-backup.sh", "backup", self.file, fail=True)
+        packet = next(line for line in good.splitlines() if line.startswith("I1 ="))
+        changed = packet[:-2] + ("0" if packet[-2] != "0" else "1") + ">"
+        path.write_text(good.replace(packet, changed))
+        path.with_name(self.svc + "-alpha.vpn").unlink()
+        self.call("awg-backup.sh", "backup", self.file, fail=True)
+        path.write_text(good)
+        path.with_name(self.svc + "-alpha.vpn").write_text("vpn://stale")
+        self.call("awg-backup.sh", "backup", self.file, fail=True)
+        # A rollback snapshot must preserve the old bytes even if the cache is stale.
+        import sys
+        subprocess.run([sys.executable, self.d / "awg-export.py", "--check-profiles", path.parent.parent],
+                       env=self.env, check=True)
+        subprocess.run([sys.executable, self.d / "awg-export.py", "--migrate-tree", path.parent.parent],
+                       env=self.env, check=True)
+        self.assertEqual(path.read_text(), good)
+        self.call("awg-backup.sh", "backup", self.file)
+        self.call(CLI, "repair-exports")
+        self.call("awg-backup.sh", "backup", self.file)
+
+    def test_partial_publish_rolls_back(self):
+        import runpy
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        import sys
+        with patch.object(sys, "path", [str(BIN)] + sys.path):
+            export = runpy.run_path(str(BIN / "awg-export.py"))
+            put = export["put_file"]
+            conf = self.profile.with_name("rollback-am.conf")
+            link = conf.with_name("rollback.vpn")
+            link.write_bytes(b"before")
+            def fail(path, data):
+                if path == conf and data:
+                    raise OSError("simulated disk error")
+                put(path, data)
+            with patch.dict(export["publish"].__globals__, put_file=fail):
+                with self.assertRaisesRegex(OSError, "simulated disk error"), ExitStack() as undo:
+                    export["publish"](conf, b"[Interface]\nPrivateKey = client\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = server\nEndpoint = example.org:1234\n", undo)
+            self.assertEqual(link.read_bytes(), b"before")
+            self.assertFalse(conf.exists())
+            self.assertFalse(conf.with_name("rollback.conf.png").exists())
+
+    def test_qr_collision_and_old_cache(self):
+        import importlib.util
+        for first, second in (("a-vpn", "a"), ("b", "b-vpn")):
+            for name in (first, second):
+                self.call(CLI, "add", name, self.svc, "--client-preset", "testc")
+            base = self.profile.parent / (self.svc + "-" + first.split("-")[0])
+            wrong = base.with_name(base.name + "-vpn.png")
+            wrong.write_bytes(b"historical ambiguous cache")
+            self.call("awg-backup.sh", "backup", self.file)
+            self.restore()
+            self.assertFalse(wrong.exists())
+            survivor = self.profile.with_name(self.svc + "-" + second)
+            files = [survivor.with_name(survivor.name + ext) for ext in (".vpn", "-am.conf")]
+            if importlib.util.find_spec("segno"):
+                files += [survivor.with_name(survivor.name + ext) for ext in (".conf.png", ".vpn.png")]
+            before = [path.read_bytes() for path in files]
+            wrong.write_bytes(b"legacy key")
+            self.call(CLI, "del", first, self.svc)
+            self.assertFalse(wrong.exists())
+            self.assertEqual(before, [path.read_bytes() for path in files])
 
     def test_timer_retry_and_lock(self):
         original = self.conf.read_bytes()

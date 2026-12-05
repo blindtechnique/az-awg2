@@ -33,6 +33,8 @@ def targets(dest):
         units.update(("awg-reintegrate.service", "awg-quick@.service.d/override.conf",
                       "antizapret.service.d/awg-reintegrate.conf"))
         paths.add(archive.AZ / "custom-up.sh")
+    # The early DKMS build override and its executable are one rollback unit.
+    paths.update({LOCAL.parent / "lib/awg-dkms/build.py", SYSTEM.parent.parent / "dkms/amneziawg.conf"})
     return sorted(paths | {SYSTEM / name for name in units})
 
 

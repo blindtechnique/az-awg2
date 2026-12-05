@@ -4,6 +4,8 @@
 # интерфейс (awg set + запись в .conf) → рендер клиентского .conf → QR + vpn:// URI.
 #
 # Использование:
+#   awg-client activate NAME SERVICE    повторить применение сохранённого ключа
+#   awg-client repair-exports            пересобрать ссылки и QR из .conf
 #   client-awg.sh add <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31] [--ttl 2h] [--client-preset default|testa|testb|testc]
 #   TestA, TestB и TestC меняют только MTU, J и I нового клиента. По умолчанию используется профиль слоя.
 #   client-awg.sh del   <name> [antizapret|vpn]    # удалить клиента
@@ -219,6 +221,15 @@ valid_name() {
     [[ -n "$1" && "$1" != */* && "$1" != *[[:cntrl:]]* && "$1" != *'[Peer]'* ]]
 }
 
+activate_saved() {
+    local name="$1" svc="$2"
+    valid_name "$name" || die "Недопустимое имя клиента"
+    resolve_service "$svc"
+
+    python3 "$STATE_TOOL" activate "$CLIENT_DIR/$svc/$svc-$name-am.conf" "$SERVER_CONF" "$IFACE" "$EXPIRY_FILE" "$name" "$svc" \
+        || die "Активация не подтверждена. Проверьте интерфейс и повторите команду awg-client activate $name $svc"
+}
+
 add_client() {
     local name="$1" svc="${2:-antizapret}" ttl="${3:-}"
     valid_name "$name" || die "Недопустимое имя клиента"
@@ -231,6 +242,9 @@ add_client() {
     fi
     resolve_service "$svc"; load_obfuscation
     if [ "${4:-default}" != default ]; then
+        if [ "$LAYER" = 3 ] && [ "$PROFILE_SUFFIX" = 3 ] && ! grep -Eq "^AWG_RandomTrailers=['\"]?on['\"]?[[:space:]]*$" "$STATE_ENV"; then
+            die "TestA, TestB и TestC доступны только на слоях 2.0 и 3.1"
+        fi
         MTU=1280
         AWG_OBFUSCATION="$(python3 "$(dirname "$STATE_TOOL")/client_testa.py" "$4" <<<"$AWG_OBFUSCATION")" \
             || die "Не удалось подготовить $4"
@@ -292,7 +306,7 @@ add_client() {
     chmod 700 "$CLIENT_DIR" "$outdir"
     [ -n "$cpub" ] || die "Пустой ключ клиента"
     python3 "$STATE_TOOL" expiry "$EXPIRY_FILE" "$name" "$svc" "$when"
-    if ! python3 "$STATE_TOOL" write "$conf" <<EOF
+    if ! python3 "$EXPORT" --publish "$conf" <<EOF
 [Interface]
 PrivateKey = ${cpriv}
 Address = ${cip}/32
@@ -320,37 +334,24 @@ PresharedKey = ${cpsk}
 AllowedIPs = ${cip}/32
 EOF
     then
-        rm -f "$conf"
+        local stem="${conf%-am.conf}"
+        rm -f "$conf" "$stem.vpn" "$stem.conf.png" "$stem.vpn.png"
         python3 "$STATE_TOOL" expiry "$EXPIRY_FILE" "$name" "$svc" ""
         die "Не удалось записать peer"
     fi
-    awg set "$IFACE" peer "$cpub" preshared-key <(printf '%s' "$cpsk") \
-        allowed-ips "${cip}/32" 2>/dev/null || \
-        log "awg set пропущен (интерфейс не поднят?) — peer записан в конфиг"
-
-    # QR (сырой conf) + vpn:// URI + QR URI
-    # `|| log` обязателен: экспортёр возвращает 3, когда в системе нет ни segno,
-    # ни qrcode. Клиент при этом создан полностью (.conf и vpn:// на месте), но
-    # под `set -euo pipefail` ненулевой код убил бы add_client ровно здесь —
-    # уже после того, как peer прописан и в рантайме, и в серверном конфиге.
-    python3 "$EXPORT" "$conf" --name "${svc}-${name}" --outdir "$outdir" --all >/dev/null \
-        || log "экспортёр: QR не собран (см. предупреждение выше) — .conf и vpn:// на месте"
-
-    # временный клиент: записать срок удаления
-
-
+    activate_saved "$name" "$svc"
     log "Клиент '$name' ($svc)${note} создан:"
     log "  conf : $conf"
-    if [ -f "${outdir}/${svc}-${name}.png" ]; then
-        log "  QR   : ${outdir}/${svc}-${name}.png        (AmneziaWG native / WireGuard)"
+    if [ -f "${outdir}/${svc}-${name}.conf.png" ]; then
+        log "  QR   : ${outdir}/${svc}-${name}.conf.png        (AmneziaWG native / WireGuard)"
     else
         log "  QR   : (не создан — см. предупреждение экспортёра выше)"
     fi
     if [ -f "${outdir}/${svc}-${name}.vpn" ]; then
         log "  URI  : ${outdir}/${svc}-${name}.vpn        (Amnezia VPN app)"
     fi
-    if [ -f "${outdir}/${svc}-${name}-vpn.png" ]; then
-        log "  QR-URI: ${outdir}/${svc}-${name}-vpn.png"
+    if [ -f "${outdir}/${svc}-${name}.vpn.png" ]; then
+        log "  QR-URI: ${outdir}/${svc}-${name}.vpn.png"
     fi
     echo "$conf"
 }
@@ -394,7 +395,7 @@ del_client() {
     fi
     local base="${outdir}/${svc}-$name"
     python3 "$STATE_TOOL" expiry "$EXPIRY_FILE" "$name" "$svc" "" || return 1
-    rm -f "$base.png" "$base-vpn.png" "$base.vpn" "$conf" || return 1
+    python3 "$STATE_TOOL" remove-exports "$base" || return 1
     log "Клиент удалён"
 }
 
@@ -454,7 +455,7 @@ regen_all() {
             name="$(basename "$conf" | sed "s/^${svc}-//;s/-am.conf//")"
             before="$(md5sum "$conf" | cut -d" " -f1)"
             # заменить только строки обфускации, ключи/IP/peer не трогаем
-            python3 - "$conf" "$AWG_OBFUSCATION" "$(dirname "$STATE_TOOL")" <<'PY'
+            python3 - "$conf" "$AWG_OBFUSCATION" "$(dirname "$STATE_TOOL")" <<'PY' | python3 "$EXPORT" --publish "$conf"
 import sys, re
 path, block = sys.argv[1], sys.argv[2]
 txt = open(path, encoding="utf-8").read().splitlines()
@@ -491,12 +492,12 @@ for line in txt:
         if line.strip() == "# awg-client-preset = " + preset: out.append("MTU = 1280")
     if key in obf: continue   # вычистить obf и вне [Interface] (защита от порчи)
     out.append(line)
-open(path,"w",encoding="utf-8").write("\n".join(out)+"\n")
+if [x for x in out if x.strip()] == [x for x in txt if x.strip()]:
+    sys.stdout.buffer.write(open(path, "rb").read())
+else:
+    sys.stdout.write("\n".join(out) + "\n")
 PY
             after="$(md5sum "$conf" | cut -d" " -f1)"
-            python3 "$EXPORT" "$conf" --name "${svc}-${name}" \
-                --outdir "$(dirname "$conf")" --all >/dev/null \
-                || log "  QR не собран для $svc/$name (см. предупреждение выше)"
             if [ "$before" = "$after" ]; then
                 same=$((same+1))
             else
@@ -548,7 +549,7 @@ expire_check() {
 # Читающие команды (list, overview) оставлены без замка сознательно — иначе
 # бот вис бы на всё время восстановления.
 case "${1:-}" in
-    add|del|regen-all)
+    add|activate|repair-exports|del|regen-all)
         lock_wait 60 "изменение клиентов" \
             || die "занято другой операцией (восстановление? обфускация?) — повтори" ;;
     expire-check)
@@ -560,13 +561,23 @@ esac
 
 # A watchdog may be about to restore the previous roster after a crash.
 case "${1:-}" in
-    add|del|regen-all|expire-check)
+    add|activate|repair-exports|del|regen-all|expire-check)
         if [[ -f /var/lib/az-awg2-update/pending.json && ${AWG_RECOVERY_OWNER:-} != az-awg2 ]]; then
             die "Сначала завершите откат обновления AWG (az-awg2-update --recover)"
         fi ;;
 esac
 
 case "${1:-}" in
+    repair-exports|activate)
+        [ ! -e "$AWG_DIR/.restore-in-progress" ] && [ ! -e "$AWG_DIR/.migrate-in-progress" ] \
+            || die "Сначала завершите восстановление или миграцию" ;;
+esac
+
+case "${1:-}" in
+    repair-exports) python3 "$EXPORT" --repair-tree "$CLIENT_DIR" ;;
+    activate)
+        [ "$#" = 3 ] || die "awg-client activate NAME SERVICE"
+        activate_saved "$2" "$3" ;;
     add)
         [ $# -ge 2 ] || die "Укажи имя: add <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31] [--ttl 2h]"
         name="$2"; svc="antizapret"; ttl=""; preset=""

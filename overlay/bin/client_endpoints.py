@@ -159,20 +159,18 @@ def rewrite_clients(clients, dest, stack, replace, transform):
         name = conf.name[:-len("-am.conf")]
         with tempfile.TemporaryDirectory() as tmp:
             staged = Path(tmp) / conf.name
-            staged.write_bytes(updated)
-            command = [BIN / "awg-export.py", staged, "--name", name, "--outdir", tmp, "--all"]
-            for interpreter in ([python, sys.executable] if python.is_file() else [sys.executable]):
-                proc = subprocess.run([interpreter, *command], stdout=subprocess.DEVNULL)
-                if proc.returncode != 3:
-                    proc.check_returncode()
-                    break
-            for ext in (".vpn", ".png", "-vpn.png"):
+            interpreter = python if python.is_file() else sys.executable
+            subprocess.run([interpreter, BIN / "awg-export.py", "--publish", staged],
+                           input=updated, check=True)
+            for ext in (".vpn", ".conf.png", ".vpn.png"):
                 source = Path(tmp) / (name + ext)
                 target = conf.with_name(name + ext)
                 if source.is_file():
                     replace(stack, target, source.read_bytes())
-                elif ext == ".vpn" or target.exists():
-                    raise ValueError(f"Не удалось обновить {target}. Проверьте экспорт и поддержку QR.")
+                elif ext == ".vpn":
+                    raise ValueError(f"Не удалось обновить {target}")
+                elif target.exists():
+                    replace(stack, target, None)
             replace(stack, conf, updated)
         changed += 1
     return changed

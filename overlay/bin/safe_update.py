@@ -376,6 +376,9 @@ def update(repo, folder):
             verify_saved(stage, bot_active)
             check_live(services)
             unexpected()
+            # Repair derived files only after comparing the original bytes.
+            # The rollback snapshot retains the previous layout and contents.
+            archive.exports(DEST / "clients", DEST, "--migrate-tree")
             checkpoint()
         except (Exception, KeyboardInterrupt) as exc:
             recover(stage, target, entries, before, services, exc)

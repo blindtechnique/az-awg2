@@ -1,3 +1,4 @@
+from peer_stub import PEER
 import os
 import importlib.util
 import json
@@ -17,10 +18,23 @@ import parallel31 as p
 
 
 class Independent(unittest.TestCase):
+    def test_crypto_failure_precedes_partial_deployment(self):
+        dest = Path("/opt/antizapret-awg")
+        with patch.object(p.client_testa, "ensure_crypto", side_effect=RuntimeError("missing crypto")), \
+                patch.object(p, "replace") as write:
+            for action, args in ((p.deploy, (None, dest, self.d)),
+                                 (p.refresh_client_tools, (dest, None))):
+                with self.assertRaisesRegex(RuntimeError, "missing crypto"):
+                    action(*args)
+            write.assert_not_called()
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.d = Path(tmp.name)
+        setup = patch.object(p.client_endpoints, "SETUP", self.d / "antizapret/setup")
+        setup.start()
+        self.addCleanup(setup.stop)
         self.dest = self.d / "opt"
         self.dest.mkdir()
         self.services = self.d / "services.env"
@@ -258,6 +272,8 @@ class Independent(unittest.TestCase):
             data = re.sub("^" + key + " = Path.*$", key + " = Path(" + repr(str(path)) + ")",
                           data, flags=re.M)
         helper.write_text(data)
+        endpoints = helper.parent / "client_endpoints.py"
+        endpoints.write_text(endpoints.read_text().replace("/root/antizapret/setup", str(self.d / "setup")))
         (helper.parent / "awg3-uapi.py").write_text("import sys\nassert sys.argv[1] == 'verify'\n")
         for name, body in {
             "systemctl": r'''echo "$*" >> calls
@@ -274,7 +290,7 @@ esac''',
   *) echo '[]' ;;
 esac''',
             "ss": "exit 0",
-            "awg": '''if [ "$1" = show ]; then . "./$2.env"; echo "$PORT"; else echo sample; fi''',
+            "awg": PEER + '''if [ "$1" = show ]; then . "./$2.env"; echo "$PORT"; else echo sample; fi''',
         }.items():
             stub = self.d / name
             stub.write_text("#!/bin/sh\n" + body + "\n")
@@ -360,7 +376,7 @@ esac''',
                           .replace("/etc/amnezia/amneziawg", str(self.d)).replace(str(p.DEST), str(self.dest)))
         (self.d / "obfuscation.env").write_text("AWG_Jc=4\n")
         stub = self.d / "awg"
-        stub.write_text("#!/bin/sh\necho sample\n")
+        stub.write_text("#!/bin/sh\n" + PEER + "echo sample\n")
         stub.chmod(0o700)
         env = dict(os.environ, AWG_LOCK=str(self.d / "lock"), PATH=str(self.d) + ":" + os.environ["PATH"])
         def issue(service, name, host, *options):
@@ -420,7 +436,7 @@ esac''',
             data = decode(uri)["containers"][0]["awg"]
             self.assertEqual(json.loads(data["last_config"])["config"], path.read_text())
             if importlib.util.find_spec("segno"):
-                for ext in (".png", "-vpn.png"):
+                for ext in (".conf.png", ".vpn.png"):
                     self.assertTrue(path.with_name(base + ext).read_bytes().startswith(b"\x89PNG"))
         # Reissuing a saved 3.1 client in Telegram reads this same file and URI.
         self.args.endpoint31 = "moved.example.org"
@@ -637,7 +653,7 @@ esac''',
         self.assertEqual(self.dns_calls, ["kresd@1", "kresd@2"])
         for name in ("ip", "awg"):
             stub = self.d / name
-            stub.write_text("#!/bin/sh\n" + ("echo sample" if name == "awg" else "exit 1") + "\n")
+            stub.write_text("#!/bin/sh\n" + (PEER + "echo sample" if name == "awg" else "exit 1") + "\n")
             stub.chmod(0o700)
         env = dict(os.environ, AWG_DIR=str(self.d), AWG_LOCK=str(self.d / "lock"),
                    PATH=str(self.d) + ":" + os.environ["PATH"])

@@ -6,22 +6,10 @@
 
 Для Linux нужны Go 1.25+, Python 3 с пакетом cryptography, Git, make и C-компилятор. Из корня проекта выполните в Bash
 
+Этот же сценарий запускает GitHub Actions в **Release checks**. Он проверяет SHA исходников, собирает три версии движка и утилиты, дважды применяет клиентский ключ через штатную команду активации и проверяет двусторонний обмен. Нужен доступ к GitHub и модулям Go.
+
 ```bash
-set -eu
-repo=$PWD
-work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
-for tag in v3.1.20261116 v3.1.20260828 v3.0.20260805; do
-    git clone -q --depth 1 --branch "$tag" https://github.com/amnezia-vpn/amneziawg-go.git "$work/$tag"
-    (cd "$work/$tag" && go build -o "$work/peer-$tag" "$repo/tests/interop/peer.go")
-done
-git clone -q --depth 1 --branch v3.1.20260812 https://github.com/amnezia-vpn/amneziawg-tools.git "$work/tools"
-export AWG_TEST_RUN="$work/run"
-mkdir "$AWG_TEST_RUN"
-make -C "$work/tools/src" RUNSTATEDIR="$AWG_TEST_RUN"
-export AWG_TEST_BIN="$work/tools/src/wg"
-timeout 180 python3 tests/interop/test_interop.py \
-    "$work/peer-v3.1.20261116" "$work/peer-v3.1.20260828" "$work/peer-v3.0.20260805"
+bash tests/interop/run.sh
 ```
 
 Сервер принимает базовые поля через штатный `setconf`, остальные через `awg3-uapi.py`. Клиент получает весь блок через `setconf`. Стенд считывает параметры обратно, проверяет адреса, длину и содержимое пакетов в обе стороны. Без переменной `AWG_TEST_BIN` доступен сокращённый прогон напрямую через Go API.

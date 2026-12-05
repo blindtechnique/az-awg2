@@ -1,4 +1,4 @@
-"""Client-only presets. Keep the installed helper name and original TestA marker."""
+"""Client-only presets. Store the chosen packet in the client configuration."""
 import hmac
 import secrets
 import sys
@@ -34,21 +34,66 @@ def client_hello(scid, public):
     return b"\x01" + len(body).to_bytes(3, "big") + body
 
 
+def expand(secret, label, size):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
+    label = b"tls13 " + label
+    info = size.to_bytes(2, "big") + bytes([len(label)]) + label + b"\x00"
+    return HKDFExpand(algorithm=hashes.SHA256(), length=size, info=info).derive(secret)
+
+
+def initial_secret(dcid):
+    salt = bytes.fromhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
+    return expand(hmac.digest(salt, dcid, "sha256"), b"client in", 32)
+
+
+def header_mask(client, ciphertext):
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    hp = Cipher(algorithms.AES(expand(client, b"quic hp", 16)), modes.ECB()).encryptor()
+    return hp.update(ciphertext[2:18]) + hp.finalize()
+
+
+def valid_initial(data, system=False):
+    import hashlib
+    # Original shared TestA also works on installations without cryptography.
+    if hashlib.sha256(data).hexdigest() == "06a05662b20250c3deb761ae258fb6ae84948166c6a749c09e3882248aee1222":
+        return True
+    try:
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError:
+        if system:
+            return False
+        # The QR/bot venv may be isolated from the distribution package.
+        import subprocess
+        return subprocess.run(["/usr/bin/python3", __file__, "--verify-initial"], input=data).returncode == 0
+    if (len(data) != 1200 or data[1:6] != bytes.fromhex("0000000108") or data[14] != 8
+            or data[23:26] != bytes.fromhex("004496")):
+        return False
+    secret = initial_secret(data[6:14])
+    mask = header_mask(secret, data[28:])
+    header = bytearray(data[:28])
+    header[0] ^= mask[0] & 15
+    header[26] ^= mask[1]
+    header[27] ^= mask[2]
+    if header[0] != 0xc1 or header[26:] != b"\0\0":
+        return False
+    try:
+        plain = AESGCM(expand(secret, b"quic key", 16)).decrypt(
+            expand(secret, b"quic iv", 12), data[28:], bytes(header))
+    except InvalidTag:
+        return False
+    return plain.startswith(bytes.fromhex("060040eb010000e70303"))
+
+
 def new_initial():
     """One offline QUIC v1 Initial, packet number zero. No connection or key storage."""
     try:
-        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
     except ImportError as exc:
         raise RuntimeError("Для нового TestA установите python3-cryptography") from exc
-
-    def expand(secret, label, size):
-        label = b"tls13 " + label
-        info = size.to_bytes(2, "big") + bytes([len(label)]) + label + b"\x00"
-        return HKDFExpand(algorithm=hashes.SHA256(), length=size, info=info).derive(secret)
 
     dcid, scid = secrets.token_bytes(8), secrets.token_bytes(8)
     public = X25519PrivateKey.generate().public_key().public_bytes(
@@ -62,12 +107,10 @@ def new_initial():
     plaintext = frame.ljust(remaining - 2 - 16, b"\x00")
 
     # RFC 9001 sections 5.2–5.4. PN=0 leaves the IV unchanged.
-    salt = bytes.fromhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
-    client = expand(hmac.digest(salt, dcid, "sha256"), b"client in", 32)
+    client = initial_secret(dcid)
     ciphertext = AESGCM(expand(client, b"quic key", 16)).encrypt(
         expand(client, b"quic iv", 12), plaintext, header)
-    hp = Cipher(algorithms.AES(expand(client, b"quic hp", 16)), modes.ECB()).encryptor()
-    mask = hp.update(ciphertext[2:18]) + hp.finalize()  # sample starts 4 bytes after PN offset
+    mask = header_mask(client, ciphertext)
     protected = bytearray(header)
     protected[0] ^= mask[0] & 0x0f
     protected[-2] ^= mask[1]
@@ -98,7 +141,23 @@ def render(block, preset="testa", saved=None):
                       "I1 = " + packet])
 
 
+def ensure_crypto():
+    """Install the distribution package only when deploying tools that need it."""
+    import subprocess
+    probe = [sys.executable, __file__, "--probe-crypto"]
+    if subprocess.run(probe, stderr=subprocess.DEVNULL).returncode:
+        subprocess.run(["apt-get", "install", "-y", "python3-cryptography"], check=True)
+        subprocess.run(probe, check=True)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--verify-initial"]:
+        sys.exit(0 if valid_initial(sys.stdin.buffer.read(1201), system=True) else 1)
+    if sys.argv[1:] == ["--probe-crypto"]:
+        sys.exit(0 if len(new_initial()) == 1200 else 1)
+    if sys.argv[1:] == ["--ensure-crypto"]:
+        ensure_crypto()
+        sys.exit(0)
     preset = sys.argv[1] if len(sys.argv) > 1 else "testa"
     if preset not in PRESETS:
         sys.exit("Неизвестный клиентский пресет")

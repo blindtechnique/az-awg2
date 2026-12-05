@@ -137,7 +137,7 @@ class Profiles(unittest.TestCase):
             self.assertEqual(selftest.check(str(conf)), [])
             self.assertTrue((conf.parent / f"{svc}-ann.vpn").is_file())
             if importlib.util.find_spec("segno"):
-                for suffix in (".png", "-vpn.png"):
+                for suffix in (".conf.png", ".vpn.png"):
                     self.assertTrue((conf.parent / (svc + "-ann" + suffix)).read_bytes().startswith(b"\x89PNG"))
         self.obf("--regenerate", "--random-trailers", "omit", "--disable-cookies", "omit")
         self.shell("client", "regen-all", "awg3")

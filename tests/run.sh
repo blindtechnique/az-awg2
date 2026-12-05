@@ -185,6 +185,7 @@ run "карточка клиента суммирует его интерфей�
 run "счётчик считает людей, а не конфиги"       "$PY" tests/test_stats_overview.py
 
 run "Безопасное обновление из меню и Telegram" python3 tests/test_update_ui.py
+run "Восстановление после SIGKILL" python3 tests/test_sigkill.py
 run "Обновление с проверкой" python3 tests/test_safe_update.py
 run "Архивы и сроки" python3 tests/test_release.py
 

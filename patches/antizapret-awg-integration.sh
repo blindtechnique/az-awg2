@@ -190,10 +190,8 @@ kmod_pkg_rev() {  # kmod_pkg_rev <версия пакета> → коротка�
 # кладёт в Kbuild способ его получить, и заголовки читаются на каждой сборке.
 # Вшитый сегодня ответ после обновления ядра стал бы ложью.
 #
-# ОГОВОРКА, которую нельзя прятать: обновление пакета amneziawg-linux-kmod
-# перезапишет /usr/src и смоет патч. Установщик накладывает его заново на
-# каждом прогоне, но между обновлением пакета и следующим прогоном дерево
-# остаётся апстримным. Полное решение — триггер dpkg, и он НЕ сделан.
+# DKMS also patches each fresh build tree via /etc/dkms/amneziawg.conf.
+# This covers replacement of /usr/src on subsequent package upgrades.
 patch_kmod_src() {
     local d n=0
     [ -f "$SIGPATCH" ] || {
@@ -336,6 +334,7 @@ audit_kernel() {
 }
 
 install_awg() {
+    python3 "$SIGPATCH" --install-dkms || return 1
     if command -v awg >/dev/null 2>&1 && modinfo amneziawg >/dev/null 2>&1; then
         log "amneziawg уже установлен"; return
     fi
@@ -542,10 +541,7 @@ for rel in json.load(sys.stdin):
 # ── 2. overlay ───────────────────────────────────────────────────────────────
 deploy_overlay() {
     log "Развёртывание overlay в $DEST"
-    if ! python3 -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' 2>/dev/null; then
-        apt-get install -y python3-cryptography || return 1
-        python3 -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' || return 1
-    fi
+    python3 "$OVERLAY/bin/client_testa.py" --ensure-crypto || return 1
     mkdir -p "$DEST"
     python3 "$OVERLAY/bin/awg_state.py" protect "$DEST" || return 1
     # Права на УЖЕ выданные конфиги. До этой версии клиентские профили
@@ -1398,7 +1394,10 @@ main() {
         # У работающего AWG2 сохраняем пакет и загруженный модуль.
         # Подготовка исходников к будущему обновлению ядра не перезапускает VPN.
         if command -v awg >/dev/null && command -v awg-quick >/dev/null; then
-            patch_kmod_src || err "Проверьте совместимость DKMS перед обновлением ядра"
+            if ! grep -Eq "^LAYER2=['\"]?0" "$SERVICES"; then
+                python3 "$SIGPATCH" --install-dkms || return 1
+                patch_kmod_src || err "Проверьте совместимость DKMS перед обновлением ядра"
+            fi
         else
             install_awg
         fi

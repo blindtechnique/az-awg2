@@ -67,12 +67,61 @@ def remove_peer(path, pub):
     atomic(path, (blocks[0] + "".join(b for b in blocks[1:] if not key.search(b))).encode())
 
 
+
+def remove_exports(base):
+    # Legacy names can overlap. Drop ambiguous caches, but protect the new
+    # QR of a surviving client when a historical name ends in .conf or .vpn.
+    for ext in (".png", "-vpn.png", ".conf.png", ".vpn.png", ".vpn", "-am.conf"):
+        target = base.with_name(base.name + ext)
+        if ext in (".png", "-vpn.png"):
+            if any(target.name.endswith(end) and
+                   target.with_name(target.name[:-len(end)] + "-am.conf").exists()
+                   for end in (".conf.png", ".vpn.png")):
+                continue
+        target.unlink(missing_ok=True)
+
+
+def activate(conf, server, iface, ledger, name, service):
+    """Idempotently apply only a still-authorized peer from the saved roster."""
+    import subprocess
+    import time
+    def fields(block):
+        return {k.strip(): v.strip() for line in block.splitlines()
+                for k, sep, v in [line.partition("=")] if sep}
+    if ledger.exists():
+        for row in ledger.read_text().splitlines():
+            user, svc, end = row.split("\t")
+            if (user, svc) == (name, service) and int(end) <= time.time():
+                raise ValueError("Срок клиента истёк")
+    client = fields(conf.read_text())
+    key = subprocess.check_output(["awg", "pubkey"], input=client["PrivateKey"], text=True).strip()
+    peers = [fields(x) for x in re.split(r"(?m)^\s*\[Peer\]", server.read_text())[1:]]
+    matches = [x for x in peers if x.get("PublicKey") == key]
+    ip = client["Address"]
+    if (not key or len(matches) != 1 or matches[0].get("AllowedIPs") != ip
+            or matches[0].get("PresharedKey") != client["PresharedKey"]):
+        raise ValueError("Клиент не совпадает с записью сервера")
+    subprocess.run(["awg", "set", iface, "peer", key, "preshared-key", "/dev/stdin",
+                    "allowed-ips", ip], input=client["PresharedKey"] + "\n", text=True, check=True)
+    rows = subprocess.check_output(["awg", "show", iface, "allowed-ips"], text=True)
+    if not any(line.split() == [key, ip] for line in rows.splitlines()):
+        raise ValueError("Интерфейс не подтвердил ключ и адрес")
+
+
 def main(cmd, *args):
+    if cmd == "activate":
+        try:
+            activate(Path(args[0]), Path(args[1]), args[2], Path(args[3]), *args[4:])
+        except Exception:
+            raise SystemExit("Не удалось подтвердить ключ и AllowedIPs на интерфейсе") from None
+        return
     if cmd == "deadline":
         print(deadline(*args))
         return
     path = Path(args[0])
-    if cmd == "protect":
+    if cmd == "remove-exports":
+        remove_exports(path)
+    elif cmd == "protect":
         for name in ("clients", "expiry.tsv", "bot.env", "install-state.env"):
             child = path / name
             if child.exists() or child.is_symlink():

@@ -881,8 +881,24 @@ def endpoint_note(path: str) -> str:
 
 
 async def send_awg_files(chat: int, svc: str, name: str):
-    base = os.path.join(CLIENT_DIR, svc, f"{svc}-{name}")
-    conf, qr, vpn = base + "-am.conf", base + ".png", base + ".vpn"
+    # Use one private snapshot throughout asynchronous delivery. Historical
+    # QR paths can be ambiguous even when the original .conf is correct.
+    original = Path(CLIENT_DIR) / svc / f"{svc}-{name}-am.conf"
+    if not original.is_file() or original.is_symlink():
+        await bot.send_message(chat, "Конфиг клиента не найден. Обновите список.")
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        base = os.path.join(tmp, f"{svc}-{name}")
+        conf = base + "-am.conf"
+        rc, _, _ = run([sys.executable, EXPORT_PY, original.as_posix(), "--name", f"{svc}-{name}",
+                        "--outdir", tmp, "--snapshot"])
+        if rc or not os.path.isfile(conf) or not os.path.isfile(base + ".vpn"):
+            await bot.send_message(chat, "Не удалось проверить экспорт. Запустите awg-client repair-exports.")
+            return False
+        await send_snapshot(chat, svc, name, conf, base + ".conf.png", base + ".vpn")
+
+
+async def send_snapshot(chat, svc, name, conf, qr, vpn):
     if os.path.exists(conf):
         with open(conf, encoding="utf-8") as stream:
             markers = {line.strip() for line in stream if line.lstrip().startswith("# awg-client-preset")}
@@ -901,7 +917,7 @@ async def send_awg_files(chat: int, svc: str, name: str):
         # Молча пропасть QR не должен: экспортёр теперь не падает на слишком
         # длинном конфиге, а просто не делает картинку — объясняем, что дальше.
         await bot.send_message(
-            chat, "ℹ️ QR не сгенерирован: конфиг не влезает в QR-код. "
+            chat, "ℹ️ QR недоступен. Проверьте размер конфига и библиотеку QR. "
                   "Импортируй файл .conf или ссылку vpn:// ниже.")
     if os.path.exists(vpn):
         with open(vpn, encoding="utf-8") as stream:
@@ -965,7 +981,7 @@ async def send_vanilla_wg_files(chat: int, name: str):
         # сгенерировать QR (.png) и vpn:// (.vpn + -vpn.png) рядом с конфигом
         base = os.path.splitext(conf)[0]                 # …/svc-name-(host)-am
         rc, elog = run_export(conf, os.path.basename(base), os.path.dirname(conf))
-        qr, vpn = base + ".png", base + ".vpn"
+        qr, vpn = base + ".conf.png", base + ".vpn"
         if rc != 0 and not (os.path.exists(qr) or os.path.exists(vpn)):
             hint = ("нет модуля QR — выполните: "
                     "<code>/opt/antizapret-awg/venv/bin/pip install segno</code>"
@@ -1060,7 +1076,8 @@ async def on_name(m: Message, state: FSMContext):
         rc, out, err = run(cmd)
         if rc != 0:
             return await upd(f"❌ {html.escape(err or out)}", main_menu())
-        await send_awg_files(m.chat.id, svc, name)
+        if await send_awg_files(m.chat.id, svc, name) is False:
+            return await upd("Клиент создан, но выдача файлов не завершена. Повторите скачивание.", main_menu())
         await upd(f"✅ <b>{html.escape(name)}</b> ({svc}) готов"
                   + preset_note(preset)
                   + (f" · удалится через {ttl}" if ttl else ""))
@@ -1235,9 +1252,6 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         elif svc == "vanilla":
             await send_vanilla_wg_files(c.message.chat.id, name)
         else:
-            conf = os.path.join(CLIENT_DIR, svc, f"{svc}-{name}-am.conf")
-            if os.path.exists(conf):
-                run_export(conf, f"{svc}-{name}", os.path.dirname(conf))
             await send_awg_files(c.message.chat.id, svc, name)
         # после файлов — заново открыть меню отдельным сообщением
         await bot.send_message(c.message.chat.id, menu_header(),

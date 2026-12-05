@@ -101,6 +101,27 @@ def check(server, client, preset, trailers=None, cookies=None, *, prefix="probe"
                 flags = dict(x.split('=') for x in request(peer, 'flags').split())
                 assert flags['random_trailers'] == str(int(trailers == 'on'))
                 assert flags['disable_cookies'] == str(int(cookies == 'on'))
+        if tools:
+            # Repeat activation against the real UAPI. Use one temporary PSK
+            # on both sides so subsequent UDP traffic checks the applied key.
+            import awg_state
+            with tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                (d / "awg").symlink_to(Path(tools).resolve())
+                env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+                key = subprocess.check_output([tools, "pubkey"], input=private, text=True).strip()
+                psk = subprocess.check_output([tools, "genpsk"], text=True).strip()
+                (d / "client").write_text(f"[Interface]\nPrivateKey = {private}\nAddress = 10.0.0.2/32\n"
+                                          f"[Peer]\nPresharedKey = {psk}\n")
+                (d / "server").write_text(f"[Peer]\nPublicKey = {key}\nAllowedIPs = 10.0.0.2/32\n"
+                                          f"PresharedKey = {psk}\n")
+                subprocess.run([tools, "set", prefix + "1", "peer", subprocess.check_output(
+                    [tools, "show", prefix + "0", "public-key"], text=True).strip(),
+                    "preshared-key", "/dev/stdin"], input=psk + "\n", text=True, check=True)
+                for _ in range(2):
+                    subprocess.run([sys.executable, awg_state.__file__, "activate", d / "client",
+                                    d / "server", prefix + "0", d / "expiry", "phone", "vpn"],
+                                   env=env, check=True)
         if change:
             key, old_port = addresses[0]
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:

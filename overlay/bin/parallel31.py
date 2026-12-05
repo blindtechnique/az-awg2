@@ -70,7 +70,10 @@ def replace(stack, path, data, mode=0o600):
         stack.callback(atomic, path, path.read_bytes(), path.stat().st_mode & 0o777)
     else:
         stack.callback(path.unlink, missing_ok=True)
-    atomic(path, data, mode)
+    if data is None:
+        path.unlink(missing_ok=True)
+    else:
+        atomic(path, data, mode)
 
 
 def settings(prefix, iface, port, net, old):
@@ -156,7 +159,13 @@ def deploy_updater(stack, dest, bindir):
     replace(stack, dest / ".layer-branch", (branch + "\n").encode(), 0o644)
 
 
+def ensure_client_dependencies(dest):
+    if dest == Path("/opt/antizapret-awg"):
+        client_testa.ensure_crypto()
+
+
 def deploy(stack, dest, bindir):
+    ensure_client_dependencies(dest)
     deploy_updater(stack, dest, bindir)
     for name in ("clients", "bot.env", "install-state.env", "expiry.tsv"):
         path = dest / name
@@ -397,6 +406,7 @@ def refresh_bot_code(dest, stack):
 
 
 def refresh_client_tools(dest, stack):
+    ensure_client_dependencies(dest)
     for name in ("clients", "bot.env", "install-state.env", "expiry.tsv"):
         path = dest / name
         if path.exists() or path.is_symlink():

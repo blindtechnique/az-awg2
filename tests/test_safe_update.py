@@ -28,8 +28,8 @@ class Update(unittest.TestCase):
         self.running = {"unit", "awg-bot"}
         self.local = self.root / "bin"
         self.local.mkdir()
-        self.system = self.root / "units"
-        self.system.mkdir()
+        self.system = self.root / "systemd" / "units"
+        self.system.mkdir(parents=True)
         if su.rollback.AZ:
             az = patch.object(ar, "AZ", self.root / "az")
             az.start()
@@ -143,7 +143,7 @@ class Update(unittest.TestCase):
         client = su.DEST / "clients/vpn/vpn-phone-am.conf"
         client.parent.mkdir()
         client.write_text("[Interface]\nPrivateKey = phone\n")
-        for ext in (".vpn", ".png", "-vpn.png"):
+        for ext in (".vpn", ".conf.png", ".vpn.png"):
             client.with_name("vpn-phone" + ext).write_text("private")
         ledger = su.DEST / "expiry.tsv"
         ledger.write_text("phone\tvpn\t2000000000\n")

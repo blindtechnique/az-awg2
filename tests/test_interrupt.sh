@@ -55,6 +55,7 @@ mk_stand() {  # mk_stand <каталог> <клиентов>
 client_sh() {  # client_sh <каталог> → путь
     local d="$1" f="$1/bin/client-awg.sh"
     [ -f "$f" ] && { echo "$f"; return; }
+    cp overlay/bin/awg-export.py "$d/bin/"
     cp overlay/bin/client-awg.sh "$f"
     sed -i "s#^AWG_DIR=.*#AWG_DIR=\"$d/etc\"#" "$f"
     sed -i "s#^DEST=.*#DEST=\"$d/dest\"#" "$f"

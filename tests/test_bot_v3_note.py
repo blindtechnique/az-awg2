@@ -81,7 +81,7 @@ def hand_out(svc, fields="HeaderProtectionKey = sample\n"):
     os.makedirs(d, exist_ok=True)
     open(os.path.join(d, "%s-ann-am.conf" % svc), "w").write("[Interface]\n" + fields)
     SENT.clear()
-    asyncio.run(B.send_awg_files(42, svc, "ann"))
+    asyncio.run(B.send_snapshot(42, svc, "ann", os.path.join(d, "%s-ann-am.conf" % svc), "", ""))
     return "\n".join(t for _, t in SENT)
 
 
