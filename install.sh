@@ -30,6 +30,7 @@
 #   --preset X --template Y --fp Z   обфускация без вопросов
 #   --no-bot           не спрашивать про Telegram-бота
 #   --plan             показать, что сделает прогон, и ничего не делать
+#   --safe-update     резервная копия, обновление без вопросов и проверка
 #   --update           обновить код/бот/самовосстановление БЕЗ смены обфускации,
 #                      портов и клиентов (существующие клиенты не ломаются)
 #   --reconfigure      переспросить параметры заново (генерирует НОВЫЙ профиль
@@ -114,6 +115,10 @@ if [ ! -f "$SELF_DIR/patches/antizapret-awg-integration.sh" ]; then
     exec env AWG_NO_BOOTSTRAP=1 bash "$BOOT_DIR/repo/install.sh" "$@"
 fi
 REPO_DIR="$SELF_DIR"
+if [[ ${1:-} == --safe-update ]]; then
+    [ "$#" = 1 ] || { echo "--safe-update запускается отдельно" >&2; exit 2; }
+    exec python3 -B "$REPO_DIR/overlay/bin/safe_update.py" "$REPO_DIR"
+fi
 for arg in "$@"; do
     if [ "$arg" = --add31 ] || [ "$arg" = --endpoints ] || [ "$arg" = --ports ] || [ "$arg" = --mimic31 ]; then
         export AWG_REPO_BRANCH="$REPO_BRANCH"
@@ -819,6 +824,7 @@ update_layer() {
         configure_endpoints
     fi
     echo
+    [ "${AWG_VERIFY_UPDATE:-0}" = 1 ] && return 0
     log "✅ Обновление завершено. Если меняли адрес, проверьте Endpoint на устройствах."
 }
 
@@ -893,6 +899,7 @@ remove_layer() {
     rm -f /etc/systemd/system/antizapret.service.d/awg-reintegrate.conf
     rmdir /etc/systemd/system/antizapret.service.d 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
+    rm -f /usr/local/bin/az-awg2-update
     rm -f /usr/local/bin/awg-obfuscation /usr/local/bin/awg-client /usr/local/bin/awg-backup
 
     # DNS-view наших подсетей из kresd.conf (строки вида view:addr('X.Y.Z.1/24'…)

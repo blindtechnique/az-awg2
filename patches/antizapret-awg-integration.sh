@@ -560,7 +560,7 @@ deploy_overlay() {
        "$OVERLAY/bin/awg-export.py" "$OVERLAY/bin/client-awg.sh" \
        "$OVERLAY/bin/awg-backup.sh" "$OVERLAY/bin/awg-reintegrate.sh" \
        "$OVERLAY/bin/awg-knot-view.sh" "$OVERLAY/bin/az_setup_runner.py" \
-       "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" \
+       "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" \
        "$OVERLAY/bin/awg3-datapath.sh" "$OVERLAY/bin/awg3-uapi.py" \
        "$OVERLAY/obfuscation/awg3_obfuscate.py" \
        "$OVERLAY/bin/awg-doctor.sh" "$OVERLAY/bin/awg-selftest.py" \
@@ -573,6 +573,7 @@ deploy_overlay() {
     ln -sf "$DEST/awg-obfuscation.sh" /usr/local/bin/awg-obfuscation
     ln -sf "$DEST/client-awg.sh" /usr/local/bin/awg-client
     ln -sf "$DEST/awg-backup.sh" /usr/local/bin/awg-backup
+    install -m 755 "$OVERLAY/../update.sh" /usr/local/bin/az-awg2-update || return 1
     ln -sf "$DEST/awg-doctor.sh" /usr/local/bin/awg-doctor
     mkdir -p /etc/systemd/system/awg-quick@.service.d
     cp "$OVERLAY/systemd/awg-quick@.service.d/override.conf" \

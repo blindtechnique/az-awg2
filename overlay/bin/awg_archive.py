@@ -248,6 +248,20 @@ def copy(src, dst):
         dst.chmod(0o700 if src.stat().st_mode & 0o111 else 0o600)
 
 
+def include_legacy_bot(state, unit):
+    """Make old inline systemd credentials restorable with --restore-bot."""
+    if not unit.is_file():
+        return
+    from bot_upgrade import field as setting
+    text = unit.read_text()
+    token = setting(text, "Environment=AWG_BOT_TOKEN")
+    if token:
+        path = state / "bot.env"
+        require(not path.exists() and "EnvironmentFile=" not in text, "Смешанные настройки бота")
+        update(path, {"AWG_BOT_TOKEN": token,
+                      "AWG_BOT_ADMINS": setting(text, "Environment=AWG_BOT_ADMINS")})
+
+
 def snapshot(folder, etc, dest):
     config = folder / "amneziawg"
     state = folder / STATE
@@ -667,6 +681,7 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     backup = sub.add_parser("backup")
     backup.add_argument("file", type=Path, nargs="?")
+    backup.add_argument("--include-legacy-bot", action="store_true")
     backup.add_argument("--encrypt", action="store_true")
     backup.add_argument("--telegram", action="store_true")
     restore = sub.add_parser("restore")
@@ -693,6 +708,8 @@ def main():
             require(not (args.etc / ".restore-in-progress").exists(),
                     "Сначала завершите прерванное восстановление")
             snapshot(folder, args.etc, args.dest)
+            if args.include_legacy_bot and not args.telegram:
+                include_legacy_bot(folder / STATE, Path("/etc/systemd/system/awg-bot.service"))
             config = folder / "amneziawg"
             services = validate(config, env(config / "services.env"))
             for path in [*config.glob("*.env"), *config.glob("*.meta"), *(folder / STATE).glob("*.env")]:

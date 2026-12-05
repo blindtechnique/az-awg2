@@ -10,6 +10,7 @@
 # профилем обфускации, портом, NAT ванили и MTU. Скрипт проходит цепочку
 # сверху вниз и говорит, на каком звене рвётся.
 #
+# --strict возвращает ненулевой код при ошибках или пропуске глубокой проверки.
 # --deep создаёт и затем удаляет временного пира и network namespace.
 # Проверяет локальный handshake, не DNS/скорость интернета и не путь от оператора.
 set -uo pipefail
@@ -17,10 +18,11 @@ set -uo pipefail
 AWG_DIR=/etc/amnezia/amneziawg
 SERVICES="$AWG_DIR/services.env"
 DEST=/opt/antizapret-awg
-DEEP=0; JSON=0
+DEEP=0; JSON=0; STRICT=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --strict) STRICT=1; shift ;;
         --deep) DEEP=1; shift ;;
         --json) JSON=1; shift ;;
         # Справка — это шапка файла, а не диапазон строк: жёсткие номера не
@@ -915,7 +917,7 @@ if [ "$DEEP" = 1 ]; then
             while IFS='|' read -r status message; do
                 case "$status" in
                     OK) ok "$message" ;;
-                    WARN) warn "$message" ;;
+                    WARN) if [ "$STRICT" = 1 ]; then bad "$message"; else warn "$message"; fi ;;
                     FAIL) bad "$message" ;;
                     *) bad "неверный ответ локального deep-теста" ;;
                 esac
@@ -951,4 +953,5 @@ else
         printf '\033[1;31mПроверка завершена: проблем — %d\033[0m\n' "$PROBLEMS"
     fi
 fi
+if [ "$STRICT" = 1 ] && [ "$PROBLEMS" -ne 0 ]; then exit 1; fi
 exit 0

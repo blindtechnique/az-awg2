@@ -183,6 +183,7 @@ head_ "Статистика"
 run "карточка клиента суммирует его интерфейсы" "$PY" tests/test_stats_client.py
 run "счётчик считает людей, а не конфиги"       "$PY" tests/test_stats_overview.py
 
+run "Обновление с проверкой" python3 tests/test_safe_update.py
 run "Архивы и сроки" python3 tests/test_release.py
 
 printf '\n\033[1m%s\033[0m\n' "Итог"

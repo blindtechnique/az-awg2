@@ -167,7 +167,7 @@ EOT
 }
 
 run_doctor() {  # печатает json
-    bash "$STAND_REPO/overlay/bin/awg-doctor.sh" --json 2>"$W/doc.err"
+    bash "$STAND_REPO/overlay/bin/awg-doctor.sh" --json "$@" 2>"$W/doc.err"
 }
 n_of() { grep -o "\"status\":\"$1\"" "$W/out" 2>/dev/null | wc -l; }
 texts_of() { grep -o "\"status\":\"$1\",\"text\":\"[^\"]*\"" "$W/out" 2>/dev/null | sed 's/.*"text":"//;s/"$//'; }
@@ -176,6 +176,7 @@ texts_of() { grep -o "\"status\":\"$1\",\"text\":\"[^\"]*\"" "$W/out" 2>/dev/nul
 head_ "1. Исправный сервер: доктор молчит"
 mk_stand
 run_doctor > "$W/out"
+run_doctor --strict >/dev/null || bad "--strict отклонил исправный сервер" ""
 nf="$(n_of FAIL)"; nw="$(n_of WARN)"; no="$(n_of OK)"
 if [ "$no" -lt 20 ]; then
     bad "доктор сделал всего $no проверок" "стенд не доехал до настоящего осмотра: $(head -3 "$W/doc.err")"
@@ -323,6 +324,10 @@ if [ "$(n_of FAIL)" = 0 ] &&
     ok "сервер только с AWG3 передаёт helper правильный сервис и шлюз"
 else
     bad "сломана интеграция deep/AWG3" "$(texts_of FAIL)"
+fi
+printf 'WARN|проверка занята\n' > "$STUB_STATE/deep-result"
+if bash "$W/deep-doctor/awg-doctor.sh" --deep --strict --json >/dev/null; then
+    bad "пропуск deep принят за успех" ""
 fi
 printf 'OK|клиент создан\nFAIL|Endpoint не разрешается\n' > "$STUB_STATE/deep-result"
 bash "$W/deep-doctor/awg-doctor.sh" --deep --json > "$W/out"
