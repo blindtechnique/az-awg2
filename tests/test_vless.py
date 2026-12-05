@@ -93,7 +93,7 @@ class Profiles(unittest.TestCase):
         self.assertNotIn(u["vpn"], str(result["az"]))
         self.assertNotIn(u["az"], str(result["vpn"]))
         self.assertIn("@vpn.example:38443?", result["link"])
-        self.assertEqual(result["az"]["dns"]["servers"], ["172.29.240.1"])
+        self.assertEqual(result["az"]["dns"]["servers"], [{"address": "172.29.240.1", "timeoutMs": 10000}])
         self.assertNotIn("routing", result["vpn"])
         self.assertEqual([o["sendThrough"] for o in p.server(c)["outbounds"][-2:]],
                          ["172.29.240.2", "172.28.240.2"])

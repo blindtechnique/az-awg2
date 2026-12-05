@@ -176,8 +176,24 @@ while True:
     data, peer = s.recvfrom(2048)
     s.sendto(peer[0].encode(), peer)
 """)
+    # A cold tunnel can consume the default four-second DNS budget. Exercise
+    # the same deadline deterministically with uncached delayed A answers, offline.
+    start("python3", "-u", "-c", """
+import socket, struct, time
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.bind(('127.0.0.1', 15353))
+    while True:
+        query, peer = s.recvfrom(4096)
+        end = query.index(bytes([0]), 12) + 5
+        if query[12:end] != bytes.fromhex('04736c6f7704746573740000010001'):
+            continue
+        time.sleep(4.5)
+        header = query[:2] + bytes.fromhex('81800001000100000000')
+        answer = bytes.fromhex('c00c00010001') + struct.pack('!IH', 0, 4) + socket.inet_aton('198.18.0.7')
+        s.sendto(header + query[12:end] + answer, peer)
+""")
     start("dnsmasq", "-k", "--no-resolv", "--no-hosts", "--bind-interfaces", "--user=root",
-          "--listen-address=127.1.1.1", "--address=/localhost/127.0.0.1",
+          "--server=/slow.test/127.0.0.1#15353", "--listen-address=127.1.1.1", "--address=/localhost/127.0.0.1",
           "--address=/blocked.test/" + fake, "--address=/direct.test/93.184.216.35")
     sessions = [awg_session(os.environ["AWG_PEER"], v) for v in (True, False)] if os.getenv("AWG_PEER") else []
     for exchange in sessions:
@@ -208,6 +224,8 @@ while True:
         if mode == "az":
             assert fetch(fake) == p.addr(c, mode)
             assert fetch("blocked.test") == p.addr(c, mode)
+            assert fetch("slow.test") == p.addr(c, mode)
+            print("Delayed AZ DNS answer stayed on the tunnel", flush=True)
             assert fetch("93.184.216.35") == "93.184.216.1"
             assert fetch("direct.test") == "93.184.216.1"
             fetch("198.18.0.8", False)

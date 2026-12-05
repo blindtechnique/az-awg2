@@ -96,6 +96,12 @@ def reality(c, server=False):
     return dict(network="tcp", security="reality", realitySettings=settings)
 
 
+def az_dns(address):
+    # A cold client query includes Reality setup. The server may need its own
+    # lookup when AntiZapret does not cache the answer. Keep both bounded.
+    return dict(servers=[dict(address=address, timeoutMs=10000)], tag="resolver", queryStrategy="UseIPv4")
+
+
 def server(c):
     clients, rules = [], [rule("az-dns", inboundTag=["resolver"])]
     # Xray 26 blocks private and benchmarking destinations by default for
@@ -114,7 +120,7 @@ def server(c):
     return dict(log=dict(loglevel="warning"), stats={},
                 policy=dict(levels={"0": dict(statsUserUplink=True, statsUserDownlink=True)}),
                 api=dict(tag="api", listen="127.0.0.1:10085", services=["StatsService"]),
-                dns=dict(servers=[addr(c, "az", 1)], tag="resolver", queryStrategy="UseIPv4"),
+                dns=az_dns(addr(c, "az", 1)),
                 inbounds=[dict(listen=addr(c, "transit"), port=14443, protocol="vless",
                                settings=dict(clients=clients, decryption="none"), streamSettings=reality(c, True))],
                 outbounds=[dict(protocol="blackhole", tag="deny"),
@@ -136,7 +142,7 @@ def client(c, u, mode, nets):
                outbounds=[proxy])
     if mode == "az":
         dns = addr(c, "az", 1)
-        cfg["dns"] = dict(servers=[dns], queryStrategy="UseIPv4", tag="resolver")
+        cfg["dns"] = az_dns(dns)
         cfg["outbounds"] += [dict(protocol="freedom", tag="direct",
                                  streamSettings=dict(sockopt=dict(domainStrategy="ForceIPv4")),
                                  settings=dict(finalRules=[dict(action="block", ip=[c["fake"]])])),

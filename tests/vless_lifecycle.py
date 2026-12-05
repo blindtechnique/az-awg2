@@ -250,7 +250,12 @@ m.main(m.parser().parse_args(['delete', 'alice']))
         previous = json.loads(run(ctl, "export", "alice"))
         run("bash", str(root / "install.sh"), "--vless-update", *args)
         run(ctl, "doctor")
-        assert previous == json.loads(run(ctl, "export", "alice"))
+        current = json.loads(run(ctl, "export", "alice"))
+        # Only the client DNS deadline changes during this migration.
+        server = current["az"]["dns"]["servers"][0]
+        assert server["timeoutMs"] == 10000
+        current["az"]["dns"]["servers"] = [server["address"]]
+        assert previous == current
         login(previous["vpn"], True)
         run(ctl, "remove")
         print("Pre-transit alpha upgraded without changing credentials", flush=True)
