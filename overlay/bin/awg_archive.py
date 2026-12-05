@@ -282,9 +282,20 @@ def snapshot(folder, etc, dest):
     (folder / "MANIFEST").write_text(PROJECT + " backup format=1 " + str(int(time.time())) + "\n")
 
 
+def current_pki():
+    # Legacy main could stop between renaming easyrsa3 and installing its replacement.
+    old = PKI.with_name(PKI.name + ".old")
+    if not PKI.exists() and old.is_dir():
+        require(not PKI.is_symlink() and not old.is_symlink(), "Проверьте ссылки в каталоге OpenVPN")
+        log(f"Обнаружено прерванное восстановление OpenVPN. Исходные ключи в {old}")
+        return old
+    return PKI
+
+
 def snapshot_extra(folder):
-    if PKI.exists():
-        copy(PKI, folder / "openvpn/easyrsa3")
+    source = current_pki()
+    if source.exists():
+        copy(source, folder / "openvpn/easyrsa3")
     for base, pattern, name in ((AZ, "custom*.sh", "custom"), (AZ / "config", "*.txt", "config"),
                                 (KNOT, "*.lua", "knot"), (KNOT, "kresd.conf", "knot")):
         for path in base.glob(pattern):
@@ -373,7 +384,7 @@ def migrate(config, local, args):
 
 
 def extras(folder):
-    if (PKI / "pki/ca.crt").is_file():
+    if (current_pki() / "pki/ca.crt").is_file():
         require((folder / "openvpn/easyrsa3/pki/ca.crt").is_file(),
                 "В копии нет центра сертификации действующего OpenVPN")
     if (folder / "openvpn/easyrsa3").is_dir():
@@ -667,6 +678,10 @@ def apply(folder, etc, dest, args):
         return
     etc.mkdir(parents=True, exist_ok=True)
     dest.mkdir(parents=True, exist_ok=True)
+    # Only after validation and --plan. Save the real pre-restore PKI in the undo vault.
+    previous_pki = current_pki()
+    if previous_pki != PKI and (folder / "openvpn/easyrsa3").is_dir():
+        previous_pki.rename(PKI)
     marker = etc / ".restore-in-progress"
     vault = Path(tempfile.mkdtemp(prefix=".before-restore-", dir=dest))
     undo = []

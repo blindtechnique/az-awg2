@@ -329,6 +329,23 @@ esac''')
         self.call("awg-backup.sh", "backup", self.file, fail=True)
 
 
+    def test_interrupted_legacy_pki_is_preserved(self):
+        old = self.r / "pki.old"
+        (old / "pki").mkdir(parents=True)
+        key = old / "pki/ca.crt"
+        key.write_text("archived")
+        self.call("awg-backup.sh", "backup", self.file)
+        key.write_text("current")
+        self.restore("--plan")
+        self.assertEqual(key.read_text(), "current")
+        self.env["FAIL"] = "restart"
+        self.restore(fail=True)
+        current = self.r / "pki/pki/ca.crt"
+        self.assertEqual(current.read_text(), "current")
+        del self.env["FAIL"]
+        self.restore()
+        self.assertEqual(current.read_text(), "archived")
+
     def test_pki_and_dns_recovery(self):
         pki = self.r / "pki"
         pki.mkdir()
