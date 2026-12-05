@@ -532,7 +532,55 @@ def verify_live(etc, iface, port):
     require(set(show("peers").split()) == peers, f"Не совпадает список клиентов {iface}")
 
 
+def saved_endpoints(folder, dest, plan, slots, args):
+    """Only edit the private restore stage, before publishing any live changes."""
+    rewrite = args.rewrite_endpoints
+    require(not (rewrite and args.telegram), "Замену сохранённых адресов подтвердите через SSH")
+    for slot in slots:
+        for service, _, port_key, _ in interfaces(plan, slot):
+            paths = sorted((folder / CLIENTS / service).glob("*-am.conf"))
+            if not paths:
+                continue
+            host = plan.get("AWG_ENDPOINT" + slot) or ""
+            if not host:
+                try:
+                    host = run("bash", Path(__file__).with_name("client-awg.sh"), "endpoint-default",
+                               text=True, capture_output=True, timeout=15).stdout.strip()
+                except (OSError, subprocess.SubprocessError):
+                    host = ""
+            if not host:
+                log(f"{service}: общий адрес неизвестен. Проверьте сохранённые Endpoint.")
+                require(not rewrite, "Сначала задайте адрес через --endpoints")
+                continue
+            port = plan[port_key]
+            expected = f"{host}:{port}"
+            different = []
+            for path in paths:
+                try:
+                    old = field(path.read_text(), "Endpoint")
+                except ValueError:
+                    old = ""
+                if old != expected:
+                    different.append(path)
+            if not different:
+                continue
+            log(f"{service}: у {len(different)} сохранённых конфигов адрес отличается от {expected}.")
+            if not rewrite:
+                log("Сохраняю старые адреса, включая повторную выдачу ботом. "
+                    "Для замены добавьте --rewrite-endpoints.")
+                continue
+            import client_endpoints as endpoints
+            checked = endpoints.validate(host)
+            require(checked, "Задайте конкретный адрес")
+            endpoints.rewrite_clients(different, dest, None, lambda _, path, data: atomic(path, data),
+                                      lambda data: endpoints.change_endpoint(data, host=checked, port=port))
+            log(f"Подготовлена замена на {expected} в конфигурациях, ссылках и QR. "
+                "Раздайте файлы заново после восстановления.")
+
+
 def apply(folder, etc, dest, args):
+    require(not Path("/var/lib/az-awg2-update/pending.json").exists(),
+            "Сначала завершите откат обновления AWG")
     config = folder / "amneziawg"
     local = env(etc / "services.env")
     migrate(config, local, args)
@@ -577,6 +625,7 @@ def apply(folder, etc, dest, args):
         # clients() still requires every configured peer to have its private key.
         (folder / CLIENTS).mkdir(parents=True, exist_ok=True)
     timed = clients(folder, services)
+    saved_endpoints(folder, dest, plan, active, args)
     if timed:
         for action in ("is-enabled", "is-active"):
             run("systemctl", action, "--quiet", "awg-expire.timer")
@@ -692,6 +741,8 @@ def main():
     endpoints = restore.add_mutually_exclusive_group()
     endpoints.add_argument("--archive-endpoints", action="store_true", help="Адреса слоёв из архива (по умолчанию)")
     endpoints.add_argument("--local-endpoints", action="store_true")
+    restore.add_argument("--rewrite-endpoints", action="store_true",
+                         help="обновить адреса сохранённых конфигов, ссылок и QR по восстановленному плану")
     restore.add_argument("--replace-layers", action="store_true")
     restore.add_argument("--accept-clients", action="store_true")
     restore.add_argument("--plan", action="store_true")

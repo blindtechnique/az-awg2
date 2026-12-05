@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # fetch-depth: 0 — набор миграции сравнивает текущую ветку с
-      # origin/main, а неглубокий checkout тянет только саму ветку
+      # закреплённой старой версией main, а неглубокий checkout тянет только саму ветку
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0

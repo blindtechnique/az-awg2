@@ -5,6 +5,11 @@ set -euo pipefail
 
 update() {
     (( EUID == 0 )) || { echo "Запустите от root" >&2; exit 1; }
+    if [[ $# == 1 && $1 == --recover ]]; then
+        local runner=/var/lib/az-awg2-update/bin/safe_update.py
+        [[ -f "$runner" ]] || { echo "Нет локального журнала обновления" >&2; exit 1; }
+        exec python3 -EsB "$runner" --recover
+    fi
     (( $# <= 1 )) || { echo "Укажите только ветку обновления" >&2; exit 2; }
     menu=0
     if [[ ${1:-} == --menu ]]; then

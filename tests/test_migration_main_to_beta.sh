@@ -12,7 +12,8 @@
 # самой main: только он канонический, и только с ним сравнение честное.
 #
 #   bash tests/test_migration_main_to_beta.sh [ветка-эталон]
-BASE_REF="${1:-origin/main}"
+# Последний проверенный старый main. После слияния origin/main уже выдаёт новые файлы.
+BASE_REF="${1:-5b6e3fbd16f2857ff26f14118294368ec57f9de7}"
 fail=0
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 cd "$ROOT" || exit 1

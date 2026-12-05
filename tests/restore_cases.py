@@ -291,8 +291,19 @@ esac''')
         self.restore(fail=True)
         self.assertFalse(self.marker.exists())
         del self.env["FAIL"]
+        old = self.profile.read_bytes()
         self.restore("--local-endpoints")
         self.assertIn("here.example", self.s.read_text())
+        self.assertEqual(self.profile.read_bytes(), old)
+        for name in ("client_endpoints.py", "bot_upgrade.py", "awg-export.py"):
+            shutil.copyfile(BIN / name, self.d / name)
+        flags = ("--local-endpoints", "--rewrite-endpoints")
+        self.restore(*flags, "--plan")
+        self.assertEqual(self.profile.read_bytes(), old)
+        self.restore(*flags)
+        self.assertEqual(self.profile.read_bytes(), old.replace(b"old.example", b"here.example"))
+        self.assertIn(b"here.example", self.profile.read_bytes())
+        self.assertTrue(self.profile.with_name(self.svc + "-old.vpn").is_file())
 
     def test_optional_legacy_v3(self):
         self.stub("amneziawg-go", "exit 0")

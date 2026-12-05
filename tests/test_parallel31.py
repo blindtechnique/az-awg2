@@ -42,6 +42,9 @@ class Independent(unittest.TestCase):
         self.units.mkdir()
         self.bindir = self.d / "bin"
         self.bindir.mkdir()
+        local_bin = patch.object(p, "BIN", self.bindir)
+        local_bin.start()
+        self.addCleanup(local_bin.stop)
         go = self.d / "amneziawg-go"
         go.write_text("#!/bin/sh\necho v3.1.20261116\n")
         go.chmod(0o700)
@@ -240,6 +243,7 @@ class Independent(unittest.TestCase):
         (repo / "bot").mkdir()
         shutil.copy(ROOT.parent / "bot/awg_bot.py", repo / "bot")
         (self.d / "up.sh").touch()
+        shutil.copyfile(ROOT.parent / "update.sh", repo / "update.sh")
         installer = repo / "install.sh"
         installer.write_text((ROOT.parent / "install.sh").read_text()
                              .replace("/root/antizapret/", str(self.d) + "/")
@@ -298,6 +302,9 @@ esac''',
             os.close(master)
             os.close(slave)
         self.assertEqual(proc.returncode, 0, output)
+        updater = self.bindir / "az-awg2-update"
+        self.assertEqual(updater.read_bytes(), (repo / "update.sh").read_bytes())
+        self.assertTrue(os.access(updater, os.X_OK))
         self.assertNotIn("123:fake", output)
         self.assertIn("Адрес подключения", output)
         self.assertEqual(p.read_state(self.services)["AZ3_PORT"], "52131")

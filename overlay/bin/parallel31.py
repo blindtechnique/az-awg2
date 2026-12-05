@@ -145,7 +145,18 @@ def allocate(old, requested, layers, interactive=False):
     return result
 
 
-def deploy(stack, dest):
+def deploy_updater(stack, dest, bindir):
+    source = ROOT.parent / "update.sh"
+    command = bindir / "az-awg2-update"
+    replace(stack, command, source.read_bytes(), 0o755)
+    if not os.access(command, os.X_OK):
+        raise ValueError(f"Не запускается {command}")
+    branch = branch_name()
+    replace(stack, dest / ".layer-branch", (branch + "\n").encode(), 0o644)
+
+
+def deploy(stack, dest, bindir):
+    deploy_updater(stack, dest, bindir)
     for name in ("clients", "bot.env", "install-state.env", "expiry.tsv"):
         path = dest / name
         if path.exists() or path.is_symlink():
@@ -153,7 +164,7 @@ def deploy(stack, dest):
     # Only management code. No package installation, kernel reload, global timers
     # or replacement of the running Go executable.
     names = [
-        "awg_archive.py", "awg_state.py", "awg-backup.sh",
+        "awg_archive.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh",
         "awg-doctor.sh",
         "awg-export.py",
         "awg-obfuscation.sh",
@@ -175,6 +186,12 @@ def deploy(stack, dest):
             (ROOT / "obfuscation/awg3_obfuscate.py").read_bytes(), 0o755)
     replace(stack, dest / "awg_obfuscate.py",
             (ROOT / "obfuscation/awg_obfuscate.py").read_bytes(), 0o755)
+
+    if shutil.which("git"):
+        rev = subprocess.run(["git", "-C", ROOT.parent, "rev-parse", "HEAD"],
+                             capture_output=True, text=True)
+        if rev.returncode == 0:
+            replace(stack, dest / ".layer-rev", rev.stdout.encode(), 0o644)
 
 
 def branch_name():
@@ -206,12 +223,6 @@ def prepare_runtime(stack, dest, units, bindir):
     if not os.path.lexists(doctor):
         doctor.symlink_to(dest / "awg-doctor.sh")
         stack.callback(doctor.unlink, missing_ok=True)
-    replace(stack, dest / ".layer-branch", (branch_name() + "\n").encode(), 0o644)
-    if shutil.which("git"):
-        rev = subprocess.run(["git", "-C", ROOT.parent, "rev-parse", "HEAD"],
-                             capture_output=True, text=True)
-        if rev.returncode == 0:
-            replace(stack, dest / ".layer-rev", rev.stdout.encode(), 0o644)
 
 
 def choose(title, choices, default):
@@ -374,6 +385,7 @@ def configure_ports(args, etc=ETC, dest=DEST):
 def refresh_bot_code(dest, stack):
     # Older bots show only the AntiZapret host. Refresh code without editing
     # bot.env, administrator IDs or systemd settings.
+    deploy_updater(stack, dest, BIN)
     script = dest / "bot/awg_bot.py"
     if (UNITS / "awg-bot.service").is_file() and script.is_file():
         code = (ROOT.parent / "bot/awg_bot.py").read_bytes()
@@ -387,7 +399,7 @@ def refresh_client_tools(dest, stack):
         if path.exists() or path.is_symlink():
             protect(path)
     # A VPS upgrading from main may still have a client generator that ignores overrides.
-    for name in ("client-awg.sh", "awg-export.py", "awg_archive.py", "awg_state.py", "awg-backup.sh", "awg-doctor.sh",
+    for name in ("client-awg.sh", "awg-export.py", "awg_archive.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh", "awg-doctor.sh",
                  "awg-doctor-deep.py", "awg3-uapi.py"):
         source = ROOT / "bin" / name
         target = dest / name
@@ -510,7 +522,7 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
         if not args.plan:
             edits = bot_upgrade.prepare(dest, units, interactive, branch_name())
             with ExitStack() as stack:
-                deploy(stack, dest)
+                deploy(stack, dest, bindir)
                 if fields:
                     replace(stack, services, merge_state(services.read_text(), fields).encode())
                 client_endpoints.apply(rewrites, dest, stack, replace)
@@ -567,7 +579,7 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
     meta = f"META_PRESET={preset}\nMETA_TEMPLATE={template}\nMETA_FP={fp}\nMETA_HOST={host}\nMETA_MTU={mtu}\n"
     with ExitStack() as rollback:
         prepare_runtime(rollback, dest, units, bindir)
-        deploy(rollback, dest)
+        deploy(rollback, dest, bindir)
         replace(rollback, paths[0], (gen.to_env(profile) + "\n").encode())
         replace(rollback, paths[1], meta.encode())
         for svc, iface, prefix, port, net in targets:
@@ -679,9 +691,13 @@ def main():
             lock_path = Path(os.environ.get("AWG_LOCK", LOCK)) if args.refresh_bot else LOCK
             with lock_path.open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if (Path("/var/lib/az-awg2-update/pending.json").exists()
+                        and os.environ.get("AWG_RECOVERY_OWNER") != "az-awg2"):
+                    raise ValueError("Сначала завершите откат обновления AWG")
                 if args.refresh_bot:
                     edits = bot_upgrade.prepare(DEST, UNITS, sys.stdin.isatty() and not args.defaults, branch_name())
                     with ExitStack() as stack:
+                        deploy_updater(stack, DEST, BIN)
                         bot_upgrade.apply(edits, stack, replace, run)
                         stack.pop_all()
                 else:

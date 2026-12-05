@@ -35,7 +35,7 @@ class Update(unittest.TestCase):
             az.start()
             self.addCleanup(az.stop)
         self.fault = ""
-        for mock in (patch.multiple(su, ETC=self.root / "etc", DEST=self.root / "opt",
+        for mock in (patch.multiple(su, JOURNAL=self.root / "journal", ETC=self.root / "etc", DEST=self.root / "opt",
                                     UNIT=self.system / "awg-bot.service", LOCK=self.root / "lock",
                                     active=self.running.__contains__, run=self.command),
                      patch.multiple(su.rollback, LOCAL=self.local, SYSTEM=self.system, enabled=self.enabled.__contains__),
@@ -64,9 +64,9 @@ class Update(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, args)
             if args[1] in ("restart", "start"):
                 self.running.add(args[2])
-            if args[1] == "enable":
+            if args[1] == "enable" and "--now" not in args:
                 self.enabled.add(args[2])
-            if args[1] == "disable":
+            if args[1] == "disable" and "--now" not in args:
                 self.enabled.discard(args[2])
             if args[1] == "stop":
                 self.running.discard(args[2])
@@ -86,7 +86,7 @@ class Update(unittest.TestCase):
             ar.include_legacy_bot(stage / ar.STATE, su.UNIT)
             key = su.DEST / ".backup-signing-key"
             ar.seal(stage, key)
-            ar.publish(stage, args[3], False)
+            ar.publish(stage, args[3], bool(os.environ.get("BACKUP_PASS")))
             if self.fault == "signature":
                 key.write_bytes(os.urandom(32))
         elif args[2] == "--update":
@@ -129,6 +129,137 @@ class Update(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, args)
             if self.fault == "client":
                 (su.DEST / "clients/old.conf").write_text("modified")
+
+    def test_revocation_on_success(self):
+        self.cross_deadline(False)
+
+    def test_revocation_on_rollback(self):
+        self.cross_deadline(True)
+
+    def cross_deadline(self, fail):
+        # Timer is inactive. Only the update transaction can revoke this key.
+        server = su.ETC / "wg.conf"
+        server.write_text("[Interface]\nPrivateKey = server\n[Peer]\nPublicKey = pub-phone\n")
+        client = su.DEST / "clients/vpn/vpn-phone-am.conf"
+        client.parent.mkdir()
+        client.write_text("[Interface]\nPrivateKey = phone\n")
+        for ext in (".vpn", ".png", "-vpn.png"):
+            client.with_name("vpn-phone" + ext).write_text("private")
+        ledger = su.DEST / "expiry.tsv"
+        ledger.write_text("phone\tvpn\t2000000000\n")
+        now = [1999999999]
+
+        def command(*args, **kw):
+            if args[1] == su.DEST / "awg-doctor.sh":
+                now[0] += 2
+            if args[1:3] == ("restart", "unit"):
+                self.assertNotIn("pub-phone", server.read_text())
+            return self.command(*args, **kw)
+
+        with patch.object(su.time, "time", side_effect=lambda: now[0]), \
+             patch.object(ar, "pubkey", lambda data: "pub-" + ar.field(data, "PrivateKey")), \
+             patch.object(su, "run", command):
+            if fail:
+                self.fault = "doctor"
+                with self.assertRaises(su.UpdateFailure) as result:
+                    su.main(ROOT)
+                self.assertEqual(result.exception.code, 2)
+            else:
+                su.main(ROOT)
+        self.assertIn(("restart", "unit"), self.ctl)
+        self.assertFalse(list(client.parent.iterdir()))
+        self.assertFalse(ledger.read_text().strip())
+        self.assertNotIn("pub-phone", server.read_text())
+
+    def interrupt(self):
+        def crash(*args, **kw):
+            result = self.command(*args, **kw)
+            if args[2:3] == ("--update",):
+                (su.ETC / "services.env").write_text("damaged")
+                raise SystemExit(137)
+            return result
+        with patch.object(su, "run", crash), self.assertRaises(SystemExit):
+            su.main(ROOT)
+        self.assertTrue((su.JOURNAL / "pending.json").exists())
+        self.assertTrue((su.JOURNAL / "bin/safe_update.py").exists())
+        self.assertIn(("enable", "--now", su.WATCH + ".timer"), self.ctl)
+
+    def test_resume_after_crash_and_second_interruption(self):
+        self.interrupt()
+        with self.assertRaisesRegex(RuntimeError, "завершите откат"):
+            su.main(ROOT)
+        with patch.object(su.rollback, "restore", side_effect=SystemExit(137)), self.assertRaises(SystemExit):
+            su.main("--automatic")
+        with self.assertRaises(su.UpdateFailure) as result:
+            su.main("--automatic")
+        self.assertEqual(result.exception.code, 2)
+        self.assertEqual((su.ETC / "services.env").read_text(), "PORT=123\n")
+        self.assertEqual((su.DEST / "awg-doctor.sh").read_text(), "old doctor")
+        self.assertFalse((su.JOURNAL / "pending.json").exists())
+        su.main("--automatic")
+        self.assertEqual(self.calls.count("recheck"), 1)
+
+    def test_encrypted_resume_waits_for_password(self):
+        os.environ["BACKUP_PASS"] = "only-in-memory"
+        self.interrupt()
+        self.assertNotIn("only-in-memory", (su.JOURNAL / "pending.json").read_text())
+        with self.assertRaises(su.UpdateFailure) as result:
+            su.main("--automatic")
+        self.assertEqual(result.exception.code, 3)
+        self.assertTrue((su.JOURNAL / "manual").exists())
+        su.main("--automatic")
+        self.assertNotIn(("restart", "unit"), self.ctl)
+        os.environ["BACKUP_PASS"] = "wrong"
+        with self.assertRaises(su.UpdateFailure) as result:
+            su.main("--recover")
+        self.assertEqual(result.exception.code, 3)
+        os.environ["BACKUP_PASS"] = "only-in-memory"
+        with self.assertRaises(su.UpdateFailure) as result:
+            su.main("--recover")
+        self.assertEqual(result.exception.code, 2)
+        self.assertFalse((su.JOURNAL / "manual").exists())
+
+    def test_recovery_waits_for_update_lock(self):
+        self.interrupt()
+        with su.LOCK.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                su.main("--automatic")
+        self.assertNotIn(("restart", "unit"), self.ctl)
+
+    def test_resume_rejects_changed_archive(self):
+        self.interrupt()
+        backup, = self.root.glob("*/backup.tar.gz")
+        backup.write_bytes(b"wrong")
+        with self.assertRaises(su.UpdateFailure) as result:
+            su.main("--recover")
+        self.assertEqual(result.exception.code, 3)
+        self.assertNotIn(("restart", "unit"), self.ctl)
+
+    def test_unknown_new_files_not_deleted_or_reported_clean(self):
+        self.interrupt()
+        extra = su.ETC / "foreign.env"
+        extra.write_text("other service")
+        with self.assertRaises(su.UpdateFailure) as result:
+            su.main("--automatic")
+        self.assertEqual(result.exception.code, 3)
+        self.assertTrue((su.JOURNAL / "pending.json").exists())
+        self.assertEqual(extra.read_text(), "other service")
+        extra.unlink()
+        with self.assertRaises(su.UpdateFailure) as result:
+            su.main("--recover")
+        self.assertEqual(result.exception.code, 2)
+
+    def test_signal_waits_for_child_then_rolls_back(self):
+        def stop(*args, **kw):
+            if args[2:3] == ("--update",):
+                su.request_stop(15, None)
+            return self.command(*args, **kw)
+        with patch.object(su, "run", stop), self.assertRaises(su.UpdateFailure) as result:
+            su.main(ROOT)
+        self.assertEqual(result.exception.code, 2)
+        self.assertEqual(self.calls, ["backup", "update", "recheck", "live"])
+
 
     def test_success(self):
         su.main(ROOT)

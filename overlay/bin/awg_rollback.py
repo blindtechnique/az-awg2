@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Local rollback for this invocation only. Never apply paths from an imported backup."""
+"""Local rollback for an update and its journal. Never apply paths from an imported backup."""
 import filecmp
 import json
 import os

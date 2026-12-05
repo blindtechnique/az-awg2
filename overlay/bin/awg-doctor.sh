@@ -917,6 +917,7 @@ if [ "$DEEP" = 1 ]; then
             while IFS='|' read -r status message; do
                 case "$status" in
                     OK) ok "$message" ;;
+                    NOTICE) warn "$message" ;;
                     WARN) if [ "$STRICT" = 1 ]; then bad "$message"; else warn "$message"; fi ;;
                     FAIL) bad "$message" ;;
                     *) bad "неверный ответ локального deep-теста" ;;
@@ -926,6 +927,8 @@ if [ "$DEEP" = 1 ]; then
             bad "не удалось запустить локальный deep-тест" "проверь поставку awg-doctor-deep.py и Python"
         fi
     }
+    if [ "$LAYER2" = 1 ]; then probe_tunnel antizapret "${AZ_IFACE:-antizapret}" "${AZ_SUBNET:-10.29.8}.1"; fi
+    if [ "$LAYER3" = 1 ]; then probe_tunnel antizapret3 "${AZ3_IFACE:-antizapret-awg3}" "${AZ3_SUBNET:-10.29.10}.1"; fi
     if [ "$LAYER2" = 1 ]; then probe_tunnel vpn "${VPN_IFACE:-vpn}" "${VPN_SUBNET:-10.28.8}.1"; fi
     if [ "$LAYER3" = 1 ]; then probe_tunnel vpn3 "${VPN3_IFACE:-vpn-awg3}" "${VPN3_SUBNET:-10.28.10}.1"; fi
     if [ "${LAYER31:-0}" = 1 ]; then

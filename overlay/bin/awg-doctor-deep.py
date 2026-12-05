@@ -113,15 +113,15 @@ def prepare_config(source, target, layer):
         lines.append(line)
     if peers != 1 or not address or not endpoint:
         raise ProbeError("неполный конфиг временного клиента")
+    target.touch(mode=0o600, exist_ok=False)
     target.write_text("\n".join(lines) + "\n")
-    target.chmod(0o600)
     return address, mtu, endpoint, extra
 
 
 class Probe:
     def __init__(self, service, iface, gateway, awg_dir, dest, run_dir="/run"):
         self.service, self.iface = service, iface
-        self.layer = 3 if service != "vpn" else 2
+        self.layer = 2 if service in ("vpn", "antizapret") else 3
         self.gateway = str(ipaddress.IPv4Address(gateway))
         self.awg_dir, self.dest, self.run_dir = map(Path, (awg_dir, dest, run_dir))
         self.name = "doc" + secrets.token_hex(4)
@@ -254,6 +254,13 @@ class Probe:
                 raise ProbeError("тестовый интерфейс не вернул состояние единственного пира")
             if int(stamps[0]) > 0:
                 self.report("OK", f"локальный handshake проходит ({self.service})")
+                ping = self.net("проверка шлюза через туннель",
+                                ["ping", "-n", "-c", "2", "-W", "2", self.gateway],
+                                required=False, timeout=7)
+                if ping.returncode:
+                    self.report("NOTICE", f"{self.service}: шлюз не ответил на ICMP. Проверьте передачу данных и firewall")
+                else:
+                    self.report("OK", f"{self.service}: шлюз отвечает через туннель")
                 return
             time.sleep(1)
         raise ProbeError("локальный handshake не получен за 30 с; клиент запущен, "
@@ -338,7 +345,7 @@ class Probe:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("service", choices=("vpn", "vpn3", "vpn31", "antizapret31"))
+    parser.add_argument("service", choices=("vpn", "vpn3", "vpn31", "antizapret", "antizapret3", "antizapret31"))
     parser.add_argument("iface")
     parser.add_argument("gateway")
     parser.add_argument("awg_dir")

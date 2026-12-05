@@ -538,6 +538,14 @@ case "${1:-}" in
             || { log "состояние слоя занято — пропускаю тик"; exit 0; } ;;
 esac
 
+# A watchdog may be about to restore the previous roster after a crash.
+case "${1:-}" in
+    add|del|regen-all|expire-check)
+        if [[ -f /var/lib/az-awg2-update/pending.json && ${AWG_RECOVERY_OWNER:-} != az-awg2 ]]; then
+            die "Сначала завершите откат обновления AWG (az-awg2-update --recover)"
+        fi ;;
+esac
+
 case "${1:-}" in
     add)
         [ $# -ge 2 ] || die "Укажи имя: add <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31] [--ttl 2h]"

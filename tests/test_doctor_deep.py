@@ -272,7 +272,7 @@ class DeepTest(unittest.TestCase):
         doctor = (ROOT / "overlay/bin/awg-doctor.sh").read_text()
         self.assertIn('"$OVERLAY/bin/awg-doctor-deep.py"', install)
         self.assertIn('python3 "$deep_impl" "$DOC_SVC"', doctor)
-        for service in ('vpn', 'vpn3', 'vpn31', 'antizapret31'):
+        for service in ('vpn', 'vpn3', 'vpn31', 'antizapret', 'antizapret3', 'antizapret31'):
             self.assertIn(f'probe_tunnel {service} ', doctor)
 
     def test_dns_lookup_is_bounded_and_numeric_address_needs_no_dns(self):
