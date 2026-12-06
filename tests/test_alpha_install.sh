@@ -37,6 +37,28 @@ eval "$(sed -n '/^    export HOME=/,/^    export GOMODCACHE=/p' "$src")"
 [[ $HOME == /root && $GOCACHE == /root/.cache/go-build && $GOMODCACHE == /root/go/pkg/mod ]]
 ! grep -q 'trusted=yes' install.sh
 grep -q 'ExecStart=openvpn ' patches/base-install.patch
+# Exercise the actual Knot edits in the pinned upstream patch, in a private tree.
+sed -n '/^+policy_file=/,/^+sed -i -z /{s/^+//;s|/usr/lib/|usr/lib/|g;p;}' \
+    patches/base-install.patch >"$tmp/policy.sh"
+(
+    cd "$tmp"
+    standard=usr/lib/knot-resolver/kres_modules/policy.lua
+    multi=usr/lib/aarch64-linux-gnu/knot-resolver/kres_modules/policy.lua
+    mkdir -p "$(dirname "$standard")" "$(dirname "$multi")"
+    printf 'function policy.PASS(state, _)\nreturn state\nend\n' >"$multi"
+    cp "$multi" "$standard"
+    dpkg-query() { printf '%s\n' "$multi"; }
+    . ./policy.sh
+    grep -q 'return nil' "$standard"
+    grep -q 'return state' "$multi"
+    mv "$standard" old.lua
+    . ./policy.sh
+    grep -q 'return nil' "$multi"
+    dpkg-query() { printf '%s\n' "$multi" "$multi"; }
+    if ( . ./policy.sh ) 2>/dev/null; then exit 1; fi
+    dpkg-query() { return 1; }
+    if ( . ./policy.sh ) 2>/dev/null; then exit 1; fi
+)
 grep -q '^LimitNOFILE=65536' vless/units.py
 bash install.sh --vless-https --host new.example.org --port 9443 --plan >"$tmp/plan"
 grep -q 'listen 9443 ssl' "$tmp/plan"

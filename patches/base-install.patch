@@ -205,7 +205,21 @@
 +rm -rf ${AZ_BASE_SOURCE:?}/stage
  
  # Настраиваем DNS в AntiZapret VPN
-@@ -779,6 +691,4 @@
+@@ -718,5 +630,11 @@
+ # Изменяем поведение Knot Resolver
+-sed -i '/function policy\.PASS(state, _)/,/^end$/s/return state/return nil/' /usr/lib/knot-resolver/kres_modules/policy.lua
+-sed -i -z -E 's/policy\.DENY_MSG\([^)]*kres\.extended_error\.NOTSUP[^)]*\)/policy.DENY/g' /usr/lib/knot-resolver/kres_modules/policy.lua
++policy_file=/usr/lib/knot-resolver/kres_modules/policy.lua
++if [[ ! -f "$policy_file" ]]; then
++    # В пакете Ubuntu путь включает архитектуру.
++    policy_file=$(dpkg-query -L knot-resolver | grep -E '^/usr/lib/[^/]+/knot-resolver/kres_modules/policy\.lua$' || true)
++    [[ -f "$policy_file" ]] || { echo "Не найден однозначный путь к policy.lua в пакете knot-resolver" >&2; exit 1; }
++fi
++sed -i '/function policy\.PASS(state, _)/,/^end$/s/return state/return nil/' "$policy_file"
++sed -i -z -E 's/policy\.DENY_MSG\([^)]*kres\.extended_error\.NOTSUP[^)]*\)/policy.DENY/g' "$policy_file"
+
+ # Загружаем и создаем списки исключений
+@@ -779,6 +697,4 @@
  fi
  
 -# Перезагружаем

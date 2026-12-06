@@ -145,17 +145,20 @@ case "$out" in
 esac
 
 # ═══════════════════════════════════════════════════════════════════════════
-head_ "6. Нечем вывести ключ — молчим, а не выдумываем"
+head_ "6. Без awg предупреждаем и пропускаем сверку ключей"
 D="$WORK/f"; mk "$D" SRV PUB-SRV K1:10.29.9.2
 peers_of "$D"
-out="$( PATH="$WORK/empty:$PATH"
-        mkdir -p "$WORK/empty"
+mkdir -p "$WORK/empty"
+# До проверки command -v нужны только встроенные команды Bash.
+# Установленный на стенде awg не должен попасть в этот сценарий.
+out="$( PATH="$WORK/empty"
         ok() { printf 'OK %s\n' "$*"; }; bad() { printf 'BAD %s\n' "$*"; }
         warn() { printf 'WARN %s\n' "$*"; }
         eval "$FN"; check_peers "$D/etc/antizapret-awg.conf" "$D/clients" antizapret-awg )"
 case "$out" in
     *BAD*) bad "отсутствие awg названо поломкой сервера" "$out" ;;
-    *) ok "поломкой не названо" ;;
+    *"WARN antizapret-awg: нет awg"*) ok "сверка пропущена с предупреждением" ;;
+    *) bad "нет предупреждения о пропущенной сверке" "$out" ;;
 esac
 
 head_ "7. Клиентский файл без приватного ключа — не наш формат, пропускаем"
