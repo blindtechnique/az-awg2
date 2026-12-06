@@ -1493,7 +1493,7 @@ async def vl_menu(c, state, action):
                 [("Happ · AntiZapret + полный VPN", "vl:happfull:" + name)],
                 [("v2rayNG · AntiZapret", "vl:v2rayng:" + name)],
                 [("v2rayNG · AntiZapret с TUN Xray", "vl:v2rayng-tun:" + name)],
-                [("sing-box · AntiZapret (Android и iOS)", "vl:singbox:" + name)],
+                [("sing-box · AntiZapret", "vl:singbox:" + name)],
                 [("JSON и ссылка · AntiZapret", "vl:send:" + name)],
                 [("JSON и ссылка · полный VPN", "vl:sendvpn:" + name)],
                 back("vl:user:" + name)]))

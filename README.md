@@ -12,7 +12,7 @@
 [![Telegram bot](https://img.shields.io/badge/Telegram-бот-26A5E4?logo=telegram&logoColor=white)](#telegram-бот)
 [![Based on AntiZapret-VPN](https://img.shields.io/badge/based%20on-AntiZapret--VPN-555)](https://github.com/GubernievS/AntiZapret-VPN)
 
-Штатные OpenVPN и WireGuard продолжают работать. Действующие профили AWG 3.0 сохраняются. Для Happ и v2rayNG доступны персональные подписки. Для Android и iOS есть [подписка sing-box](vless/README.md#sing-box-для-android-и-ios).
+Штатные OpenVPN и WireGuard продолжают работать. Действующие профили AWG 3.0 сохраняются. Для Happ, v2rayNG и [sing-box](vless/README.md#sing-box) доступны персональные подписки.
 
 </div>
 
@@ -318,7 +318,7 @@ if command -v awg-doctor >/dev/null; then awg-doctor; fi
 
 В Happ и v2rayNG сервер называется **AntiZapret**. Имя группы задаётся в **Настройки VLESS → Название подписки**. v2rayNG 2.4.5 берёт его из новой ссылки при импорте. Если группа уже создана, её можно переименовать в приложении. Старая ссылка продолжит работать.
 
-Для [sing-box на Android и iOS](vless/README.md#sing-box-для-android-и-ios) выберите **Скачать конфиг → sing-box**, отсканируйте QR и подтвердите добавление удалённого профиля. Подписка содержит только AntiZapret. На Android с sing-box 1.14.7 проверены импорт, обновление и работа через Wi-Fi и МТС без ручных настроек. На iPhone проверка пока не проводилась.
+Для [sing-box](vless/README.md#sing-box) выберите **Скачать конфиг → sing-box**, отсканируйте QR и подтвердите добавление удалённого профиля. Подписка содержит только AntiZapret. На Android с sing-box 1.14.7 проверены импорт, обновление и работа через Wi-Fi и МТС без ручных настроек. На iPhone проверка пока не проводилась.
 
 Профиль Android использует локальный FakeDNS для выборочной маршрутизации. Обычная ссылка `vless://` полного VPN не переносит правила AntiZapret.
 
@@ -440,7 +440,7 @@ awg-doctor
 - [Что проверяет Доктор](CONSISTENCY.md) и [совместимость версий AmneziaWG](tests/interop/README.md).
 - [История изменений](CHANGELOG.md) и [порядок выпуска](RELEASE.md).
 
-Для локальной проверки на отдельном Linux-стенде запустите `bash tests/run.sh`. Для сетевых тестов и проверки разных версий движков см. [стенд AWG](tests/interop/README.md) и [проверки VLESS](vless/README.md#проверки).
+Для локальной проверки на отдельном Linux-стенде запустите `bash tests/run.sh`. При каждом пуше в `alpha` отдельно запускается [сетевой стенд GitHub Actions](https://github.com/blindtechnique/az-awg2/actions/workflows/alpha-network.yml). Он проверяет работу AWG во время изменений VLESS, маршруты и восстановление DNS. См. [стенд AWG](tests/interop/README.md) и [проверки VLESS](vless/README.md#проверки).
 
 Проект использует [AntiZapret VPN](https://github.com/GubernievS/AntiZapret-VPN), [AmneziaWG](https://github.com/amnezia-vpn) и [Xray-core](https://github.com/XTLS/Xray-core). Идеи для установки и обфускации заимствованы у [amneziawg-installer](https://github.com/bivlked/amneziawg-installer) и [AmneziaWG-Architect](https://github.com/Vadim-Khristenko/AmneziaWG-Architect).
 
