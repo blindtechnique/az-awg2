@@ -69,7 +69,7 @@ def exercise(tmp, ips, sessions, app_dns):
     src.parent.mkdir(exist_ok=True)
     src.write_text(ips.read_text())
     with open("/etc/hosts", "a") as hosts:
-        hosts.write("\n93.184.216.34 lab.test\n")
+        hosts.write("\n93.184.216.34 lab.test\n93.184.216.1 vpn.example\n")
     shim = tmp / "systemctl"
     shim.write_text(SYSTEMCTL)
     shim.chmod(0o755)
@@ -92,7 +92,12 @@ def exercise(tmp, ips, sessions, app_dns):
         settings = json.loads(run(ctl, "settings"))
         import ipaddress
         backend = str(ipaddress.ip_network(settings["transit"])[2])
-        cfg["outbounds"][0]["settings"]["vnext"][0].update(address="127.0.0.1" if public_port else backend, port=public_port or 14443)
+        endpoint = cfg["outbounds"][0]["settings"]["vnext"][0]
+        if public_port:
+            assert endpoint["address"] == "vpn.example"
+            endpoint["port"] = public_port
+        else:
+            endpoint.update(address=backend, port=14443)
         mode = "az" if "routing" in cfg else "vpn"
         target = target or ("blocked.test" if mode == "az" else "93.184.216.34")
         expected_source = expected_source or str(ipaddress.ip_network(settings[mode])[2])
@@ -404,13 +409,35 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     # Exercise the real socket proxy with both ListenStream descriptors.
     import ipaddress
     backend = str(ipaddress.ip_network(plan["transit"])[2])
-    with subprocess.Popen(["systemd-socket-activate", "-l", f"127.0.0.1:{plan['port']}",
-                           "-l", "127.0.0.1:28443", "/usr/lib/systemd/systemd-socket-proxyd",
+    with subprocess.Popen(["systemd-socket-activate", "-l", f"93.184.216.1:{plan['port']}",
+                           "-l", "93.184.216.1:28443", "/usr/lib/systemd/systemd-socket-proxyd",
                            backend + ":14443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proxy:
         try:
             time.sleep(.3)
             login(latest["vpn"], True, public_port=plan["port"])
             login(latest["vpn"], True, public_port=28443)
+            # The advertised entry, subscription host and observed WAN source
+            # can all differ. Model an existing provider SNAT in the lab only.
+            outgoing = "93.184.216.2"
+            nat = ["iptables", "-t", "nat"]
+            rule = ["POSTROUTING", "-s", "10.28.0.0/15", "-o", "outside",
+                    "-j", "SNAT", "--to-source", outgoing]
+            run("ip", "addr", "add", outgoing + "/32", "dev", "outside")
+            try:
+                run(*nat, "-I", *rule)
+                try:
+                    current = json.loads(run(ctl, "export", "alice"))
+                    assert current["subscription"].startswith("https://sub.example/az/")
+                    for mode in ("az", "vpn"):
+                        assert current[mode]["outbounds"][0]["settings"]["vnext"][0]["port"] == 28443
+                        login(current[mode], True, expected_source=outgoing, public_port=28443)
+                    for exchange in sessions:
+                        exchange()
+                finally:
+                    run(*nat, "-D", *rule)
+            finally:
+                run("ip", "addr", "del", outgoing + "/32", "dev", "outside")
+            print("Separate entry, subscription host and SNAT exit for AZ and VPN, AWG intact", flush=True)
         finally:
             proxy.terminate()
     print("Both retained and new TCP ports accepted the existing VPN profile", flush=True)
