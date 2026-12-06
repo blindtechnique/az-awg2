@@ -91,7 +91,9 @@ VPN_SPLIT=0
 MTU=1320
 MTU3=1280
 EOS
-# Локальный шаблон AntiZapret исключает сетевой запрос к ipify.
+# endpoint-default reads WIREGUARD_HOST. The template alone cannot keep
+# this recovery test offline when the ip stub returns no source address.
+printf 'WIREGUARD_HOST=base.example.org\n' > /root/antizapret/setup
 mkdir -p /etc/wireguard/templates
 printf 'Endpoint = base.example.org:41234\n' > /etc/wireguard/templates/antizapret-client-am.conf
 # профиль, с которым конфиги были выданы
