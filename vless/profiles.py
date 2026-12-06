@@ -12,6 +12,7 @@ from urllib.parse import urlencode, urlsplit
 FLOW = "xtls-rprx-vision"
 # Xray removes this client-only suffix on the wire. Plain Vision rejects UDP/443.
 CLIENT_FLOW = FLOW + "-udp443"
+INBOUND = "clients"
 MODES = ("az", "vpn")
 NAME = r"[A-Za-z0-9_-]{1,32}"
 
@@ -110,20 +111,18 @@ def server(c):
     # remote users. Only the actual AZ pool and its DNS need exceptions.
     allow_dns = dict(action="allow", ip=[addr(c, "az", 1) + "/32"], port=53)
     for mode in MODES:
-        emails = []
+        # The authenticated email is assigned by the server. Keep routing
+        # independent of membership, including when the last user leaves.
+        rules.append(rule(mode, inboundTag=[INBOUND], user=["regexp:^" + NAME + "@" + mode + "$"]))
         for name, u in c["users"].items():
             if active(u):
-                email = name + "@" + mode
-                emails.append(email)
-                clients.append(dict(id=u[mode], email=email, flow=FLOW))
-        if emails:
-            rules.append(rule(mode, user=emails))
+                clients.append(dict(id=u[mode], email=name + "@" + mode, flow=FLOW))
     # The DNS outbound must not recursively invoke the built-in resolver.
     return dict(log=dict(loglevel="warning"), stats={},
                 policy=dict(levels={"0": dict(statsUserUplink=True, statsUserDownlink=True)}),
-                api=dict(tag="api", listen="127.0.0.1:10085", services=["StatsService"]),
+                api=dict(tag="api", listen="127.0.0.1:10085", services=["StatsService", "HandlerService"]),
                 dns=az_dns(addr(c, "az", 1)),
-                inbounds=[dict(listen=addr(c, "transit"), port=14443, protocol="vless",
+                inbounds=[dict(tag=INBOUND, listen=addr(c, "transit"), port=14443, protocol="vless",
                                settings=dict(clients=clients, decryption="none"), streamSettings=reality(c, True))],
                 outbounds=[dict(protocol="blackhole", tag="deny"),
                            dict(protocol="freedom", tag="az-dns", sendThrough=addr(c, "az"),

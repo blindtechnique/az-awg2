@@ -1258,6 +1258,8 @@ async def vl_name(m: Message, state: FSMContext):
             await vl_send(m, parts[0])
     except (RuntimeError, ValueError, OSError):
         await m.answer("Клиент уже создан. Проверьте выдачу в его карточке.")
+    finally:
+        await m.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
 
 
 async def vl_menu(c, state, action):

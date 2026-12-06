@@ -208,8 +208,50 @@ def ready():
     raise ValueError("Xray не ответил на локальный Stats API")
 
 
+def api(command, *args, data=None):
+    return net.run("ip", "netns", "exec", net.NS, XR, "api", command,
+                   "--server=127.0.0.1:10085", *args, data=data)
+
+
+def accounts(server):
+    return {u["email"]: (u["id"], u["flow"])
+            for u in server["inbounds"][0]["settings"]["clients"]}
+
+
+def running_accounts():
+    # Never log API output. It contains credentials for both profiles.
+    rows = json.loads(api("inbounduser", "-tag=" + p.INBOUND)).get("users") or []
+    result = {u["email"]: (u["account"]["id"], u["account"].get("flow")) for u in rows}
+    p.require(len(result) == len(rows), "Повтор учётной записи Xray")
+    return result
+
+
+def verify_accounts():
+    p.require(running_accounts() == accounts(json.loads(SERVER.read_bytes())),
+              "Список клиентов Xray расходится с server.json")
+
+
+def reconcile(server):
+    wanted = accounts(server)
+    current = running_accounts()
+    remove = [name for name in current if current[name] != wanted.get(name)]
+    add = [dict(email=name, id=uid, flow=flow) for name, (uid, flow) in wanted.items()
+           if current.get(name) != (uid, flow)]
+    # Remove first, including replacements under the same name. Bound argv
+    # and terminate option parsing for valid names starting with a dash.
+    for i in range(0, len(remove), 100):
+        api("rmu", "-tag=" + p.INBOUND, "--", *remove[i:i + 100])
+    if add:
+        inbound = dict(tag=p.INBOUND, protocol="vless", port=14443,
+                       settings=dict(decryption="none", clients=add))
+        api("adu", "stdin:", data=json.dumps(dict(inbounds=[inbound])))
+    # CLI success alone does not guarantee every operation in a batch worked.
+    if remove or add:
+        p.require(running_accounts() == wanted, "Xray не подтвердил состав клиентов")
+
+
 def counters():
-    raw = net.run("ip", "netns", "exec", net.NS, XR, "api", "statsquery", "--server=127.0.0.1:10085")
+    raw = api("statsquery")
     return {r["name"]: int(r.get("value", 0)) for r in json.loads(raw).get("stat") or []}
 
 
@@ -222,14 +264,60 @@ def close_access():
 def generation():
     invocation = system("show", "--property=InvocationID", "--value", CORE).strip()
     p.require(re.fullmatch("[0-9a-f]{32}", invocation) and int(invocation, 16), "Нет идентификатора запуска Xray")
-    return encode(dict(invocation=invocation, release=str(CURRENT.readlink()),
-                       config=hashlib.sha256(SERVER.read_bytes()).hexdigest()))
+    return config_generation(SERVER.read_bytes(), invocation, str(CURRENT.readlink()))
+
+
+def config_generation(data, invocation, release):
+    marker = dict(invocation=invocation, release=release, config=hashlib.sha256(data).hexdigest())
+    static = json.loads(data)
+    # Preserve the old marker format when rolling back the first upgrade.
+    if "HandlerService" in static.get("api", {}).get("services", []):
+        static["inbounds"][0]["settings"]["clients"] = []
+        marker["static"] = hashlib.sha256(encode(static)).hexdigest()
+    return marker
+
+
+def serving(c):
+    return live(CORE) and live(ENTRY) and live(TIMER) and live(SUB) == bool(c["base"])
 
 
 def applied(c):
     marker = ETC / "active.json"
-    return (marker.exists() and live(CORE) and live(ENTRY) and live(TIMER)
-            and live(SUB) == bool(c["base"]) and marker.read_bytes() == generation())
+    return marker.exists() and serving(c) and marker.read_bytes() == encode(generation())
+
+
+def hot_generation(c, files, recovering):
+    marker = ETC / "active.json"
+    if not marker.exists() or not SERVER.exists() or not serving(c):
+        return None
+    previous = json.loads(marker.read_bytes())
+    disk = generation()
+    target = config_generation(files[SERVER], disk["invocation"], disk["release"])
+    # A killed hot writer may already have replaced server.json. Only the
+    # membership digest can differ, never the running service or its routing.
+    if not recovering and previous != disk:
+        return None
+    for key in ("invocation", "release", "static"):
+        if key not in disk or previous.get(key) != disk[key] or disk[key] != target.get(key):
+            return None
+    return target
+
+
+def publish_users(c, files, changed, target, pending):
+    # Persist intent before editing the live ACL. A service starting mid-write
+    # must load the target credentials. Publish subscription links last.
+    write(pending, encode(c))
+    if SERVER in changed:
+        write(SERVER, files[SERVER])
+    reconcile(json.loads(files[SERVER]))
+    p.require(generation() == target and serving(c), "Во время применения сменился запуск Xray")
+    if STATE in changed:
+        write(STATE, files[STATE])
+    if FEED in changed:
+        write(FEED, files[FEED])
+    write(ETC / "active.json", encode(target))
+    pending.unlink()
+    durable(pending)
 
 
 def path_check(c, domain="", port=443, checked=False):
@@ -269,7 +357,10 @@ def activate(c, rebuild=False):
     # After rollback this process still imports the rejected release. Verify
     # with the same installed code that actually built the namespace.
     net.run(CTL, "net-check")
-    write(ETC / "active.json", generation())
+    marker = generation()
+    if "static" in marker:
+        verify_accounts()
+    write(ETC / "active.json", encode(marker))
     system("start", ENTRY)
     if c["base"]:
         system("start", SUB)
@@ -309,7 +400,17 @@ def apply(c, release=None, fresh=False, recovering=False, periodic=False):
         # A failed DNS/NAT preflight must not silently keep withdrawn credentials
         # live. Persist the new ACL before doing any fallible network work.
         write(pending, encode(c))
-        close_access()
+    try:
+        _apply(c, old, release, fresh, recovering, periodic, revoking, pending)
+    except BaseException:
+        if revoking or recovering:
+            # Never report or leave a failed withdrawal as a successful grant.
+            # The timer retries the persisted target with the listener closed.
+            close_access()
+        raise
+
+
+def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
     nets = net.discover(c, check_port=fresh or (not recovering and old["port"] != c["port"]))
     binary = (release or CURRENT) / "xray"
     files = build(c, nets, binary, verify=not periodic)
@@ -324,15 +425,23 @@ def apply(c, release=None, fresh=False, recovering=False, periodic=False):
     else:
         p.require(previous and CTL.is_symlink() and CTL.readlink() == CURRENT / "manage.py",
                   "Повреждена установка VLESS")
-    if not fresh and not recovering and not release and set(changed) <= {FEED} and applied(c) and net.healthy(c):
+    target = None
+    if not fresh and not release and set(changed) <= {STATE, SERVER, FEED}:
+        target = hot_generation(c, files, recovering)
+    if target and net.healthy(c):
         reservation = ETC / "reserved.json"
         if not reservation.exists() or reservation.read_bytes() != encode([c["az"], c["vpn"]]):
             reserve(c)
         path_check(c, checked=True)
-        if changed:
-            if periodic:
-                build(c, nets, binary)
-            write(FEED, files[FEED])
+        if periodic and changed:
+            check(binary, json.loads(files[SERVER]))
+        if recovering or revoking or STATE in changed or SERVER in changed:
+            publish_users(c, files, changed, target, pending)
+        else:
+            # Repair out-of-band membership drift without recycling the listener.
+            reconcile(json.loads(files[SERVER]))
+            if FEED in changed:
+                write(FEED, files[FEED])
         return
 
     if periodic:
@@ -590,6 +699,7 @@ def main(a):
         nets = net.discover(c, report=report)
         p.require(applied(c), "Не подтверждено поколение Xray")
         ready()
+        verify_accounts()
         checks = path_check(c, a.domain, a.probe_port)
         upstream.check_routes(net.run, c, net.DEV, report["warp"], a.require_warp_route)
         for path, data in build(c, nets, XR).items():
@@ -616,7 +726,7 @@ def main(a):
                 if getattr(a, k) is not None:
                     c[k] = a.base.rstrip("/") if k == "base" else getattr(a, k)
         elif cmd == "add":
-            p.require(a.name not in c["users"], "Имя уже занято")
+            p.require(all(a.name.lower() != n.lower() for n in c["users"]), "Имя уже занято")
             c["users"][a.name] = p.new_user(a.days)
         elif cmd == "delete":
             del c["users"][a.name]

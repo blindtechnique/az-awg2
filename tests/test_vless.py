@@ -392,8 +392,17 @@ class Profiles(unittest.TestCase):
         for links in ({"happ": "https://sub.example/az/limited"}, {}):
             with patch.object(bot, "vl_call", AsyncMock(side_effect=[None, links])) as call, \
                     patch.object(bot, "vl_link", AsyncMock()) as link, \
-                    patch.object(bot, "vl_send", AsyncMock()) as raw, patch.object(bot, "kb"):
-                asyncio.run(bot.vl_name(msg, AsyncMock()))
+                    patch.object(bot, "vl_send", AsyncMock()) as raw, patch.object(bot, "kb"), \
+                    patch.object(bot, "menu_header", return_value="home"), \
+                    patch.object(bot, "main_menu", return_value="keyboard"):
+                events = []
+                msg.answer.side_effect = lambda text, **kw: events.append(text)
+                link.side_effect = raw.side_effect = lambda *a: events.append("sent")
+                state = AsyncMock()
+                asyncio.run(bot.vl_name(msg, state))
+                state.clear.assert_awaited_once()
+                self.assertEqual(events[-2:], ["sent", "home"])
+                msg.answer.assert_awaited_with("home", parse_mode="HTML", reply_markup="keyboard")
                 self.assertEqual([x.args for x in call.await_args_list],
                                  [("add", "alice", "--days", "7"), ("subscriptions", "alice", "--happ", "az")])
                 if links:
@@ -402,6 +411,44 @@ class Profiles(unittest.TestCase):
                 else:
                     raw.assert_awaited_once_with(msg, "alice")
                     link.assert_not_awaited()
+
+    def test_delivery_error_returns_home(self):
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), from_user=SimpleNamespace(id=42),
+                              text="alice", answer=AsyncMock())
+        with (patch.object(bot, "vl_call", AsyncMock()), patch.object(bot, "kb"),
+              patch.object(bot, "vl_happ", AsyncMock(side_effect=RuntimeError)),
+              patch.object(bot, "menu_header", return_value="home"),
+              patch.object(bot, "main_menu", return_value="keyboard")):
+            asyncio.run(bot.vl_name(msg, AsyncMock()))
+            msg.answer.assert_awaited_with("home", parse_mode="HTML", reply_markup="keyboard")
+
+    def test_live_acl(self):
+        server = p.server(self.c)
+        empty = p.server(dict(self.c, users={}))
+        self.assertEqual(server["routing"], empty["routing"])
+        self.assertEqual(server["api"]["listen"], "127.0.0.1:10085")
+        current = m.accounts(server)
+        stale = dict(current, **{"alice@vpn": ("obsolete", p.FLOW), "-old@az": ("old", p.FLOW)})
+        with (patch.object(m, "running_accounts", side_effect=[stale, current]),
+              patch.object(m, "api") as api):
+            m.reconcile(server)
+            remove, add = api.call_args_list
+            self.assertEqual(remove.args, ("rmu", "-tag=clients", "--", "alice@vpn", "-old@az"))
+            self.assertEqual(add.args, ("adu", "stdin:"))
+            self.assertEqual(m.accounts(json.loads(add.kwargs["data"])), {"alice@vpn": current["alice@vpn"]})
+        with patch.object(m, "running_accounts", return_value=stale), patch.object(m, "api"):
+            with self.assertRaisesRegex(ValueError, "не подтвердил"):
+                m.reconcile(server)
+
+    def test_failed_withdrawal_keeps_intent(self):
+        target = dict(self.c, users={})
+        with (tempfile.TemporaryDirectory() as td, patch.object(m, "ETC", Path(td)),
+              patch.object(m, "read", return_value=self.c), patch.object(m, "close_access") as stop,
+              patch.object(n, "discover", side_effect=ValueError("preflight"))):
+            with self.assertRaisesRegex(ValueError, "preflight"):
+                m.apply(target)
+            stop.assert_called_once()
+            self.assertEqual(json.loads((Path(td) / "pending.json").read_bytes()), target)
 
     def test_happ_bot_private(self):
         msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), answer=AsyncMock())

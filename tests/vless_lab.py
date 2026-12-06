@@ -302,13 +302,18 @@ class TLS(socketserver.BaseRequestHandler):
 socketserver.ThreadingTCPServer(('0.0.0.0',443),TLS).serve_forever()
 """)
     start(*wan, "python3", "-u", "-c", """
-from http.server import BaseHTTPRequestHandler,HTTPServer
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 class Echo(BaseHTTPRequestHandler):
     def do_GET(self):
+        body = self.client_address[0].encode()
+        if self.path == "/hold":
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = False
         self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(self.client_address[0].encode())
-HTTPServer(('0.0.0.0',8080),Echo).serve_forever()
+        self.wfile.write(body)
+ThreadingHTTPServer(('0.0.0.0',8080),Echo).serve_forever()
 """)
     start(*wan, "python3", "-u", "-c", """
 import socket

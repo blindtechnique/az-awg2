@@ -201,6 +201,76 @@ def exercise(tmp, ips, sessions, app_dns):
             run(ctl, "export", "alice", "--android", target))
     login(az, True)
     login(vpn, True)
+    # One SOCKS CONNECT and repeated HTTP requests on that exact socket.
+    # No HTTP client retries or reopening a connection after EOF.
+    def continuity(profile):
+        import http.client
+        import ipaddress
+        cfg = copy.deepcopy(profile)
+        settings = json.loads(run(ctl, "settings"))
+        backend = str(ipaddress.ip_network(settings["transit"])[2])
+        cfg["outbounds"][0]["settings"]["vnext"][0].update(address=backend, port=14443)
+        cfg["inbounds"][0]["port"] = 10812
+        path = tmp / "persistent-client.json"
+        path.write_text(json.dumps(cfg))
+        with subprocess.Popen(["xray", "run", "-c", path], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as proc:
+            try:
+                for _ in range(60):
+                    try:
+                        sock = socket.create_connection(("127.0.0.1", 10812), timeout=5)
+                        break
+                    except OSError:
+                        time.sleep(.05)
+                else:
+                    raise AssertionError("Persistent client failed to start")
+                with sock:
+                    sock.sendall(bytes([5, 1, 0]))
+                    assert sock.recv(2, socket.MSG_WAITALL) == bytes([5, 0])
+                    sock.sendall(bytes([5, 1, 0, 1, 93, 184, 216, 34]) + (8080).to_bytes(2, "big"))
+                    assert sock.recv(10, socket.MSG_WAITALL)[:4] == bytes([5, 0, 0, 1])
+
+                    def exchange():
+                        sock.sendall(b"GET /hold HTTP/1.1\r\nHost: lab.test\r\n\r\n")
+                        reply = http.client.HTTPResponse(sock)
+                        reply.begin()
+                        assert reply.status == 200 and reply.read().decode() == str(ipaddress.ip_network(settings["vpn"])[2])
+                        assert invocation.read_text() == before_export
+                        for ping in sessions:
+                            ping()
+
+                    exchange()
+                    run(ctl, "add", "Bob")
+                    exchange()
+                    other = json.loads(run(ctl, "export", "Bob"))
+                    login(other["az"], True)
+                    login(other["vpn"], True)
+                    run(ctl, "rotate", "Bob")
+                    exchange()
+                    run(ctl, "sync")
+                    run(ctl, "delete", "Bob")
+                    exchange()
+                    login(other["vpn"], False)
+                    login(other["az"], False)
+                    assert first == json.loads(run(ctl, "export", "alice"))
+                    run(ctl, "add", "temporary")
+                    state = Path("/etc/antizapret-vless/state.json")
+                    expired = json.loads(state.read_bytes())
+                    expired["users"]["temporary"]["expires"] = 1
+                    state.write_text(json.dumps(expired))
+                    run(ctl, "sync")
+                    assert "temporary" not in json.loads(run(ctl, "list"))
+                    run(ctl, "doctor")
+                    exchange()
+            finally:
+                proc.terminate()
+
+    # The unprivileged Xray process cannot dial its own root-only management API.
+    fails("ip", "netns", "exec", "az-vless", "setpriv", "--reuid=nobody", "--regid=nogroup",
+          "--clear-groups", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1',10085),1)")
+    continuity(vpn)
+    print("Hot add, rotate, sync and delete preserved a single VLESS TCP stream and both routes", flush=True)
+
     backup = tmp / "backup.json"
     run(ctl, "backup", backup)
     assert backup.stat().st_mode & 0o777 == 0o600
@@ -249,22 +319,27 @@ def exercise(tmp, ips, sessions, app_dns):
 
     vless_warp.exercise(run, fails, ctl, login, first, sessions)
 
-    # Interrupt the real writer exactly after publication and before activation.
+    # Interrupt the real writer after only one of the two credentials is removed.
     run(ctl, "add", "control")
     control = json.loads(run(ctl, "export", "control"))["vpn"]
     login(first["vpn"], True)
+    previous = invocation.read_text()
     crash = """
 import os, sys, signal
 sys.path.insert(0, '/opt/antizapret-vless/current')
 import manage as m
-m.activate = lambda *a, **kw: os.kill(os.getpid(), signal.SIGKILL)
+def partial(server):
+    m.api("rmu", "-tag=clients", "--", "alice@az")
+    os.kill(os.getpid(), signal.SIGKILL)
+m.reconcile = partial
 m.main(m.parser().parse_args(['delete', 'alice']))
 """
     assert subprocess.run(["python3", "-c", crash]).returncode == -9
     assert Path("/etc/antizapret-vless/pending.json").exists()
-    assert not Path("/tmp/vl-units/pid").exists()
+    assert Path("/tmp/vl-units/pid").exists()
     fails(ctl, "doctor")
     run(ctl, "sync")
+    assert invocation.read_text() == previous
     run(ctl, "doctor")
     assert set(json.loads(run(ctl, "list"))) == {"control"}
     login(control, True)
