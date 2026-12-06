@@ -515,37 +515,36 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     run(ctl, "doctor")
     run(ctl, "remove")
     assert not Path(ctl).exists() and not any(n.present())
-    if os.getenv("AZ_LEGACY_DIR") and vless_warp.CUSTOM:
-        # e032ef6 only knew two /15 pools. Check the exact refusal and
-        # continue with the current restore below on the same network.
-        legacy = Path(os.environ["AZ_LEGACY_DIR"])
-        result = subprocess.run(["bash", str(legacy / "install.sh"), "--vless", *opts, *args,
-                                 "--port", "28443", "--plan"],
-                                capture_output=True, text=True)
-        assert result.returncode and "Нужен штатный nft mapping_hook" in result.stderr, result.stderr
-        assert not Path(ctl).exists() and not any(n.present())
-        for exchange in sessions:
-            exchange()
-        print("Legacy installer rejected unsupported custom pool without disturbing AWG", flush=True)
-    elif os.getenv("AZ_LEGACY_DIR"):
+    if os.getenv("AZ_LEGACY_DIR"):
         legacy = Path(os.environ["AZ_LEGACY_DIR"])
         old = json.loads(backup.read_text())
         old.pop("transit", None)
         old_backup = tmp / "legacy.json"
         old_backup.write_text(json.dumps(old))
-        run("bash", str(legacy / "install.sh"), "--vless", "--restore", old_backup, *args)
-        previous = json.loads(run(ctl, "export", "alice"))
-        run("bash", str(root / "install.sh"), "--vless-update", *args)
-        run(ctl, "doctor")
-        current = json.loads(run(ctl, "export", "alice"))
-        # Only the client DNS deadline changes during this migration.
-        server = current["az"]["dns"]["servers"][0]
-        assert server["timeoutMs"] == 10000
-        current["az"]["dns"]["servers"] = [server["address"]]
-        assert previous == current
-        login(previous["vpn"], True)
-        run(ctl, "remove")
-        print("Pre-transit alpha upgraded without changing credentials", flush=True)
+        legacy_restore = ["bash", str(legacy / "install.sh"), "--vless", "--restore", old_backup, *args]
+        if vless_warp.CUSTOM:
+            # Removal retains state. Use the same restore path as the migration
+            # below so e032ef6 reaches its check for the two supported /15 pools.
+            result = subprocess.run([*legacy_restore, "--plan"], capture_output=True, text=True)
+            assert result.returncode and "Нужен штатный nft mapping_hook" in result.stderr, result.stderr
+            assert not Path(ctl).exists() and not any(n.present())
+            for exchange in sessions:
+                exchange()
+            print("Legacy installer rejected unsupported custom pool without disturbing AWG", flush=True)
+        else:
+            run(*legacy_restore)
+            previous = json.loads(run(ctl, "export", "alice"))
+            run("bash", str(root / "install.sh"), "--vless-update", *args)
+            run(ctl, "doctor")
+            current = json.loads(run(ctl, "export", "alice"))
+            # Only the client DNS deadline changes during this migration.
+            server = current["az"]["dns"]["servers"][0]
+            assert server["timeoutMs"] == 10000
+            current["az"]["dns"]["servers"] = [server["address"]]
+            assert previous == current
+            login(previous["vpn"], True)
+            run(ctl, "remove")
+            print("Pre-transit alpha upgraded without changing credentials", flush=True)
     run(*install, "--restore", backup, *args)
     run(ctl, "doctor")
     # The live route list gained a /32 after the backup. Compare against
