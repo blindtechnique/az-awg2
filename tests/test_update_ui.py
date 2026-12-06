@@ -107,6 +107,7 @@ class UpdateUI(unittest.TestCase):
             run.assert_not_called()
 
     def test_admin_and_confirmation(self):
+        self.script("exit 0")
         c = SimpleNamespace(data="updawg:safe", answer=AsyncMock(),
                             message=SimpleNamespace(chat=SimpleNamespace(id=999)))
         with patch.object(b, "show", AsyncMock()) as show, patch.object(b, "start_update", return_value="started") as start:
@@ -120,6 +121,14 @@ class UpdateUI(unittest.TestCase):
             c.data = "updawg:safe"
             asyncio.run(b.on_cb(c, None))
             start.assert_called_once()
+
+    def test_legacy_layer_without_safe_updater(self):
+        c = SimpleNamespace(data="updawg:safe", answer=AsyncMock(),
+                            message=SimpleNamespace(chat=SimpleNamespace(id=11)))
+        with patch.object(b, "show", AsyncMock()) as show, patch.object(b, "start_update") as start:
+            asyncio.run(b.on_cb(c, None))
+            start.assert_not_called()
+            self.assertIn("нет команды безопасного обновления", show.await_args.args[1])
 
     def test_installer_menu_propagates_rollback(self):
         name = "menu_existing" if AZ else "menu_installed"
