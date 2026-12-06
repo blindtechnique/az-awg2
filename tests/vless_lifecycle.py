@@ -180,7 +180,16 @@ def exercise(tmp, ips, sessions, app_dns):
     assert b"dns-from-json-enable: true" in head
     assert get(keys["happ"], "HEAD").endswith(b"\r\n\r\n")
     assert b"404" in get("happ-" + token)
-    az, vpn = json.loads(body)
+    assert b"Profile-Title: AntiZapret\r\n" in head
+    restricted, = json.loads(body)
+    assert first["vpn"]["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"].encode() not in body
+    both = json.loads(run(ctl, "subscriptions", "alice", "--happ", "both"))
+    full_key = both["happ"].rsplit("/", 1)[1]
+    assert full_key != keys["happ"]
+    combined = get(full_key)
+    assert b"Profile-Title: AntiZapret + VPN" in combined
+    az, vpn = json.loads(combined.split(b"\r\n\r\n", 1)[1])
+    assert restricted == az
     for mode, profile in (("az", az), ("vpn", vpn)):
         expected = copy.deepcopy(first[mode]["outbounds"][0])
         reality = expected["streamSettings"]["realitySettings"]
@@ -198,6 +207,7 @@ def exercise(tmp, ips, sessions, app_dns):
     run(ctl, "rotate", "alice")
     assert b"404" in get()
     assert all(b"404" in get(key) for key in keys.values())
+    assert b"404" in get(full_key)
     current = json.loads(run(ctl, "subscriptions", "alice"))["happ"].rsplit("/", 1)[1]
     assert b"200 OK" in get(current)
     assert first["subscription"] != json.loads(run(ctl, "export", "alice"))["subscription"]

@@ -56,7 +56,7 @@ def select_experiments(data, folder):
     # Empty markers contain no subscription URLs. Rotation changes the path.
     enabled = {p.name for p in folder.glob("*") if p.is_file()}
     for path, item in data.items():
-        if item.get("target") == "happ":
+        if item.get("target") == "happ" and "vpn" in item:
             key = selector(path)
             item["experiments"] = key in enabled
             item["tls_trial"] = "firefox" if key + ".firefox" in enabled else key + ".tls" in enabled
@@ -66,7 +66,7 @@ def toggle(name, action, *, tls=False):
     import subprocess
     from urllib.parse import urlsplit
 
-    links = json.loads(subprocess.check_output(["az-vless", "subscriptions", name]))
+    links = json.loads(subprocess.check_output(["az-vless", "subscriptions", name, "--happ", "both"]))
     if not links.get("happ"):
         raise SystemExit("No active Happ subscription")
     path = "/" + urlsplit(links["happ"]).path.rsplit("/", 1)[-1]
@@ -98,6 +98,11 @@ def render(data, item):
     templates = data["mobile"]
     az = with_id(templates[target], item["uid"])
     if target == "happ":
+        # No full credential in this entry. Even experimental switches must
+        # never turn an already shared AZ link into a two-profile subscription.
+        if "vpn" not in item:
+            reality(az)["fingerprint"] = item["happ_fingerprint"]
+            return [az]
         vpn = with_id(templates["vpn"], item["vpn"])
         result = [az, vpn]
         if "happ_fingerprint" in item:
@@ -125,7 +130,10 @@ class Response(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Length", str(len(body)))
         if target:
-            self.send_header("Profile-Title", "AntiZapret + VPN" if target == "happ" else "AntiZapret Android")
+            title = "AntiZapret Android"
+            if target == "happ":
+                title = "AntiZapret" if len(profile) == 1 else "AntiZapret + VPN"
+            self.send_header("Profile-Title", title)
             self.send_header("Profile-Update-Interval", "6")
             if expires:
                 self.send_header("Subscription-Userinfo", f"expire={expires}")

@@ -363,6 +363,46 @@ class Profiles(unittest.TestCase):
         self.assertIn("template", conflict)
         self.assertNotIn("mobile", conflict)
 
+    def test_happ_default_never_grants_full(self):
+        c, user = self.c, self.u
+        data = json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+        original = m.mobile_path(c, user, "happ")
+        restricted = m.happ_az_path(c, user)
+        self.assertNotEqual(restricted, original)
+        self.assertRegex(restricted, r"^/happ-[a-f0-9]{64}$")
+        self.assertNotIn("vpn", data[restricted])
+        self.assertEqual(data[restricted]["expires"], user["expires"])
+        pair = feed.render(data, data[original])
+        self.assertEqual(len(pair), 2)
+        for switches in ({}, {"experiments": True, "tls_trial": "on"}):
+            result = feed.render(data, dict(data[restricted], **switches))
+            self.assertEqual(result, pair[:1])
+            self.assertNotIn(user["vpn"], json.dumps(result))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, "FEED", Path(tmp) / "feed"):
+            m.FEED.write_text(json.dumps(data))
+            self.assertEqual(m.subscriptions(c, "alice")["happ"], c["base"] + restricted)
+            self.assertEqual(m.subscriptions(c, "alice", "both")["happ"], c["base"] + original)
+            del data[restricted]
+            m.FEED.write_text(json.dumps(data))
+            self.assertNotIn("happ", m.subscriptions(c, "alice"))
+
+    def test_creation_only_sends_az(self):
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), from_user=SimpleNamespace(id=42),
+                              text="alice 7", answer=AsyncMock())
+        for links in ({"happ": "https://sub.example/az/limited"}, {}):
+            with patch.object(bot, "vl_call", AsyncMock(side_effect=[None, links])) as call, \
+                    patch.object(bot, "vl_link", AsyncMock()) as link, \
+                    patch.object(bot, "vl_send", AsyncMock()) as raw, patch.object(bot, "kb"):
+                asyncio.run(bot.vl_name(msg, AsyncMock()))
+                self.assertEqual([x.args for x in call.await_args_list],
+                                 [("add", "alice", "--days", "7"), ("subscriptions", "alice", "--happ", "az")])
+                if links:
+                    self.assertEqual(link.await_args.args[-1], links["happ"])
+                    raw.assert_not_awaited()
+                else:
+                    raw.assert_awaited_once_with(msg, "alice")
+                    link.assert_not_awaited()
+
     def test_happ_bot_private(self):
         msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), answer=AsyncMock())
         cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
@@ -374,6 +414,16 @@ class Profiles(unittest.TestCase):
             msg.chat.type = "group"
             asyncio.run(bot.vl_menu(cb, AsyncMock(), "happ:alice"))
             send.assert_awaited_once()
+
+    def test_full_requires_distinct_button(self):
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), answer=AsyncMock())
+        cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
+        for op, scope in (("happ", "az"), ("happfull", "both")):
+            with patch.object(bot, "vl_call", AsyncMock(side_effect=[{"alice": 0}, {"happ": scope}])) as call, \
+                    patch.object(bot, "vl_link", AsyncMock()) as send:
+                asyncio.run(bot.vl_menu(cb, AsyncMock(), op + ":alice"))
+                self.assertEqual(call.await_args.args, ("subscriptions", "alice", "--happ", scope))
+                self.assertEqual(send.await_args.args[-1], scope)
 
     def test_bot_private_only(self):
         msg = SimpleNamespace(chat=SimpleNamespace(type="group", id=-1), answer=AsyncMock())
@@ -426,6 +476,8 @@ class Profiles(unittest.TestCase):
         msg = SimpleNamespace(answer=AsyncMock(), answer_document=document, answer_photo=photo)
         with patch.object(bot, "vl_call", AsyncMock(return_value=data)), patch.object(bot, "FSInputFile", Path):
             asyncio.run(bot.vl_send(msg, "alice"))
+            self.assertEqual(seen, {"az-alice.json": data["az"], "subscription.png": data["subscription"]})
+            asyncio.run(bot.vl_send(msg, "alice", "vpn"))
         self.assertEqual(seen, {"az-alice.json": data["az"], "vpn-alice.json": data["vpn"],
                                 "link.png": data["link"], "subscription.png": data["subscription"]})
 
@@ -434,6 +486,7 @@ class Profiles(unittest.TestCase):
         for size in (256, 257):
             with patch.object(bot, "FSInputFile", Path):
                 asyncio.run(bot.vl_link(msg, "happ", "Happ", "a" * size))
+            self.assertEqual(msg.answer.await_args.args[0], "Happ\n<code>" + "a" * size + "</code>")
             kw = msg.answer.await_args_list[0].kwargs
             self.assertTrue(kw["protect_content"])
             if size == 256:

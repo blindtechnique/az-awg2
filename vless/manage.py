@@ -126,10 +126,17 @@ def mobile_path(c, user, target):
     # privileged two-profile link from that public-to-the-holder value alone.
     message = "\0".join(("az-mobile-v1", target, user["token"], user["az"], user["vpn"]))
     key = hmac.digest(c["private"].encode(), message.encode(), "sha256").hex()
-    return "/" + target + "-" + key
+    prefix = "happ" if target == "happ-az" else target
+    return "/" + prefix + "-" + key
 
 
-def subscriptions(c, name):
+def happ_az_path(c, user):
+    # Separate HMAC domain, same public prefix for existing nginx installations.
+    # Never reuse the older URL: it already grants both credentials.
+    return mobile_path(c, user, "happ-az")
+
+
+def subscriptions(c, name, happ="az"):
     user = c["users"][name]
     p.require(p.active(user), "Срок истёк")
     if not c["base"]:
@@ -138,6 +145,8 @@ def subscriptions(c, name):
     links = {}
     for target in android_profile.TARGETS:
         path = mobile_path(c, user, target)
+        if target == "happ" and happ == "az":
+            path = happ_az_path(c, user)
         if path in published:
             links[target] = c["base"] + path
     return links
@@ -158,6 +167,7 @@ def mobile_feed(c, classic, feed):
         for target in android_profile.TARGETS:
             item = dict(target=target, expires=user["expires"], uid=user["az"])
             if target == "happ":
+                feed[happ_az_path(c, user)] = dict(item, happ_fingerprint="firefox")
                 item["vpn"] = user["vpn"]
                 # Old accounts and their URLs retain their original TLS settings.
                 if "happ_fingerprint" in user:
@@ -477,6 +487,9 @@ def parser():
         a.add_argument("name")
         if cmd == "add":
             a.add_argument("--days", type=int, default=0)
+        if cmd == "subscriptions":
+            a.add_argument("--happ", choices=("az", "both"), default="az",
+                           help="Happ выдаёт только AntiZapret. Для отдельной ссылки с полным VPN выберите both.")
         if cmd == "export":
             a.add_argument("--android", choices=android_profile.TARGETS,
                            help="Только экспериментальный JSON AntiZapret с локальным FakeDNS")
@@ -587,7 +600,7 @@ def main(a):
     elif cmd == "stats":
         print(json.dumps(counters()))
     elif cmd == "subscriptions":
-        print(json.dumps(subscriptions(c, a.name)))
+        print(json.dumps(subscriptions(c, a.name, a.happ)))
     elif cmd == "export":
         data = export(c, a.name)
         if a.android:

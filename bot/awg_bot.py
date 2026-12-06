@@ -1203,7 +1203,7 @@ async def vl_link(message, field, label, value):
         markup = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Скопировать ссылку", copy_text={"text": value})
         ]])
-    await message.answer(f"{label}\\n<code>{html.escape(value)}</code>", parse_mode="HTML",
+    await message.answer(f"{label}\n<code>{html.escape(value)}</code>", parse_mode="HTML",
                          reply_markup=markup, disable_web_page_preview=True, protect_content=True)
     with tempfile.TemporaryDirectory() as td:
         path = Path(td, field + ".png")
@@ -1216,18 +1216,25 @@ async def vl_link(message, field, label, value):
             await message.answer_photo(FSInputFile(str(path)), caption=label, protect_content=True)
 
 
-async def vl_send(message, name):
+async def vl_send(message, name, mode="az"):
     data = await vl_call("export", name)
     with tempfile.TemporaryDirectory() as td:
-        for mode in ("az", "vpn"):
-            path = Path(td, f"{mode}-{name}.json")
-            path.write_text(json.dumps(data[mode], indent=2), encoding="utf-8")
-            await message.answer_document(FSInputFile(str(path)), protect_content=True)
-        for field, label in (("link", "Полный VLESS"), ("subscription", "Подписка AZ")):
-            value = data[field]
-            if not value:
-                continue
-            await vl_link(message, field, label, value)
+        path = Path(td, f"{mode}-{name}.json")
+        path.write_text(json.dumps(data[mode], indent=2), encoding="utf-8")
+        await message.answer_document(FSInputFile(str(path)), protect_content=True)
+    field, label = ("link", "Полный VLESS") if mode == "vpn" else ("subscription", "Подписка AZ")
+    if data[field]:
+        await vl_link(message, field, label, data[field])
+
+
+async def vl_happ(message, name, *, both=False):
+    # An older CLI rejects this flag instead of exposing its combined feed as AZ.
+    links = await vl_call("subscriptions", name, "--happ", "both" if both else "az")
+    if not links.get("happ"):
+        return False
+    label = "Happ · AntiZapret и полный VPN" if both else "Happ · только AntiZapret"
+    await vl_link(message, "happ", label, links["happ"])
+    return True
 
 
 @dp.message(Flow.vless_name, F.text)
@@ -1243,8 +1250,14 @@ async def vl_name(m: Message, state: FSMContext):
         await vl_call("add", parts[0], "--days", parts[1] if len(parts) == 2 else "0")
     except RuntimeError:
         return await m.answer("Создание не подтверждено. Проверьте список и диагностику VLESS.", reply_markup=main_menu())
-    await m.answer("Клиент создан. Повторная выдача доступна в меню VLESS.", reply_markup=main_menu())
-    await vl_send(m, parts[0])
+    await m.answer("Клиент создан. Полный VPN можно получить отдельно в карточке клиента.",
+                   reply_markup=kb([[("Открыть клиента", "vl:user:" + parts[0])], back("vl:menu")]))
+    try:
+        if not await vl_happ(m, parts[0]):
+            await m.answer("Подписка Happ недоступна. Отправляю профиль AntiZapret.")
+            await vl_send(m, parts[0])
+    except (RuntimeError, ValueError, OSError):
+        await m.answer("Клиент уже создан. Проверьте выдачу в его карточке.")
 
 
 async def vl_menu(c, state, action):
@@ -1276,13 +1289,17 @@ async def vl_menu(c, state, action):
             return await show(c, "VLESS Reality", kb(rows + [back()]))
         if name not in users:
             return await show(c, "Клиент недоступен.", nav)
-        if op == "send":
-            return await vl_send(c.message, name)
-        if op in ("happ", "v2rayng", "v2rayng-tun"):
+        if op in ("send", "sendvpn"):
+            return await vl_send(c.message, name, "vpn" if op == "sendvpn" else "az")
+        if op in ("happ", "happfull"):
+            if not await vl_happ(c.message, name, both=op == "happfull"):
+                return await show(c, "Подписка недоступна. Проверьте HTTPS-адрес --base и пул FakeDNS.", nav)
+            return
+        if op in ("v2rayng", "v2rayng-tun"):
             links = await vl_call("subscriptions", name)
             if not links.get(op):
                 return await show(c, "Подписка недоступна. Проверьте HTTPS-адрес --base и пул FakeDNS.", nav)
-            label = {"happ": "Happ · AntiZapret и полный VPN", "v2rayng": "v2rayNG · AntiZapret",
+            label = {"v2rayng": "v2rayNG · AntiZapret",
                      "v2rayng-tun": "v2rayNG · AntiZapret с TUN Xray"}[op]
             return await vl_link(c.message, op, label, links[op])
         if op in ("delete", "rotate"):
@@ -1298,8 +1315,10 @@ async def vl_menu(c, state, action):
         if users[name]:
             lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(users[name])))
         return await show(c, "\n".join(lines), kb([
-            [("📥 Профили и ссылки", "vl:send:" + name)],
-            [("Подписка Happ · AZ + VPN", "vl:happ:" + name)],
+            [("Подписка Happ · AntiZapret", "vl:happ:" + name)],
+            [("Подписка Happ · AZ + полный VPN", "vl:happfull:" + name)],
+            [("JSON и ссылка · AntiZapret", "vl:send:" + name)],
+            [("JSON и ссылка · полный VPN", "vl:sendvpn:" + name)],
             [("Подписка v2rayNG · AZ", "vl:v2rayng:" + name)],
             [("v2rayNG · встроенный TUN Xray", "vl:v2rayng-tun:" + name)],
             [("Заменить все ссылки подписок", "vl:rotate:" + name)],
