@@ -215,6 +215,9 @@ def awg_session(binary, v2):
 
 def test():
     run = n.run
+    # Docker can copy the runner's resolver into every offline namespace.
+    # Keep system lookups local. The phone and AZ use their own test resolvers.
+    Path("/etc/resolv.conf").write_text("nameserver 127.0.0.1\n")
     run("ip", "link", "set", "lo", "up")
     run("ip", "netns", "add", "wan")
     run("ip", "link", "add", "outside", "type", "veth", "peer", "name", "web", "netns", "wan")
@@ -338,6 +341,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         exchange()
     n.up(c)
     cfg = p.server(c)
+    cfg["log"]["loglevel"] = "info"
     cfg["inbounds"][0]["streamSettings"]["realitySettings"]["target"] = real + ":443"
     (tmp / "srv.json").write_text(json.dumps(cfg))
     tmp.chmod(0o755)
@@ -348,6 +352,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     time.sleep(.6)
     for mode in p.MODES:
         client = p.client(c, u, mode, nets)
+        client["log"]["loglevel"] = "info"
         (tmp / "client.json").write_text(json.dumps(client))
         cli = start("xray", "run", "-c", "client.json")
         time.sleep(.4)
@@ -423,8 +428,11 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
 try:
     test()
 except Exception:
+    for prefix in ([], ns, wan):
+        for cmd in (["ip", "-4", "route"], ["ss", "-ntla"]):
+            sp.run([*prefix, *cmd], check=False)
     for f in tmp.glob("log[0-9]*"):
-        print(f.name, f.read_text()[-2000:])
+        print(f.name, f.read_text()[-4000:])
     raise
 finally:
     for proc in procs:
