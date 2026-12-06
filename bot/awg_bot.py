@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import time
+from urllib.parse import parse_qs, urlsplit
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
@@ -1229,7 +1230,11 @@ async def vl_call(*args):
 
 async def vl_link(message, field, label, value):
     # Telegram keeps the copyable code span when the admin forwards the link.
-    await message.answer(f"{label}\n<code>{html.escape(value)}</code>", parse_mode="HTML",
+    text = f"{label}\n<code>{html.escape(value)}</code>"
+    if field == "singbox":
+        url = parse_qs(urlsplit(value).query)["url"][0]
+        text = f"{label}\n<code>{html.escape(url)}</code>\n\nОтсканируйте QR-код или добавьте подписку по ссылке."
+    await message.answer(text, parse_mode="HTML",
                          disable_web_page_preview=True, protect_content=False)
     with tempfile.TemporaryDirectory() as td:
         path = Path(td, field + ".png")
@@ -1482,6 +1487,16 @@ async def vl_menu(c, state, action):
             return await show(c, "VLESS Reality", kb(rows + [back()]))
         if name not in users:
             return await show(c, "Клиент недоступен.", nav)
+        if op == "download":
+            return await show(c, f"Скачать конфиг · {name}\nВыберите подписку для приложения или отдельный файл JSON.", kb([
+                [("Happ · AntiZapret", "vl:happ:" + name)],
+                [("Happ · AntiZapret + полный VPN", "vl:happfull:" + name)],
+                [("v2rayNG · AntiZapret", "vl:v2rayng:" + name)],
+                [("v2rayNG · AntiZapret с TUN Xray", "vl:v2rayng-tun:" + name)],
+                [("sing-box · AntiZapret (Android и iOS)", "vl:singbox:" + name)],
+                [("JSON и ссылка · AntiZapret", "vl:send:" + name)],
+                [("JSON и ссылка · полный VPN", "vl:sendvpn:" + name)],
+                back("vl:user:" + name)]))
         if op in ("send", "sendvpn"):
             await vl_send(c.message, name, "vpn" if op == "sendvpn" else "az")
             return await vl_home(c.message)
@@ -1489,11 +1504,12 @@ async def vl_menu(c, state, action):
             if not await vl_happ(c.message, name, both=op == "happfull"):
                 return await show(c, "Подписка недоступна. Проверьте HTTPS-адрес --base и пул FakeDNS.", nav)
             return await vl_home(c.message)
-        if op in ("v2rayng", "v2rayng-tun"):
+        if op in ("v2rayng", "v2rayng-tun", "singbox"):
             links = await vl_call("subscriptions", name)
             if not links.get(op):
                 return await show(c, "Подписка недоступна. Проверьте HTTPS-адрес --base и пул FakeDNS.", nav)
             label = {"v2rayng": "v2rayNG · AntiZapret",
+                     "singbox": "sing-box · AntiZapret",
                      "v2rayng-tun": "v2rayNG · AntiZapret с TUN Xray"}[op]
             await vl_link(c.message, op, label, links[op])
             return await vl_home(c.message)
@@ -1506,12 +1522,7 @@ async def vl_menu(c, state, action):
         if users[name]:
             lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(users[name])))
         return await show(c, "\n".join(lines), kb([
-            [("Подписка Happ · AntiZapret", "vl:happ:" + name)],
-            [("Подписка Happ · AZ + полный VPN", "vl:happfull:" + name)],
-            [("JSON и ссылка · AntiZapret", "vl:send:" + name)],
-            [("JSON и ссылка · полный VPN", "vl:sendvpn:" + name)],
-            [("Подписка v2rayNG · AZ", "vl:v2rayng:" + name)],
-            [("v2rayNG · встроенный TUN Xray", "vl:v2rayng-tun:" + name)],
+            [("📥 Скачать конфиг", "vl:download:" + name)],
             [("Заменить все ссылки подписок", "vl:rotate:" + name)],
             [("Удалить", "vl:delete:" + name)], back("vl:menu")]))
     except (RuntimeError, ValueError, OSError):

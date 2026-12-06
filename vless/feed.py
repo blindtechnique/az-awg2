@@ -103,6 +103,10 @@ def render(data, item):
     if not target:
         return with_id(data["template"], item["uid"], item)
     templates = data["mobile"]
+    if target == "singbox":
+        import singbox
+        pool = templates["v2rayng"]["fakedns"][0]["ipPool"]
+        return singbox.config(with_id(data["template"], item["uid"], item), pool)
     az = with_id(templates[target], item["uid"], item)
     if target == "happ":
         # No full credential in this entry. Even experimental switches must
@@ -157,7 +161,8 @@ class Response(BaseHTTPRequestHandler):
 class Feed(Response):
     def do_GET(self):
         item = self.server.get(self.path) if self.path.startswith("/") else None
-        if not item or (item["expires"] and item["expires"] <= time.time()):
+        if (not item or item.get("target") not in (None, "happ", "v2rayng", "v2rayng-tun", "singbox")
+                or (item["expires"] and item["expires"] <= time.time())):
             self.send_error(404)
             return
         self.send_profile(render(self.server, item), item.get("target"), item["expires"], self.server.get("titles"))
@@ -202,6 +207,8 @@ if __name__ == "__main__":
 
     if len(sys.argv) != 1:
         raise SystemExit("Usage: feed.py --happ-experiments NAME on|off or --happ-tls NAME on|firefox|off")
+    # Isolated mode (-I) omits the root-owned release directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     data = json.loads((ETC / "feed.json").read_bytes())
     select_experiments(data, ETC / "happ-experiments")
     nobody = pwd.getpwnam("nobody")

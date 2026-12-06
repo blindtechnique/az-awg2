@@ -12,7 +12,7 @@
 [![Telegram bot](https://img.shields.io/badge/Telegram-бот-26A5E4?logo=telegram&logoColor=white)](#telegram-бот)
 [![Based on AntiZapret-VPN](https://img.shields.io/badge/based%20on-AntiZapret--VPN-555)](https://github.com/GubernievS/AntiZapret-VPN)
 
-Штатные OpenVPN и WireGuard продолжают работать. Действующие профили AWG 3.0 сохраняются. Для Happ и v2rayNG доступны персональные подписки.
+Штатные OpenVPN и WireGuard продолжают работать. Действующие профили AWG 3.0 сохраняются. Для Happ и v2rayNG доступны персональные подписки. Для Android и iOS есть [подписка sing-box](vless/README.md#sing-box-для-android-и-ios).
 
 </div>
 
@@ -56,11 +56,11 @@ flowchart LR
 
 У AWG свои интерфейсы, ключи и UDP-порты. Например, для 2.0 это обычно `antizapret-awg` и `vpn-awg`. Штатный WireGuard продолжает работать на своих интерфейсах. Подсети зависят от установки AntiZapret. Действующие параметры AWG записаны в `/etc/amnezia/amneziawg/services.env`.
 
-### VLESS Reality в Happ и v2rayNG
+### VLESS Reality в Happ, v2rayNG и sing-box
 
 ```mermaid
 flowchart LR
-    App["📱 Happ или<br/>v2rayNG"] -->|AntiZapret| R{"DNS AntiZapret<br/>вернул Fake IP<br/>или адрес из списка?"}
+    App["📱 Happ, v2rayNG<br/>или sing-box"] -->|AntiZapret| R{"DNS AntiZapret<br/>вернул Fake IP<br/>или адрес из списка?"}
     R -->|Нет| D["🏠 Напрямую<br/>через провайдера"]
     subgraph Server["🖥️ Сервер AntiZapret"]
         V["🔒 Xray<br/>VLESS Reality · TCP"]
@@ -225,7 +225,7 @@ awg-obfuscation --v31 --show     # Отдельная 3.1 рядом с 3.0
 ```bash
 az-vless list                               # Действующие клиенты
 az-vless add phone --days 7                  # На 7 дней, без --days бессрочно
-az-vless subscriptions phone                # Ссылки Android, в Happ только AntiZapret
+az-vless subscriptions phone                # Подписки для приложений, в Happ только AntiZapret
 az-vless subscriptions phone --happ both    # Отдельная ссылка Happ с обоими режимами
 az-vless export phone                       # JSON с данными доступа
 az-vless settings                           # Текущие настройки
@@ -307,7 +307,7 @@ if command -v awg-doctor >/dev/null; then awg-doctor; fi
 
 Подключите прежний профиль AWG на устройстве и проверьте открытие сайта. Затем создайте клиента VLESS.
 
-В личном чате бота откройте **VLESS Reality** и карточку клиента. Ссылку Happ, QR или JSON можно переслать владельцу профиля. После выдачи бот отправит главное меню отдельным сообщением. Для каждого человека создавайте отдельного клиента. Если старое сообщение защищено от пересылки, запросите выдачу повторно после обновления бота.
+В личном чате бота откройте **VLESS Reality → имя клиента → Скачать конфиг**. Выберите подписку для приложения или отдельный JSON. Ссылку, QR или файл можно переслать владельцу профиля. После выдачи бот возвращает главное меню. Для каждого человека создавайте отдельного клиента.
 
 ### Выдача подписки на Android
 
@@ -315,6 +315,10 @@ if command -v awg-doctor >/dev/null; then awg-doctor; fi
 2. Для Happ нажмите на текст ссылки в Telegram, чтобы скопировать её. Можно также переслать ссылку или QR клиенту. По умолчанию в подписке один профиль **AntiZapret**. Если нужен и **VPN (full)**, в карточке клиента запросите отдельную подписку с обоими режимами.
 3. В Happ нажмите **+ → Добавить подписку**, вставьте ссылку и сохраните. Для v2rayNG выберите его вариант подписки в боте.
 4. Подключитесь и проверьте нужный режим. При изменении оформления или настроек обновите подписку кнопкой ↻.
+
+В Happ и v2rayNG сервер называется **AntiZapret**. Имя группы задаётся в **Настройки VLESS → Название подписки**. v2rayNG 2.4.5 берёт его из новой ссылки при импорте. Если группа уже создана, её можно переименовать в приложении. Старая ссылка продолжит работать.
+
+Для [sing-box на Android и iOS](vless/README.md#sing-box-для-android-и-ios) выберите **Скачать конфиг → sing-box**, отсканируйте QR и подтвердите добавление удалённого профиля. Подписка содержит только AntiZapret. На Android с sing-box 1.14.7 проверены импорт, обновление и работа через Wi-Fi и МТС без ручных настроек. На iPhone проверка пока не проводилась.
 
 Профиль Android использует локальный FakeDNS для выборочной маршрутизации. Обычная ссылка `vless://` полного VPN не переносит правила AntiZapret.
 

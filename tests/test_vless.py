@@ -190,6 +190,7 @@ class Profiles(unittest.TestCase):
         original = copy.deepcopy(classic)
         for target in android.TARGETS:
             cfg = android.android(classic, target)
+            self.assertEqual(cfg["remarks"], "AntiZapret")
             self.assertEqual(cfg["fakedns"][0]["ipPool"], "198.18.0.0/15")
             self.assertEqual(cfg["dns"]["servers"][1]["address"], "10.29.240.1")
             self.assertEqual(cfg["outbounds"][0], original["outbounds"][0])
@@ -484,6 +485,81 @@ class Profiles(unittest.TestCase):
         self.assertEqual(options.flags(reset), {"az": "", "vpn": "🇷🇺"})
         self.assertEqual(p.titles(reset), p.titles(self.c))
 
+    def test_singbox_remote_profile(self):
+        c, u = self.c, self.u
+        u.update(fingerprint="firefox", sniffing="off")
+        c["users"]["bob"] = p.new_user()
+        data = json.loads(m.build(c, [c["fake"], "203.0.113.0/24"], None, verify=False)[m.FEED])
+        original = copy.deepcopy(data)
+        path = m.mobile_path(c, u, "singbox")
+        self.assertRegex(path, r"^/[a-f0-9]{64}$")
+        profile = feed.render(data, data[path])
+        self.assertEqual(data, original)
+        self.assertNotIn("vpn", data[path])
+        for secret in (u["vpn"], c["private"], c["users"]["bob"]["az"]):
+            self.assertNotIn(secret, str(profile))
+        proxy, direct, entry = profile["outbounds"]
+        self.assertEqual(direct["type"], "direct")
+        self.assertEqual(proxy["uuid"], u["az"])
+        self.assertEqual(proxy["tls"]["utls"]["fingerprint"], "safari")
+        self.assertTrue(proxy["tls"]["reality"]["enabled"])
+        self.assertEqual(profile["inbounds"][1], dict(type="direct", tag="hello", network="tcp",
+                                                    listen="127.0.0.1", listen_port=proxy["server_port"]))
+        self.assertEqual(proxy["server"], "127.0.0.1")
+        self.assertEqual(entry, dict(type="direct", tag="entry",
+                                    domain_resolver=dict(server="bootstrap", strategy="ipv4_only")))
+        self.assertEqual(profile["route"]["rules"][0], dict(
+            inbound=["hello"], action="route", outbound="entry", tls_record_fragment=True,
+            override_address=c["host"], override_port=c["port"]))
+        self.assertEqual(proxy["domain_resolver"]["server"], "bootstrap")
+        self.assertTrue(profile["inbounds"][0]["auto_route"])
+        self.assertTrue(profile["experimental"]["cache_file"]["store_fakeip"])
+        bootstrap, resolver, fake = profile["dns"]["servers"]
+        self.assertEqual((resolver["server"], resolver["detour"]), ("172.29.240.1", proxy["tag"]))
+        self.assertFalse(ipaddress.ip_network(fake["inet4_range"]).overlaps(ipaddress.ip_network(c["fake"])))
+        rules = profile["route"]["rules"]
+        self.assertNotIn("sniff", [r["action"] for r in rules])
+        self.assertIn("203.0.113.0/24", next(r["ip_cidr"] for r in rules if r.get("outbound") == proxy["tag"]))
+        other = feed.render(data, data[m.mobile_path(c, c["users"]["bob"], "singbox")])
+        self.assertNotEqual(profile["experimental"], other["experimental"])
+        self.assertIn("sniff", [r["action"] for r in other["route"]["rules"]])
+
+    def test_singbox_fingerprint_is_scoped_to_this_format(self):
+        c, u = self.c, self.u
+        for fp in p.FINGERPRINTS:
+            with self.subTest(fp=fp):
+                u["fingerprint"] = fp
+                data = json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+                sb = feed.render(data, data[m.mobile_path(c, u, "singbox")])
+                actual = sb["outbounds"][0]["tls"]["utls"]["fingerprint"]
+                self.assertEqual(actual, "safari")
+                ng = feed.render(data, data[m.mobile_path(c, u, "v2rayng")])
+                self.assertEqual(feed.reality(ng)["fingerprint"], fp)
+                self.assertEqual(u["fingerprint"], fp)
+
+    def test_singbox_bot_one_copyable_link_and_import_qr(self):
+        msg = SimpleNamespace(answer=AsyncMock(), answer_photo=AsyncMock())
+        value = "sing-box://import-remote-profile?url=https%3A%2F%2Fsub.example%2Faz%2Fabc#Test"
+        with patch.object(bot, "FSInputFile", Path), patch.dict(sys.modules, segno=unittest.mock.Mock()):
+            asyncio.run(bot.vl_link(msg, "singbox", "sing-box", value))
+        text = msg.answer.await_args_list[0].args[0]
+        self.assertEqual(text, "sing-box\n<code>https://sub.example/az/abc</code>\n\n"
+                         "Отсканируйте QR-код или добавьте подписку по ссылке.")
+        self.assertFalse(msg.answer.await_args.kwargs["protect_content"])
+        self.assertFalse(msg.answer_photo.await_args.kwargs["protect_content"])
+
+    def test_retired_link_does_not_invalidate_rotated_clients(self):
+        c, u = self.c, self.u
+        u["legacy_links"] = {"nekobox": "a" * 64, "singbox": "b" * 64}
+        data = json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+        with tempfile.TemporaryDirectory() as td, patch.object(m, "FEED", Path(td, "feed.json")):
+            m.FEED.write_text(json.dumps(data))
+            links = m.subscriptions(c, "alice")
+            self.assertNotIn("nekobox", links)
+            self.assertIn("b" * 64, links["singbox"])
+        self.assertNotIn("/" + "a" * 64, data)
+        self.assertEqual(data["/" + "b" * 64]["target"], "singbox")
+
     def test_subscription_titles(self):
         self.assertEqual(p.titles(self.c), dict(az="sub.example", both="sub.example + VPN"))
         args = m.parser().parse_args(["settings", "--title", "Моя подписка"])
@@ -697,8 +773,22 @@ class Profiles(unittest.TestCase):
                 self.assertEqual(call.await_args.args, ("subscriptions", "alice", "--happ", scope))
                 self.assertEqual(send.await_args.args[-1], scope)
 
+    def test_download_menu_only_lists_formats(self):
+        chat = SimpleNamespace(type="private", id=42)
+        cb = SimpleNamespace(message=SimpleNamespace(chat=chat), from_user=chat)
+        with (patch.object(bot, "vl_call", AsyncMock(return_value={"alice": 0})) as call,
+              patch.object(bot, "stats", return_value="traffic"),
+              patch.object(bot, "show", AsyncMock()) as show):
+            def buttons(action):
+                asyncio.run(bot.vl_menu(cb, AsyncMock(), action + ":alice"))
+                return [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+            self.assertEqual(buttons("user"), ["vl:download:alice", "vl:rotate:alice", "vl:delete:alice", "vl:menu"])
+            self.assertEqual(buttons("download"), ["vl:" + op + ":alice" for op in
+                             ("happ", "happfull", "v2rayng", "v2rayng-tun", "singbox", "send", "sendvpn", "user")])
+            self.assertEqual([a.args for a in call.await_args_list], [("list",)] * 2)
+
     def test_client_card_returns_home_after_each_delivery(self):
-        for op in ("send", "sendvpn", "happ", "happfull", "v2rayng", "v2rayng-tun"):
+        for op in ("send", "sendvpn", "happ", "happfull", "v2rayng", "v2rayng-tun", "singbox"):
             events = []
             msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42),
                                   answer=AsyncMock(side_effect=lambda text, **kw: events.append(text)))
@@ -768,6 +858,9 @@ class Profiles(unittest.TestCase):
             asyncio.run(bot.vl_send(msg, "alice"))
             self.assertEqual(seen, {"az-alice.json": data["az"], "subscription.png": data["subscription"]})
             asyncio.run(bot.vl_send(msg, "alice", "vpn"))
+            remote = "sing-box://import-remote-profile?url=https%3A%2F%2Fsub.example%2Faz%2Fabc#Test"
+            asyncio.run(bot.vl_link(msg, "singbox", "sing-box", remote))
+            self.assertEqual(seen.pop("singbox.png"), remote)
         self.assertEqual(seen, {"az-alice.json": data["az"], "vpn-alice.json": data["vpn"],
                                 "link.png": data["link"], "subscription.png": data["subscription"]})
 

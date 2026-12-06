@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import quote
 
 import android_profile
 import options
@@ -33,7 +34,8 @@ UNIT = Path("/etc/systemd/system")
 XR = CURRENT / "xray"
 SRC = Path(__file__).resolve().parent
 FILES = ("manage.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py", "upstream.py",
-         "android_profile.py", "options.py", "setup_vless.py")
+         "android_profile.py", "singbox.py", "options.py", "setup_vless.py")
+SUBSCRIPTIONS = (*android_profile.TARGETS, "singbox")
 CORE = "az-vless.service"
 NETWORK = "az-vless-net.service"
 ENTRY = "az-vless-entry.socket"
@@ -133,6 +135,9 @@ def mobile_path(c, user, target):
     if not key:
         secret = c.get("subscription_key", c["private"])
         key = hmac.digest(secret.encode(), message.encode(), "sha256").hex()
+    # Existing nginx accepts bare 64-hex paths. The HMAC still binds the format.
+    if target == "singbox":
+        return "/" + key
     prefix = "happ" if target == "happ-az" else target
     return "/" + prefix + "-" + key
 
@@ -142,8 +147,8 @@ def rotate_keys(c, now):
     # only their final opaque suffixes, never the retired private key.
     if "subscription_key" not in c:
         for user in c["users"].values():
-            user["legacy_links"] = {t: mobile_path(c, user, t).rsplit("-", 1)[1]
-                                    for t in (*android_profile.TARGETS, "happ-az")}
+            user["legacy_links"] = {t: mobile_path(c, user, t).lstrip("/").rsplit("-", 1)[-1]
+                                    for t in (*SUBSCRIPTIONS, "happ-az")}
         c["subscription_key"] = secrets.token_hex(32)
     c.update(keypair(XR))
     if c.get("key_days"):
@@ -164,12 +169,19 @@ def subscriptions(c, name, happ="az"):
         return {}
     published = json.loads(FEED.read_bytes())
     links = {}
-    for target in android_profile.TARGETS:
+    for target in SUBSCRIPTIONS:
         path = mobile_path(c, user, target)
         if target == "happ" and happ == "az":
             path = happ_az_path(c, user)
         if path in published:
             links[target] = c["base"] + path
+            # v2rayNG 2.4.5 initializes the local group from URI.fragment.
+            # HTTP never sends this suffix, so existing URLs stay valid.
+            if target in ("v2rayng", "v2rayng-tun"):
+                links[target] += "#" + quote(p.titles(c)["az"], safe="")
+            elif target == "singbox":
+                links[target] = ("sing-box://import-remote-profile?url=" + quote(links[target], safe="")
+                                 + "#" + quote(p.titles(c)["az"], safe=""))
     return links
 
 
@@ -186,7 +198,7 @@ def mobile_feed(c, classic, feed):
     for user in c["users"].values():
         if "/" + user["token"] not in feed:
             continue
-        for target in android_profile.TARGETS:
+        for target in SUBSCRIPTIONS:
             item = dict(target=target, expires=user["expires"], uid=user["az"])
             item.update(profile_options(user))
             if target == "happ":

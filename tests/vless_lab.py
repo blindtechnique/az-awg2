@@ -284,7 +284,8 @@ table ip conflict {
     m.build(c, nets, m.XR)
     m.build(dict(c, users={}), nets, m.XR)
     run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "key",
-        "-out", "cert", "-subj", "/CN=lab.test", "-addext", "subjectAltName=DNS:lab.test", "-days", "1")
+        "-out", "cert", "-subj", "/CN=lab.test", "-addext",
+        "subjectAltName=DNS:lab.test,DNS:blocked.test,DNS:direct.test", "-days", "1")
     os.environ["SSL_CERT_FILE"] = str(tmp / "cert")
     if os.getenv("AZ_TEST_QUIC"):
         start(*wan, "python3", str(Path(__file__).resolve().with_name("vless_quic.py")))
@@ -388,6 +389,12 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         cli.wait()
         print(mode, "Reality, routing and isolation OK", flush=True)
     android_checks(c, u, nets)
+    if os.getenv("AZ_TEST_SINGBOX"):
+        from vless_singbox import exercise as check_singbox
+        check_singbox(os.environ["AZ_TEST_SINGBOX"], c, u, nets)
+    if os.getenv("AZ_TEST_HIDDIFY"):
+        from vless_hiddify import exercise as check_hiddify
+        check_hiddify(os.environ["AZ_TEST_HIDDIFY"], c, u, nets)
     happ_experiment_checks(c, u, nets)
     counts = m.counters()
     for mode in p.MODES:

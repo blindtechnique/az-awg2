@@ -129,8 +129,9 @@ def validate(c):
                 and re.fullmatch("[a-f0-9]{64}", user["token"]), "Некорректный клиент")
         require(user["token"] not in tokens, "Повтор токена")
         tokens.add(user["token"])
+        # Older key rotations saved a NekoBox digest. Accept it on disk only.
         for target, digest in user.get("legacy_links", {}).items():
-            require(target in ("happ", "happ-az", "v2rayng", "v2rayng-tun")
+            require(target in ("happ", "happ-az", "v2rayng", "v2rayng-tun", "nekobox", "singbox")
                     and re.fullmatch("[a-f0-9]{64}", digest) and digest not in saved_links,
                     "Некорректный сохранённый адрес подписки")
             saved_links.add(digest)

@@ -10,6 +10,7 @@ import subprocess
 import shutil
 import socket
 import time
+from urllib.parse import parse_qs, unquote, urlsplit
 
 SYSTEMCTL = r"""#!/bin/bash
 set -eu
@@ -178,8 +179,22 @@ def exercise(tmp, ips, sessions, app_dns):
             return b.recv(65536)
     assert json.loads(get().split(b"\r\n\r\n", 1)[1]) == first["az"]
     links = json.loads(run(ctl, "subscriptions", "alice"))
-    keys = {k: v.rsplit("/", 1)[1] for k, v in links.items()}
-    assert set(keys) == {"happ", "v2rayng", "v2rayng-tun"}
+    def paths(links, title):
+        links = links.copy()
+        sb = urlsplit(links["singbox"])
+        assert (sb.scheme, sb.netloc, unquote(sb.fragment)) == ("sing-box", "import-remote-profile", title)
+        links["singbox"], = parse_qs(sb.query)["url"]
+        assert links["singbox"].startswith("https://")
+        for target in ("v2rayng", "v2rayng-tun"):
+            assert unquote(urlsplit(links[target]).fragment) == title
+        return {k: urlsplit(v).path.rsplit("/", 1)[1] for k, v in links.items()}
+    keys = paths(links, "sub.example")
+    assert set(keys) == {"happ", "v2rayng", "v2rayng-tun", "singbox"}
+    assert len(set(keys.values()) | {token}) == 5
+    sb_headers, sb_body = get(keys["singbox"]).split(b"\r\n\r\n", 1)
+    assert b"application/json" in sb_headers and b"no-store" in sb_headers and b"expire=" in sb_headers
+    assert json.loads(sb_body)["outbounds"][0]["tag"] == "AntiZapret"
+    assert get(keys["singbox"], "HEAD").endswith(b"\r\n\r\n")
     head, body = get(keys["happ"]).split(b"\r\n\r\n", 1)
     assert b"200 OK" in head and b"no-store" in head and b"expire=" in head
     assert b"dns-from-json-enable: true" in head
@@ -205,8 +220,16 @@ def exercise(tmp, ips, sessions, app_dns):
     assert get(full_key).split(b"\r\n\r\n", 1)[1] == combined.split(b"\r\n\r\n", 1)[1]
     assert invocation.read_text() == before_export
     import base64
-    title = "Мой VPN"
+    title = "Мой VPN #1 + % & /"
     run(ctl, "settings", "--title", title, "--update-hours", "1")
+    assert paths(json.loads(run(ctl, "subscriptions", "alice")), title) == keys
+    sb_headers, updated = get(keys["singbox"]).split(b"\r\n\r\n", 1)
+    assert updated == sb_body and b"Profile-Update-Interval: 1" in sb_headers
+    assert b"Profile-Title: base64:" + base64.b64encode(title.encode()) in sb_headers
+    for target in ("v2rayng", "v2rayng-tun"):
+        headers, payload = get(keys[target]).split(b"\r\n\r\n", 1)
+        assert b"Profile-Title: base64:" + base64.b64encode(title.encode()) in headers
+        assert json.loads(payload)["remarks"] == "AntiZapret"
     renamed, same = get(keys["happ"]).split(b"\r\n\r\n", 1)
     assert b"Profile-Update-Interval: 1" in renamed
     assert b"Profile-Title: base64:" + base64.b64encode(title.encode()) in renamed and same == body

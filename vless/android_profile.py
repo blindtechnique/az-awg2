@@ -71,7 +71,7 @@ def android(classic, target, flag=""):
         raise ValueError("Нужен исходный JSON AntiZapret из export") from exc
 
     pool = local_pool(routes, c["host"])
-    cfg["remarks"] = p.happ_name("AntiZapret", flag) if target == "happ" else "AntiZapret Android (" + target + ")"
+    cfg["remarks"] = p.happ_name("AntiZapret", flag) if target == "happ" else "AntiZapret"
     sniff = p.sniff(mode, fake=True)
     cfg["inbounds"][0].update(tag="socks", sniffing=sniff)
     if target == "happ":
