@@ -55,8 +55,7 @@ def credentials():
 def smoke(python):
     # Import the real handlers without polling Telegram or using production credentials.
     return python.is_file() and sp.run(
-        [python, "-IB", "-c", "import runpy,segno,aiogram.types as t; "
-         "assert hasattr(t,'CopyTextButton'); runpy.run_path(__import__('sys').argv[1])",
+        [python, "-IB", "-c", "import runpy,segno,sys; runpy.run_path(sys.argv[1])",
          ROOT / "bot/awg_bot.py"],
         env=dict(os.environ, AWG_BOT_TOKEN="123456:offline", AWG_BOT_ADMINS="1"),
         capture_output=True, timeout=30).returncode == 0
@@ -73,8 +72,7 @@ def bot_python(existing, files):
         if smoke(python):
             return python
         require(python == normal, "Проверьте зависимости vless-bot-venv")
-        # Older main installations may lack Telegram copy buttons. Keep all
-        # Environment/EnvironmentFile entries and the original AWG interpreter.
+        # Keep Environment/EnvironmentFile entries and the original AWG interpreter.
         files[UNITS / BOT] = (unit.replace(f"ExecStart={normal} ", f"ExecStart={private} ").encode(),
                               (UNITS / BOT).stat().st_mode & 0o777)
     elif smoke(normal):

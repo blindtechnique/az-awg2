@@ -773,18 +773,15 @@ class Profiles(unittest.TestCase):
 
     def test_forward_and_copy_subscription(self):
         msg = SimpleNamespace(answer=AsyncMock(), answer_photo=AsyncMock())
-        for size in (256, 257):
+        for value in ("https://sub.example/az/abc", "vless://example?type=tcp&spx=" + "a" * 300):
             with patch.object(bot, "FSInputFile", Path):
-                asyncio.run(bot.vl_link(msg, "happ", "Happ", "a" * size))
-            self.assertEqual(msg.answer.await_args.args[0], "Happ\n<code>" + "a" * size + "</code>")
+                asyncio.run(bot.vl_link(msg, "happ", "Happ", value))
+            self.assertEqual(msg.answer.await_args.args[0], "Happ\n<code>" + value.replace("&", "&amp;") + "</code>")
             kw = msg.answer.await_args_list[0].kwargs
             self.assertFalse(kw["protect_content"])
             self.assertTrue(kw["disable_web_page_preview"])
-            if size == 256:
-                button = kw["reply_markup"].inline_keyboard[0][0]
-                self.assertEqual(button.copy_text, {"text": "a" * size})
-            else:
-                self.assertIsNone(kw["reply_markup"])
+            self.assertEqual(kw["parse_mode"], "HTML")
+            self.assertIsNone(kw.get("reply_markup"))
             msg.answer.reset_mock()
 
     def test_standalone_menu_and_later_awg(self):

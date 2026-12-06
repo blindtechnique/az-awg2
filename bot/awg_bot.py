@@ -1228,15 +1228,9 @@ async def vl_call(*args):
 
 
 async def vl_link(message, field, label, value):
-    # Admins forward credentials to the client. Keep the full URL in the
-    # message even if Telegram drops the keyboard when forwarding.
-    markup = None
-    if len(value) <= 256:
-        markup = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Скопировать ссылку", copy_text={"text": value})
-        ]])
+    # Telegram keeps the copyable code span when the admin forwards the link.
     await message.answer(f"{label}\n<code>{html.escape(value)}</code>", parse_mode="HTML",
-                         reply_markup=markup, disable_web_page_preview=True, protect_content=False)
+                         disable_web_page_preview=True, protect_content=False)
     with tempfile.TemporaryDirectory() as td:
         path = Path(td, field + ".png")
         try:
