@@ -279,6 +279,28 @@ class Profiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(feed, "ETC", Path(tmp)), \
                 patch("subprocess.check_output", return_value=links):
             folder = Path(tmp) / "happ-experiments"
+            feed.toggle("alice", "on")
+            feed.select_experiments(data, folder)
+            baseline = feed.render(data, data[path])
+            feed.toggle("alice", "on", tls=True)
+            feed.select_experiments(data, folder)
+            for k, original in before.items():
+                got = feed.render(data, data[k])
+                if k != path:
+                    self.assertEqual(got, original)
+                    continue
+                self.assertEqual(got[:4], baseline)
+                self.assertEqual(len(got), 8)
+                for trial, source, fp in zip(got[4:], original * 2, ("firefox", "firefox", "safari", "safari")):
+                    self.assertIn(fp.title(), trial["remarks"])
+                    trial["remarks"] = source["remarks"]
+                    reality = trial["outbounds"][0]["streamSettings"]["realitySettings"]
+                    self.assertEqual(reality["fingerprint"], fp)
+                    reality["fingerprint"] = "chrome"
+                    self.assertEqual(trial, source)
+            feed.toggle("alice", "off", tls=True)
+            feed.select_experiments(data, folder)
+            self.assertEqual(feed.render(data, data[path]), baseline)
             for action in ("on", "on", "off", "off"):
                 feed.toggle("alice", action)
                 feed.select_experiments(data, folder)

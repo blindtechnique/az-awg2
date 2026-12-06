@@ -108,6 +108,7 @@ def happ_experiment_checks(c, u, nets):
     az = android_profile.android(p.client(c, u, "az", nets), "happ")
     vpn = android_profile.happ_vpn(p.client(c, u, "vpn", []))
     tcp, mobile = feed.experiments(az, vpn)
+    az_ff, vpn_ff, az_sf, vpn_sf = feed.tls_trials(az, vpn)
     if not os.getenv("AZ_TEST_QUIC"):
         start(*wan, "python3", "-u", "-c", """
 import socket
@@ -117,13 +118,13 @@ while True:
     data, peer = s.recvfrom(2048)
     s.sendto(peer[0].encode(), peer)
 """)
-    for cfg in (az, tcp, mobile):
+    for cfg in (az, tcp, mobile, az_ff, vpn_ff, az_sf, vpn_sf):
         (tmp / "experiment.json").write_text(json.dumps(cfg))
         cli = start(os.getenv("HAPP_XRAY", "xray"), "run", "-c", "experiment.json")
         try:
             time.sleep(.5)
             assert cli.poll() is None
-            if cfg is mobile:
+            if cfg in (mobile, vpn_ff, vpn_sf):
                 assert fetch(real) == p.addr(c, "vpn")
             else:
                 host = str(app_dns("blocked.test")[0])
@@ -135,7 +136,7 @@ while True:
                     except TimeoutError:
                         assert cfg is tcp
                     else:
-                        assert cfg is az and result == p.addr(c, "az")
+                        assert cfg is not tcp and result == p.addr(c, "az")
             print(cfg["remarks"], "Happ experiment check OK", flush=True)
         finally:
             cli.terminate()

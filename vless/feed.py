@@ -29,6 +29,19 @@ def experiments(az, vpn):
     return [tcp, mobile]
 
 
+def tls_trials(az, vpn):
+    """Compare bundled TLS implementations without changing the two originals."""
+    result = []
+    for fingerprint in ("firefox", "safari"):
+        for original, title in ((az, "AntiZapret"), (vpn, "VPN")):
+            profile = copy.deepcopy(original)
+            profile["remarks"] = f"{title} {fingerprint.title()} (test)"
+            stream = profile["outbounds"][0]["streamSettings"]
+            stream["realitySettings"]["fingerprint"] = fingerprint
+            result.append(profile)
+    return result
+
+
 def selector(path):
     return hashlib.sha256(path.encode()).hexdigest()
 
@@ -38,10 +51,12 @@ def select_experiments(data, folder):
     enabled = {p.name for p in folder.glob("*") if p.is_file()}
     for path, item in data.items():
         if item.get("target") == "happ":
-            item["experiments"] = bool(enabled and selector(path) in enabled)
+            key = selector(path)
+            item["experiments"] = key in enabled
+            item["tls_trial"] = key + ".tls" in enabled
 
 
-def toggle(name, action):
+def toggle(name, action, *, tls=False):
     import subprocess
     from urllib.parse import urlsplit
 
@@ -50,12 +65,13 @@ def toggle(name, action):
         raise SystemExit("No active Happ subscription")
     path = "/" + urlsplit(links["happ"]).path.rsplit("/", 1)[-1]
     folder = ETC / "happ-experiments"
+    marker = folder / (selector(path) + (".tls" if tls else ""))
     if action == "on":
         folder.mkdir(mode=0o700, exist_ok=True)
-        (folder / selector(path)).touch(mode=0o600)
+        marker.touch(mode=0o600)
     else:
-        (folder / selector(path)).unlink(missing_ok=True)
-    print("Happ experiments", action)
+        marker.unlink(missing_ok=True)
+    print("Happ TLS" if tls else "Happ experiments", action)
 
 
 def with_id(template, uid):
@@ -72,7 +88,12 @@ def render(data, item):
     az = with_id(templates[target], item["uid"])
     if target == "happ":
         vpn = with_id(templates["vpn"], item["vpn"])
-        return [az, vpn] + (experiments(az, vpn) if item.get("experiments") else [])
+        result = [az, vpn]
+        if item.get("experiments"):
+            result.extend(experiments(az, vpn))
+        if item.get("tls_trial"):
+            result.extend(tls_trials(az, vpn))
+        return result
     return az
 
 
@@ -137,8 +158,8 @@ def preview(path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--happ-experiments" and sys.argv[3] in ("on", "off"):
-        toggle(sys.argv[2], sys.argv[3])
+    if len(sys.argv) == 4 and sys.argv[1] in ("--happ-experiments", "--happ-tls") and sys.argv[3] in ("on", "off"):
+        toggle(sys.argv[2], sys.argv[3], tls=sys.argv[1] == "--happ-tls")
         sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--preview":
         try:
@@ -149,7 +170,7 @@ if __name__ == "__main__":
     import pwd
 
     if len(sys.argv) != 1:
-        raise SystemExit("Usage: feed.py --happ-experiments NAME on|off")
+        raise SystemExit("Usage: feed.py (--happ-experiments | --happ-tls) NAME on|off")
     data = json.loads((ETC / "feed.json").read_bytes())
     select_experiments(data, ETC / "happ-experiments")
     nobody = pwd.getpwnam("nobody")
