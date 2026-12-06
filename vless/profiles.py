@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 import uuid
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 FLOW = "xtls-rprx-vision"
 # Xray removes this client-only suffix on the wire. Plain Vision rejects UDP/443.
@@ -54,7 +54,7 @@ def titles(c):
         limit = 25 - len(suffix)
         return (name if len(name) <= limit else name[:limit-1].rstrip() + "…") + suffix
 
-    return dict(az=fit(""), both=fit(" + VPN"))
+    return dict(az=fit(""), both=fit(" + VPN"), vpn=fit(" · VPN"))
 
 
 def listeners(c):
@@ -131,7 +131,7 @@ def validate(c):
         tokens.add(user["token"])
         # Older key rotations saved a NekoBox digest. Accept it on disk only.
         for target, digest in user.get("legacy_links", {}).items():
-            require(target in ("happ", "happ-az", "v2rayng", "v2rayng-tun", "nekobox", "singbox")
+            require(target in ("happ", "happ-az", "v2rayng", "v2rayng-tun", "nekobox", "singbox", "vpn")
                     and re.fullmatch("[a-f0-9]{64}", digest) and digest not in saved_links,
                     "Некорректный сохранённый адрес подписки")
             saved_links.add(digest)
@@ -236,7 +236,8 @@ def client(c, u, mode, nets):
     return cfg
 
 
-def link(c, u, name):
+def link(c, u, name=None):
     q = urlencode(dict(type="tcp", security="reality", flow=FLOW, fp=u.get("fingerprint", "chrome"),
                        pbk=c["public"], sni=c["sni"], sid=c["sid"], encryption="none"))
-    return f"vless://{u['vpn']}@{c['host']}:{c['port']}?{q}#VPN-{name}"
+    label = "VPN (full)" if name is None else "VPN-" + name
+    return f"vless://{u['vpn']}@{c['host']}:{c['port']}?{q}#" + quote(label, safe="")

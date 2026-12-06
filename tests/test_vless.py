@@ -395,6 +395,25 @@ class Profiles(unittest.TestCase):
         conflict = json.loads(m.build(c, [c["fake"], "240.18.0.0/15"], None, verify=False)[m.FEED])
         self.assertIn("template", conflict)
         self.assertNotIn("mobile", conflict)
+        self.assertIn(m.mobile_path(c, self.u, "vpn"), conflict)
+
+    def test_full_only_requires_explicit_request(self):
+        c, u = self.c, self.u
+        path = m.mobile_path(c, u, "vpn")
+        data = json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+        self.assertRegex(path, r"^/[0-9a-f]{64}$")
+        self.assertNotEqual(path, "/" + u["token"])
+        uri = feed.render(data, data[path])
+        self.assertEqual(uri.split("#")[0], p.link(c, u, "alice").split("#")[0])
+        self.assertNotIn(u["az"], uri)
+        with tempfile.TemporaryDirectory() as td, patch.object(m, "FEED", Path(td, "feed.json")):
+            m.FEED.write_text(json.dumps(data))
+            self.assertNotIn("vpn", m.subscriptions(c, "alice"))
+            self.assertEqual(m.subscriptions(c, "alice", vpn_only=True),
+                             {"vpn": c["base"] + path + "#sub.example%20%C2%B7%20VPN"})
+            del data[path]
+            m.FEED.write_text(json.dumps(data))
+            self.assertEqual(m.subscriptions(c, "alice", vpn_only=True), {})
 
     def test_happ_default_never_grants_full(self):
         c, user = self.c, self.u
@@ -561,7 +580,7 @@ class Profiles(unittest.TestCase):
         self.assertEqual(data["/" + "b" * 64]["target"], "singbox")
 
     def test_subscription_titles(self):
-        self.assertEqual(p.titles(self.c), dict(az="sub.example", both="sub.example + VPN"))
+        self.assertEqual(p.titles(self.c), dict(az="sub.example", both="sub.example + VPN", vpn="sub.example · VPN"))
         args = m.parser().parse_args(["settings", "--title", "Моя подписка"])
         c = options.change(self.c, args, 1000)
         self.assertEqual(p.titles(c)["both"], "Моя подписка + VPN")
@@ -784,11 +803,12 @@ class Profiles(unittest.TestCase):
                 return [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
             self.assertEqual(buttons("user"), ["vl:download:alice", "vl:rotate:alice", "vl:delete:alice", "vl:menu"])
             self.assertEqual(buttons("download"), ["vl:" + op + ":alice" for op in
-                             ("happ", "happfull", "v2rayng", "v2rayng-tun", "singbox", "send", "sendvpn", "user")])
+                             ("happ", "happfull", "v2rayng", "v2rayng-tun", "singbox", "send",
+                              "vpnsub", "vpnlink", "sendvpn", "user")])
             self.assertEqual([a.args for a in call.await_args_list], [("list",)] * 2)
 
     def test_client_card_returns_home_after_each_delivery(self):
-        for op in ("send", "sendvpn", "happ", "happfull", "v2rayng", "v2rayng-tun", "singbox"):
+        for op in ("send", "sendvpn", "happ", "happfull", "v2rayng", "v2rayng-tun", "singbox", "vpnsub", "vpnlink"):
             events = []
             msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42),
                                   answer=AsyncMock(side_effect=lambda text, **kw: events.append(text)))
@@ -796,13 +816,19 @@ class Profiles(unittest.TestCase):
             send = AsyncMock(side_effect=lambda *args: events.append("sent"))
             with (self.subTest(op=op), patch.object(bot, "vl_send", send),
                   patch.object(bot, "vl_link", send),
-                  patch.object(bot, "vl_call", AsyncMock(side_effect=[{"alice": 0}, {"happ": "url", op: "url"}])),
+                  patch.object(bot, "vl_call", AsyncMock(side_effect=[
+                      {"alice": 0}, {"happ": "url", op: "url", "vpn": "sub", "link": "uri"}])) as call,
                   patch.object(bot, "menu_header", return_value="home"),
                   patch.object(bot, "main_menu", return_value="keyboard")):
                 state = AsyncMock()
                 asyncio.run(bot.vl_menu(cb, state, op + ":alice"))
                 state.clear.assert_awaited_once()
                 self.assertEqual(events, ["sent", "home"])
+                if op == "vpnsub":
+                    self.assertEqual(call.await_args.args, ("subscriptions", "alice", "--vpn-only"))
+                    self.assertEqual(send.await_args.args[-1], "sub")
+                if op == "vpnlink":
+                    self.assertEqual(send.await_args.args[-1], "uri")
                 msg.answer.assert_awaited_once_with("home", parse_mode="HTML", reply_markup="keyboard")
 
     def test_bot_private_only(self):
@@ -861,6 +887,9 @@ class Profiles(unittest.TestCase):
             remote = "sing-box://import-remote-profile?url=https%3A%2F%2Fsub.example%2Faz%2Fabc#Test"
             asyncio.run(bot.vl_link(msg, "singbox", "sing-box", remote))
             self.assertEqual(seen.pop("singbox.png"), remote)
+            vpn = "https://sub.example/az/" + "a"*64 + "#Prague%20%C2%B7%20VPN"
+            asyncio.run(bot.vl_link(msg, "vpn", "Полный VPN", vpn))
+            self.assertEqual(seen.pop("vpn.png"), vpn)
         self.assertEqual(seen, {"az-alice.json": data["az"], "vpn-alice.json": data["vpn"],
                                 "link.png": data["link"], "subscription.png": data["subscription"]})
 

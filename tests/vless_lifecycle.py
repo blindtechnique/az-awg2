@@ -1,6 +1,7 @@
 """Exercise installed CLI and real namespace/Xray in vless_lab's disposable container.
 Only the service manager is simulated. No host mounts are writable.
 """
+import base64
 import copy
 import hashlib
 import json
@@ -191,6 +192,20 @@ def exercise(tmp, ips, sessions, app_dns):
     keys = paths(links, "sub.example")
     assert set(keys) == {"happ", "v2rayng", "v2rayng-tun", "singbox"}
     assert len(set(keys.values()) | {token}) == 5
+    def vpn_url():
+        return json.loads(run(ctl, "subscriptions", "alice", "--vpn-only"))["vpn"]
+    def vpn_key():
+        return urlsplit(vpn_url()).path.rsplit("/", 1)[1]
+    def vpn_uri(key):
+        headers, body = get(key).split(b"\r\n\r\n", 1)
+        assert b"200 OK" in headers and b"text/plain" in headers and b"no-store" in headers
+        assert b"expire=" in headers and b"dns-from-json-enable" not in headers
+        return base64.b64decode(body, validate=True).decode()
+    only = vpn_key()
+    assert only not in set(keys.values()) | {token}
+    assert unquote(urlsplit(vpn_url()).fragment) == "sub.example · VPN"
+    assert vpn_uri(only) == first["link"].split("#")[0] + "#VPN%20%28full%29"
+    assert get(only, "HEAD").endswith(b"\r\n\r\n")
     sb_headers, sb_body = get(keys["singbox"]).split(b"\r\n\r\n", 1)
     assert b"application/json" in sb_headers and b"no-store" in sb_headers and b"expire=" in sb_headers
     assert json.loads(sb_body)["outbounds"][0]["tag"] == "AntiZapret"
@@ -219,10 +234,10 @@ def exercise(tmp, ips, sessions, app_dns):
     run(ctl, "settings", "--happ-flag=-")
     assert get(full_key).split(b"\r\n\r\n", 1)[1] == combined.split(b"\r\n\r\n", 1)[1]
     assert invocation.read_text() == before_export
-    import base64
     title = "Мой VPN #1 + % & /"
     run(ctl, "settings", "--title", title, "--update-hours", "1")
     assert paths(json.loads(run(ctl, "subscriptions", "alice")), title) == keys
+    assert vpn_key() == only and b"Profile-Update-Interval: 1\r\n" in get(only, "HEAD")
     sb_headers, updated = get(keys["singbox"]).split(b"\r\n\r\n", 1)
     assert updated == sb_body and b"Profile-Update-Interval: 1" in sb_headers
     assert b"Profile-Title: base64:" + base64.b64encode(title.encode()) in sb_headers
@@ -325,6 +340,7 @@ def exercise(tmp, ips, sessions, app_dns):
     assert b"404" in get()
     assert all(b"404" in get(key) for key in keys.values())
     assert b"404" in get(full_key)
+    assert b"404" in get(only)
     current = json.loads(run(ctl, "subscriptions", "alice"))["happ"].rsplit("/", 1)[1]
     assert b"200 OK" in get(current)
     assert first["subscription"] != json.loads(run(ctl, "export", "alice"))["subscription"]
@@ -490,6 +506,7 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     def urls():
         return [json.loads(run(ctl, "subscriptions", "alice", "--happ", scope)) for scope in ("az", "both")]
     old_links = urls()
+    old_vpn_key = vpn_key()
     old_profile = json.loads(run(ctl, "export", "alice"))
     before = state_file.read_bytes()
     assert json.loads(run(ctl, "settings", "--rotate-keys", "--plan"))["restart"]
@@ -513,9 +530,12 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     login(manual["vpn"], False)
     combined_key = old_links[1]["happ"].rsplit("/", 1)[1]
     renewed = json.loads(get(combined_key).split(b"\r\n\r\n", 1)[1])
+    assert vpn_key() == old_vpn_key
+    assert vpn_uri(old_vpn_key).split("#")[0] == json.loads(run(ctl, "export", "alice"))["link"].split("#")[0]
     login(renewed[1], True)
     run(ctl, "rotate", "alice")
     assert b"404" in get(combined_key) and urls() != old_links
+    assert b"404" in get(old_vpn_key) and vpn_key() != old_vpn_key
     print("Manual and automatic REALITY rotation retained legacy URLs; token revocation still works", flush=True)
     upgrade = tmp / "upgrade"
     shutil.copytree(root / "vless", upgrade)

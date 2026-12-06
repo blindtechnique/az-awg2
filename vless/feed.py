@@ -102,6 +102,8 @@ def render(data, item):
     target = item.get("target")
     if not target:
         return with_id(data["template"], item["uid"], item)
+    if target == "vpn":
+        return item["uri"]
     templates = data["mobile"]
     if target == "singbox":
         import singbox
@@ -135,14 +137,16 @@ class Response(BaseHTTPRequestHandler):
         self.do_GET()
 
     def send_profile(self, profile, target, expires, titles=None):
-        body = json.dumps(profile).encode()
+        plain = target == "vpn"
+        body = base64.b64encode(profile.encode()) if plain else json.dumps(profile).encode()
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "text/plain; charset=utf-8" if plain else "application/json")
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Length", str(len(body)))
         if target or titles:
             both = target == "happ" and len(profile) > 1
-            title = (titles or {"az": "AntiZapret", "both": "AntiZapret + VPN"})["both" if both else "az"]
+            names = titles or {"az": "AntiZapret", "both": "AntiZapret + VPN", "vpn": "VPN"}
+            title = names["vpn" if plain else "both" if both else "az"]
             if not title.isascii() or title.lower().startswith("base64:"):
                 title = "base64:" + base64.b64encode(title.encode()).decode("ascii")
             self.send_header("Profile-Title", title)
@@ -161,7 +165,7 @@ class Response(BaseHTTPRequestHandler):
 class Feed(Response):
     def do_GET(self):
         item = self.server.get(self.path) if self.path.startswith("/") else None
-        if (not item or item.get("target") not in (None, "happ", "v2rayng", "v2rayng-tun", "singbox")
+        if (not item or item.get("target") not in (None, "happ", "v2rayng", "v2rayng-tun", "singbox", "vpn")
                 or (item["expires"] and item["expires"] <= time.time())):
             self.send_error(404)
             return

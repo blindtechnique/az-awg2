@@ -136,7 +136,7 @@ def mobile_path(c, user, target):
         secret = c.get("subscription_key", c["private"])
         key = hmac.digest(secret.encode(), message.encode(), "sha256").hex()
     # Existing nginx accepts bare 64-hex paths. The HMAC still binds the format.
-    if target == "singbox":
+    if target in ("singbox", "vpn"):
         return "/" + key
     prefix = "happ" if target == "happ-az" else target
     return "/" + prefix + "-" + key
@@ -148,7 +148,7 @@ def rotate_keys(c, now):
     if "subscription_key" not in c:
         for user in c["users"].values():
             user["legacy_links"] = {t: mobile_path(c, user, t).lstrip("/").rsplit("-", 1)[-1]
-                                    for t in (*SUBSCRIPTIONS, "happ-az")}
+                                    for t in (*SUBSCRIPTIONS, "happ-az", "vpn")}
         c["subscription_key"] = secrets.token_hex(32)
     c.update(keypair(XR))
     if c.get("key_days"):
@@ -162,12 +162,17 @@ def happ_az_path(c, user):
     return mobile_path(c, user, "happ-az")
 
 
-def subscriptions(c, name, happ="az"):
+def subscriptions(c, name, happ="az", *, vpn_only=False):
     user = c["users"][name]
     p.require(p.active(user), "Срок истёк")
     if not c["base"]:
         return {}
     published = json.loads(FEED.read_bytes())
+    if vpn_only:
+        path = mobile_path(c, user, "vpn")
+        if published.get(path, {}).get("target") != "vpn":
+            return {}
+        return {"vpn": c["base"] + path + "#" + quote(p.titles(c)["vpn"], safe="")}
     links = {}
     for target in SUBSCRIPTIONS:
         path = mobile_path(c, user, target)
@@ -233,6 +238,8 @@ def build(c, nets, binary, verify=True):
         for u in c["users"].values():
             if p.active(u):
                 feed["/" + u["token"]] = dict(expires=u["expires"], uid=u["az"], **profile_options(u))
+                # Independent of FakeDNS pool availability and all AZ URLs.
+                feed[mobile_path(c, u, "vpn")] = dict(target="vpn", expires=u["expires"], uri=p.link(c, u))
         if feed:
             feed["titles"] = dict(p.titles(c), update_hours=c.get("update_hours", 6))
             # Store one route list regardless of the number of subscribers.
@@ -767,8 +774,10 @@ def parser():
         if cmd == "add":
             a.add_argument("--days", type=int, default=0)
         if cmd == "subscriptions":
-            a.add_argument("--happ", choices=("az", "both"), default="az",
-                           help="Happ выдаёт только AntiZapret. Для отдельной ссылки с полным VPN выберите both.")
+            scope = a.add_mutually_exclusive_group()
+            scope.add_argument("--happ", choices=("az", "both"), default="az",
+                               help="Happ выдаёт только AntiZapret. Для отдельной ссылки с полным VPN выберите both.")
+            scope.add_argument("--vpn-only", action="store_true", help="Только полный VPN, подписка Base64 с одной ссылкой VLESS")
         if cmd == "export":
             a.add_argument("--android", choices=android_profile.TARGETS,
                            help="Только экспериментальный JSON AntiZapret с локальным FakeDNS")
@@ -903,7 +912,7 @@ def main(a):
         else:
             print(json.dumps(counters()))
     elif cmd == "subscriptions":
-        print(json.dumps(subscriptions(c, a.name, a.happ)))
+        print(json.dumps(subscriptions(c, a.name, a.happ, vpn_only=a.vpn_only)))
     elif cmd == "export":
         data = export(c, a.name)
         if a.android:

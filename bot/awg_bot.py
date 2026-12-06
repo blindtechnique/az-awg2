@@ -1488,15 +1488,27 @@ async def vl_menu(c, state, action):
         if name not in users:
             return await show(c, "Клиент недоступен.", nav)
         if op == "download":
-            return await show(c, f"Скачать конфиг · {name}\nВыберите подписку для приложения или отдельный файл JSON.", kb([
+            return await show(c, f"Скачать конфиг · {name}\nПодписку можно обновлять в приложении. Ссылка vless:// добавляет один профиль.", kb([
                 [("Happ · AntiZapret", "vl:happ:" + name)],
                 [("Happ · AntiZapret + полный VPN", "vl:happfull:" + name)],
                 [("v2rayNG · AntiZapret", "vl:v2rayng:" + name)],
                 [("v2rayNG · AntiZapret с TUN Xray", "vl:v2rayng-tun:" + name)],
                 [("sing-box · AntiZapret", "vl:singbox:" + name)],
                 [("JSON и ссылка · AntiZapret", "vl:send:" + name)],
+                [("Подписка · только полный VPN", "vl:vpnsub:" + name)],
+                [("vless:// · полный VPN", "vl:vpnlink:" + name)],
                 [("JSON и ссылка · полный VPN", "vl:sendvpn:" + name)],
                 back("vl:user:" + name)]))
+        if op == "vpnsub":
+            links = await vl_call("subscriptions", name, "--vpn-only")
+            if not links.get("vpn"):
+                return await show(c, "Подписка недоступна. Проверьте HTTPS-адрес подписок.", nav)
+            await vl_link(c.message, "vpn", "Подписка · полный VPN", links["vpn"])
+            return await vl_home(c.message)
+        if op == "vpnlink":
+            data = await vl_call("export", name)
+            await vl_link(c.message, "link", "Полный VPN · vless://", data["link"])
+            return await vl_home(c.message)
         if op in ("send", "sendvpn"):
             await vl_send(c.message, name, "vpn" if op == "sendvpn" else "az")
             return await vl_home(c.message)
