@@ -1,2 +1,2 @@
-aiogram>=3.7,<4
+aiogram>=3.15,<4
 segno>=1.6

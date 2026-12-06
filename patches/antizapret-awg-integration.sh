@@ -333,10 +333,39 @@ audit_kernel() {
     fi
 }
 
+record_kmod_version() {
+    local kpkg="" ksha=""
+    local pkg
+    # amneziawg is a metapackage. Its revision can belong to the tools.
+    for pkg in amneziawg-dkms amneziawg-linux-kmod; do
+        kpkg="$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$pkg" 2>/dev/null || true)"
+        if [[ "$kpkg" == installed\ * ]]; then
+            kpkg="${kpkg#installed }"
+            break
+        fi
+        kpkg=""
+    done
+    ksha="$(kmod_pkg_rev "$kpkg")"
+    if [ -n "$kpkg" ]; then
+        log "amneziawg установлен; модуль из PPA: $kpkg (ревизия $ksha)"
+        install -d -m 0755 "$SRC" 2>/dev/null || true
+        printf '%s\t%s\t%s\n' "$kpkg" "$ksha" "$(uname -r)" \
+            > "$AWG_KMOD_STAMP" 2>/dev/null || true
+        if [ "$ksha" != "$AWG_KMOD_EXPECT" ]; then
+            err "ВНИМАНИЕ: PPA отдал ревизию $ksha, а проект объявляет $AWG_KMOD_EXPECT."
+            err "Это НЕ отказ — слой 2.0 поднимется, — но поколение модуля сменилось"
+            err "без чьего-либо решения, и ровно так на боевой сервер однажды уехала 3.1."
+            err "Сверь теги апстрима и обнови AWG_KMOD_EXPECT вместе с README."
+        fi
+    else
+        log "amneziawg установлен (версию пакета определить не удалось)"
+    fi
+}
+
 install_awg() {
     python3 "$SIGPATCH" --install-dkms || return 1
     if command -v awg >/dev/null 2>&1 && modinfo amneziawg >/dev/null 2>&1; then
-        log "amneziawg уже установлен"; return
+        log "amneziawg уже установлен"; record_kmod_version; return
     fi
     export DEBIAN_FRONTEND=noninteractive
     local os_id="ubuntu"
@@ -389,40 +418,14 @@ EOF
     patch_kmod_src || err "патч не наложен: следующее обновление ядра может положить слой 2.0"
 
     if command -v awg >/dev/null 2>&1 && modprobe amneziawg 2>/dev/null; then
-        # Что именно приехало из PPA. Пина здесь нет и быть не может — PPA
-        # держит только текущую сборку, — поэтому единственная честная замена
-        # пину: назвать установленное вслух и записать, чтобы на запись мог
-        # сослаться awg-doctor.
-        #
-        # Без этой записи поколение модуля на сервере неустановимо, и это
-        # измерено, а не предположено: `modinfo version` у 4569c4c и у 4680320
-        # ОДИНАКОВ — оба сообщают 3.1.20260812 (тред upstream #215). Различает
-        # только srcversion и версия пакета, а версия пакета есть лишь пока
-        # пакет стоит и пока PPA её отдаёт.
-        local kpkg="" ksha=""
-        kpkg="$(dpkg-query -W -f='${Version}' amneziawg-linux-kmod 2>/dev/null || true)"
-        [ -n "$kpkg" ] || kpkg="$(dpkg-query -W -f='${Version}' amneziawg 2>/dev/null || true)"
-        ksha="$(kmod_pkg_rev "$kpkg")"
-        if [ -n "$kpkg" ]; then
-            log "amneziawg установлен; модуль из PPA: $kpkg (ревизия $ksha)"
-            install -d -m 0755 "$SRC" 2>/dev/null || true
-            printf '%s\t%s\t%s\n' "$kpkg" "$ksha" "$(uname -r)" \
-                > "$AWG_KMOD_STAMP" 2>/dev/null || true
-            if [ "$ksha" != "$AWG_KMOD_EXPECT" ]; then
-                err "ВНИМАНИЕ: PPA отдал ревизию $ksha, а проект объявляет $AWG_KMOD_EXPECT."
-                err "Это НЕ отказ — слой 2.0 поднимется, — но поколение модуля сменилось"
-                err "без чьего-либо решения, и ровно так на боевой сервер однажды уехала 3.1."
-                err "Сверь теги апстрима и обнови AWG_KMOD_EXPECT вместе с README."
-            fi
-        else
-            log "amneziawg установлен (версию пакета определить не удалось)"
-        fi
+        record_kmod_version
     else
         # Модуль не загрузился — но дерево уже пропатчено, и самая частая
         # причина отказа на сегодня это ровно та сигнатура (upstream #259,
         # Ubuntu 7.0.0-38 и HWE-24.04). Поэтому одна попытка пересборки, и
         # только теперь: до патча она повторила бы тот же отказ.
         if rebuild_kmod; then
+            record_kmod_version
             log "модуль amneziawg собран и загружен после патча совместимости"
         else
             err "Модуль amneziawg не загрузился, и пересборка не помогла."
@@ -453,6 +456,10 @@ install_awg3() {
     fi
     export DEBIAN_FRONTEND=noninteractive GOFLAGS=-buildvcs=false
     apt-get install -y -qq build-essential git make curl ca-certificates >/dev/null
+    # A systemd system service can start without HOME or Go cache paths.
+    export HOME="${HOME:-/root}"
+    export GOPATH="${GOPATH:-$HOME/go}" GOCACHE="${GOCACHE:-$HOME/.cache/go-build}"
+    export GOMODCACHE="${GOMODCACHE:-${GOPATH%%:*}/pkg/mod}"
     install_go3
     export PATH="$PATH:/usr/local/go/bin"
     mkdir -p "$SRC"
@@ -917,17 +924,12 @@ switch_services3() {
     fi
 }
 
-# внешний хост (домен/IP) для Endpoint клиентов.
-# ВНИМАНИЕ: $AWG_DIR/server_host сегодня не читает НИКТО — ни client-awg.sh
-# (он берёт WIREGUARD_HOST из /root/antizapret/setup), ни бот, ни доктор.
-# Полагаться на него нельзя ещё и потому, что он уезжает в архив и после
-# переноса содержит адрес прежней машины.
+# Keep the legacy cache consistent with the endpoint actually used by exports.
 resolve_host() {
-    if [ -f "$WG_DIR/templates/antizapret-client-am.conf" ]; then
-        grep -m1 -oE 'Endpoint = [^:]+' "$WG_DIR/templates/antizapret-client-am.conf" \
-            | awk '{print $3}' > "$AWG_DIR/server_host" 2>/dev/null || true
-    fi
-    [ -s "$AWG_DIR/server_host" ] || curl -s https://api.ipify.org > "$AWG_DIR/server_host"
+    local host
+    host="$("$DEST/client-awg.sh" endpoint-default)" || return 1
+    [[ "$host" =~ ^[A-Za-z0-9._:-]+$ ]] || { err "Некорректный Endpoint"; return 1; }
+    printf '%s\n' "$host" > "$AWG_DIR/server_host"
 }
 
 # ── 4. серверные awg-интерфейсы (ключи наследуются, не пересоздаются) ─────────

@@ -1162,9 +1162,28 @@ async def vl_call(*args):
     return json.loads(out) if out else None
 
 
+async def vl_link(message, field, label, value):
+    # A protected message cannot always be selected on Android. Telegram limits
+    # a copy button to 256 characters. Keep longer links available as QR.
+    markup = None
+    if len(value) <= 256:
+        markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Скопировать ссылку", copy_text={"text": value})
+        ]])
+    await message.answer(f"{label}\\n<code>{html.escape(value)}</code>", parse_mode="HTML",
+                         reply_markup=markup, disable_web_page_preview=True, protect_content=True)
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td, field + ".png")
+        try:
+            import segno
+            segno.make(value, error="m", micro=False).save(str(path), scale=8, border=4)
+        except (ImportError, OSError, ValueError):
+            await message.answer("QR недоступен. Ссылка отправлена выше.")
+        else:
+            await message.answer_photo(FSInputFile(str(path)), caption=label, protect_content=True)
+
+
 async def vl_send(message, name):
-    import tempfile
-    from pathlib import Path
     data = await vl_call("export", name)
     with tempfile.TemporaryDirectory() as td:
         for mode in ("az", "vpn"):
@@ -1175,16 +1194,7 @@ async def vl_send(message, name):
             value = data[field]
             if not value:
                 continue
-            await message.answer(f"{label}\n<code>{html.escape(value)}</code>", parse_mode="HTML",
-                                 disable_web_page_preview=True, protect_content=True)
-            path = Path(td, field + ".png")
-            try:
-                await asyncio.to_thread(subprocess.run, ["qrencode", "-o", str(path)], input=value.encode(),
-                                        check=True, timeout=10)
-            except (OSError, subprocess.SubprocessError):
-                await message.answer("QR недоступен. Ссылка отправлена выше.")
-            else:
-                await message.answer_photo(FSInputFile(str(path)), caption=label, protect_content=True)
+            await vl_link(message, field, label, value)
 
 
 @dp.message(Flow.vless_name, F.text)
@@ -1235,9 +1245,16 @@ async def vl_menu(c, state, action):
             return await show(c, "Клиент недоступен.", nav)
         if op == "send":
             return await vl_send(c.message, name)
+        if op in ("happ", "v2rayng", "v2rayng-tun"):
+            links = await vl_call("subscriptions", name)
+            if not links.get(op):
+                return await show(c, "Подписка недоступна. Проверьте HTTPS-адрес --base и пул FakeDNS.", nav)
+            label = {"happ": "Happ · AntiZapret и полный VPN", "v2rayng": "v2rayNG · AntiZapret",
+                     "v2rayng-tun": "v2rayNG · AntiZapret с TUN Xray"}[op]
+            return await vl_link(c.message, op, label, links[op])
         if op in ("delete", "rotate"):
             nonce = await vl_call("prepare", op, name, str(c.from_user.id))
-            label = "Удалить оба профиля" if op == "delete" else "Заменить ссылку подписки"
+            label = "Удалить оба профиля" if op == "delete" else "Заменить все ссылки подписок"
             return await show(c, f"{label} для {name}?", kb([
                 [("Подтвердить в течение 2 минут", "vl:confirm:" + nonce)], back("vl:user:" + name)]))
         stats = await vl_call("stats")
@@ -1249,7 +1266,10 @@ async def vl_menu(c, state, action):
             lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(users[name])))
         return await show(c, "\n".join(lines), kb([
             [("📥 Профили и ссылки", "vl:send:" + name)],
-            [("Заменить ссылку подписки", "vl:rotate:" + name)],
+            [("Подписка Happ · AZ + VPN", "vl:happ:" + name)],
+            [("Подписка v2rayNG · AZ", "vl:v2rayng:" + name)],
+            [("v2rayNG · встроенный TUN Xray", "vl:v2rayng-tun:" + name)],
+            [("Заменить все ссылки подписок", "vl:rotate:" + name)],
             [("Удалить", "vl:delete:" + name)], back("vl:menu")]))
     except (RuntimeError, ValueError, OSError):
         return await show(c, "Операция VLESS не подтверждена. Проверьте список и az-vless doctor.", kb([back()]))

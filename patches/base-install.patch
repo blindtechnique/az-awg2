@@ -1,0 +1,215 @@
+--- a/setup.sh
++++ b/setup.sh
+@@ -66,13 +66,4 @@
+ 	exit 7
+ fi
+-
+-# Очистка диска
+-echo 'Cleaning disk, please wait...'
+-journalctl --vacuum-size=1B -q
+-find /var/log -name "*.gz" -delete
+-find /var/log -name "*.1" -delete
+-find /var/log -type f -exec truncate -s 0 {} + || true
+-[[ -d /etc/openvpn/server/logs ]] && find /etc/openvpn/server/logs -type f -exec truncate -s 0 {} + || true
+-apt-get clean >/dev/null
+ 
+ # Проверка свободного места (минимум 2Гб)
+@@ -395,85 +386,4 @@
+ apt-get install -f -y
+ 
+-# Удалим ненужные службы
+-dpkg -s ufw &>/dev/null && apt-get purge -y ufw
+-dpkg -s firewalld &>/dev/null && apt-get purge -y firewalld
+-dpkg -s apparmor &>/dev/null && apt-get purge -y apparmor
+-dpkg -s apport &>/dev/null && apt-get purge -y apport
+-dpkg -s modemmanager &>/dev/null && apt-get purge -y modemmanager
+-dpkg -s snapd &>/dev/null && apt-get purge -y snapd
+-dpkg -s upower &>/dev/null && apt-get purge -y upower
+-dpkg -s multipath-tools &>/dev/null && apt-get purge -y multipath-tools
+-dpkg -s rsyslog &>/dev/null && apt-get purge -y rsyslog
+-dpkg -s udisks2 &>/dev/null && apt-get purge -y udisks2
+-dpkg -s tuned &>/dev/null && apt-get purge -y tuned
+-dpkg -s sysstat &>/dev/null && apt-get purge -y sysstat
+-dpkg -s acpid &>/dev/null && apt-get purge -y acpid
+-dpkg -s fwupd &>/dev/null && apt-get purge -y fwupd
+-dpkg -s watchdog &>/dev/null && apt-get purge -y watchdog
+-dpkg -s pcscd &>/dev/null && apt-get purge -y pcscd
+-dpkg -s packagekit &>/dev/null && apt-get purge -y packagekit
+-dpkg -s thermald &>/dev/null && apt-get purge -y thermald
+-dpkg -s open-iscsi &>/dev/null && apt-get purge -y open-iscsi
+-dpkg -s ubuntu-drivers-common &>/dev/null && apt-get purge -y ubuntu-drivers-common
+-dpkg -s avahi-daemon &>/dev/null && apt-get purge -y avahi-daemon
+-dpkg -s accountsservice &>/dev/null && apt-get purge -y accountsservice
+-dpkg -s bolt &>/dev/null && apt-get purge -y bolt
+-dpkg -s plymouth &>/dev/null && apt-get purge -y plymouth
+-dpkg -s popularity-contest &>/dev/null && apt-get purge -y popularity-contest
+-dpkg -s whoopsie &>/dev/null && apt-get purge -y whoopsie
+-dpkg -s landscape-common &>/dev/null && apt-get purge -y landscape-common
+-dpkg -s canonical-livepatch &>/dev/null && apt-get purge -y canonical-livepatch
+-dpkg -s ppp &>/dev/null && apt-get purge -y ppp
+-dpkg -s speech-dispatcher &>/dev/null && apt-get purge -y speech-dispatcher
+-dpkg -s brltty &>/dev/null && apt-get purge -y brltty
+-dpkg -s bluez &>/dev/null && apt-get purge -y bluez
+-dpkg -s bluetooth &>/dev/null && apt-get purge -y bluetooth
+-dpkg -s wpasupplicant &>/dev/null && apt-get purge -y wpasupplicant
+-dpkg -s cups &>/dev/null && apt-get purge -y cups
+-dpkg -s cups-browsed &>/dev/null && apt-get purge -y cups-browsed
+-dpkg -s cups-client &>/dev/null && apt-get purge -y cups-client
+-dpkg -s cups-daemon &>/dev/null && apt-get purge -y cups-daemon
+-dpkg -s cups-common &>/dev/null && apt-get purge -y cups-common
+-dpkg -s nfs-common &>/dev/null && apt-get purge -y nfs-common
+-dpkg -s rpcbind &>/dev/null && apt-get purge -y rpcbind
+-dpkg -s cifs-utils &>/dev/null && apt-get purge -y cifs-utils
+-dpkg -s ntfs-3g &>/dev/null && apt-get purge -y ntfs-3g
+-dpkg -s os-prober &>/dev/null && apt-get purge -y os-prober
+-dpkg -s laptop-detect &>/dev/null && apt-get purge -y laptop-detect
+-dpkg -s powermgmt-base &>/dev/null && apt-get purge -y powermgmt-base
+-dpkg -s xdg-user-dirs &>/dev/null && apt-get purge -y xdg-user-dirs
+-dpkg -s update-notifier-common &>/dev/null && apt-get purge -y update-notifier-common
+-dpkg -s at &>/dev/null && apt-get purge -y at
+-dpkg -s spice-vdagent &>/dev/null && apt-get purge -y spice-vdagent
+-dpkg -s libnss-mdns &>/dev/null && apt-get purge -y libnss-mdns
+-dpkg -s byobu &>/dev/null && apt-get purge -y byobu
+-dpkg -s ubuntu-advantage-tools &>/dev/null && apt-get purge -y ubuntu-advantage-tools
+-dpkg -s ubuntu-pro-client &>/dev/null && apt-get purge -y ubuntu-pro-client
+-dpkg -s pollinate &>/dev/null && apt-get purge -y pollinate
+-dpkg -s secureboot-db &>/dev/null && apt-get purge -y secureboot-db
+-dpkg -s telnet &>/dev/null && apt-get purge -y telnet
+-dpkg -s inetutils-telnet &>/dev/null && apt-get purge -y inetutils-telnet
+-dpkg -s ftp &>/dev/null && apt-get purge -y ftp
+-dpkg -s tnftp &>/dev/null && apt-get purge -y tnftp
+-dpkg -s lxd-installer &>/dev/null && apt-get purge -y lxd-installer
+-dpkg -s lxd-agent-loader &>/dev/null && apt-get purge -y lxd-agent-loader
+-dpkg -s openvpn-dco-dkms &>/dev/null && apt-get purge -y openvpn-dco-dkms
+-#dpkg -s pastebinit &>/dev/null && apt-get purge -y pastebinit
+-
+-# Отключим ненужные службы
+-systemctl disable --now ifupdown-wait-online || true
+-systemctl disable --now setvtrgb || true
+-systemctl disable --now e2scrub_reap || true
+-systemctl disable --now systemd-pstore || true
+-systemctl disable --now motd-news.timer || true
+-#systemctl disable --now networkd-dispatcher
+-#systemctl disable --now secureboot-db
+-
+-# SSH protection включён
+-if [[ "$SSH_PROTECTION" == 'y' ]]; then
+-	dpkg -s fail2ban &>/dev/null && apt-get purge -y fail2ban
+-	dpkg -s sshguard &>/dev/null && apt-get purge -y sshguard
+-fi
+-
+ # Удаляем кэш Knot Resolver
+ rm -rf /var/cache/knot-resolver/*
+@@ -496,7 +406,4 @@
+ sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
+ sysctl -w net.ipv6.conf.lo.disable_ipv6=1 || true
+-
+-# Удаляем переопределённые параметры ядра
+-[[ -f /etc/sysctl.conf ]] && sed -i '/^$/!{/^#/!d}' /etc/sysctl.conf
+ 
+ # Принудительная загрузка модуля nf_conntrack
+@@ -514,9 +421,9 @@
+ 
+ # Добавим репозиторий Knot Resolver
+-curl -fL --connect-timeout 30 https://pkg.labs.nic.cz/gpg -o /etc/apt/keyrings/cznic-labs-pkg.gpg
++curl -fL --retry 4 --retry-delay 2 --connect-timeout 30 https://pkg.labs.nic.cz/gpg -o /etc/apt/keyrings/cznic-labs-pkg.gpg
+ echo "deb [signed-by=/etc/apt/keyrings/cznic-labs-pkg.gpg] https://pkg.labs.nic.cz/knot-resolver $CODENAME main" > /etc/apt/sources.list.d/cznic-labs-knot-resolver.list
+ 
+ # Добавим репозиторий OpenVPN
+-curl -fL --connect-timeout 30 https://swupdate.openvpn.net/repos/repo-public.gpg | gpg --yes --dearmor -o /etc/apt/keyrings/openvpn-repo-public.gpg
++curl -fL --retry 4 --retry-delay 2 --connect-timeout 30 https://swupdate.openvpn.net/repos/repo-public.gpg | gpg --yes --dearmor -o /etc/apt/keyrings/openvpn-repo-public.gpg
+ echo "deb [signed-by=/etc/apt/keyrings/openvpn-repo-public.gpg] https://build.openvpn.net/debian/openvpn/release/2.7 $CODENAME main" > /etc/apt/sources.list.d/openvpn-aptrepo.list
+ 
+@@ -537,5 +444,4 @@
+ apt-get install -y $INSTALL git openvpn iptables easy-rsa gawk knot-resolver idn sipcalc python3-pip wireguard diffutils socat lua-cqueues ipset irqbalance unattended-upgrades jq iproute2 nftables
+ systemctl disable --now openvpn
+-apt-get autoremove --purge -y
+ apt-get clean
+ 
+@@ -545,16 +451,22 @@
+ 
+ # Клонируем репозиторий и устанавливаем dnslib
+-rm -rf /tmp/dnslib
+-git clone --depth 1 https://github.com/paulc/dnslib.git /tmp/dnslib
+-PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install --force-reinstall --user /tmp/dnslib
++rm -rf ${AZ_BASE_SOURCE:?}/dnslib
++git clone --depth 1 https://github.com/paulc/dnslib.git ${AZ_BASE_SOURCE:?}/dnslib
++PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install --force-reinstall --user ${AZ_BASE_SOURCE:?}/dnslib
+ 
+ # Клонируем репозиторий antizapret
+-rm -rf /tmp/antizapret
+-git clone --depth 1 https://github.com/GubernievS/AntiZapret-VPN.git /tmp/antizapret
++rm -rf ${AZ_BASE_SOURCE:?}/stage
++mkdir -p ${AZ_BASE_SOURCE:?}/stage
++cp -a "$AZ_BASE_SOURCE/setup" ${AZ_BASE_SOURCE:?}/stage/
++unit=${AZ_BASE_SOURCE:?}/stage/setup/etc/systemd/system/openvpn-server@.service.d/override.conf
++# systemd resolves a bare executable through its standard binary directories.
++# This supports the packaged and optional locally compiled OpenVPN.
++grep -Fxq 'ExecStart=/usr/local/sbin/openvpn --config %i.conf' "$unit" || exit 1
++sed -i 's|^ExecStart=/usr/local/sbin/openvpn |ExecStart=openvpn |' "$unit"
+ 
+ # Сохраняем пользовательские настройки и обработчики custom*.sh
+-cp /root/antizapret/config/*.txt /tmp/antizapret/setup/root/antizapret/config/ || true
+-cp /root/antizapret/custom*.sh /tmp/antizapret/setup/root/antizapret/ || true
+-cp /etc/knot-resolver/custom*.lua /etc/knot-resolver/renumber*.lua /tmp/antizapret/setup/etc/knot-resolver/ || true
++cp /root/antizapret/config/*.txt ${AZ_BASE_SOURCE:?}/stage/setup/root/antizapret/config/ || true
++cp /root/antizapret/custom*.sh ${AZ_BASE_SOURCE:?}/stage/setup/root/antizapret/ || true
++cp /etc/knot-resolver/custom*.lua /etc/knot-resolver/renumber*.lua ${AZ_BASE_SOURCE:?}/stage/setup/etc/knot-resolver/ || true
+ 
+ # Восстанавливаем из бэкапа пользовательские настройки и обработчики custom*.sh, пользователей OpenVPN и WireGuard
+@@ -570,10 +482,10 @@
+ rm -f /root/backup*.tar.gz || true
+ 
+-mkdir -p /tmp/antizapret/setup/etc/openvpn/easyrsa3
+-cp -r /root/easyrsa3/* /tmp/antizapret/setup/etc/openvpn/easyrsa3/ || true
+-cp /root/wireguard/* /tmp/antizapret/setup/etc/wireguard/ || true
+-cp /root/config/* /tmp/antizapret/setup/root/antizapret/config/ || true
+-cp /root/knot-resolver/* /tmp/antizapret/setup/etc/knot-resolver/ || true
+-cp /root/custom/* /tmp/antizapret/setup/root/antizapret/ || true
++mkdir -p ${AZ_BASE_SOURCE:?}/stage/setup/etc/openvpn/easyrsa3
++cp -r /root/easyrsa3/* ${AZ_BASE_SOURCE:?}/stage/setup/etc/openvpn/easyrsa3/ || true
++cp /root/wireguard/* ${AZ_BASE_SOURCE:?}/stage/setup/etc/wireguard/ || true
++cp /root/config/* ${AZ_BASE_SOURCE:?}/stage/setup/root/antizapret/config/ || true
++cp /root/knot-resolver/* ${AZ_BASE_SOURCE:?}/stage/setup/etc/knot-resolver/ || true
++cp /root/custom/* ${AZ_BASE_SOURCE:?}/stage/setup/root/antizapret/ || true
+ 
+ rm -rf /root/easyrsa3
+@@ -651,5 +563,5 @@
+ VPN_OUT_IP=$VPN_OUT_IP
+ CLIENT_IP=
+-FAKE_IP=" > /tmp/antizapret/setup/root/antizapret/setup
++FAKE_IP=" > ${AZ_BASE_SOURCE:?}/stage/setup/root/antizapret/setup
+ 
+ # Создаем папки для кэша Knot Resolver
+@@ -659,8 +571,8 @@
+ 
+ # Выставляем разрешения
+-find /tmp/antizapret -type f -exec chmod 644 {} +
+-find /tmp/antizapret -type d -exec chmod 755 {} +
+-find /tmp/antizapret/setup/root/antizapret -type f -exec chmod +x {} +
+-find /tmp/antizapret/setup/etc/openvpn/server/scripts -type f -exec chmod +x {} +
++find ${AZ_BASE_SOURCE:?}/stage -type f -exec chmod 644 {} +
++find ${AZ_BASE_SOURCE:?}/stage -type d -exec chmod 755 {} +
++find ${AZ_BASE_SOURCE:?}/stage/setup/root/antizapret -type f -exec chmod +x {} +
++find ${AZ_BASE_SOURCE:?}/stage/setup/etc/openvpn/server/scripts -type f -exec chmod +x {} +
+ chown -R knot-resolver:knot-resolver /var/cache/knot-resolver
+ chown -R knot-resolver:knot-resolver /var/cache/knot-resolver2
+@@ -669,7 +581,7 @@
+ # Копируем нужное, удаляем не нужное
+ rm -rf /root/antizapret
+-cp -r /tmp/antizapret/setup/* /
+-rm -rf /tmp/dnslib
+-rm -rf /tmp/antizapret
++cp -r ${AZ_BASE_SOURCE:?}/stage/setup/* /
++rm -rf ${AZ_BASE_SOURCE:?}/dnslib
++rm -rf ${AZ_BASE_SOURCE:?}/stage
+ 
+ # Настраиваем DNS в AntiZapret VPN
+@@ -779,6 +691,4 @@
+ fi
+ 
+-# Перезагружаем
+ echo
+ echo -e '\e[1;32mAntiZapret VPN + full VPN installed successfully!\e[0m'
+-reboot
+\ No newline at end of file

@@ -49,6 +49,7 @@ Requires=az-vless.service
 After=az-vless.service
 [Service]
 DynamicUser=yes
+LimitNOFILE=65536
 ExecStart=/usr/lib/systemd/systemd-socket-proxyd {addr(c, 'transit')}:14443
 NoNewPrivileges=yes
 CapabilityBoundingSet=

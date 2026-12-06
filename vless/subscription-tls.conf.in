@@ -1,0 +1,30 @@
+limit_req_zone $binary_remote_addr zone=az_sub:1m rate=30r/m;
+server {
+    listen HTTPS_PORT ssl default_server;
+    server_name HOST_NAME;
+    ssl_certificate /etc/letsencrypt/live/HOST_NAME/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/HOST_NAME/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+    access_log off;
+    error_log /dev/null crit;
+    server_tokens off;
+    if ($host != HOST_NAME) { return 404; }
+    if ($args != "") { return 404; }
+    location ~ "^/az/((?:(?:happ|v2rayng|v2rayng-tun)-)?[0-9a-f]{64})$" {
+        limit_except GET { deny all; }
+        limit_req zone=az_sub burst=10 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:18089/$1;
+        proxy_pass_request_headers off;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Connection close;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 10s;
+        add_header X-Content-Type-Options nosniff always;
+    }
+    location / { return 404; }
+}

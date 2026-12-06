@@ -1,5 +1,6 @@
 """Destructive fixtures only inside a disposable, offline Docker network namespace."""
 import argparse
+import ipaddress
 import json
 import os
 import socket
@@ -14,6 +15,9 @@ import manage as m
 import network as n
 import profiles as p
 import units
+import android_profile
+import feed
+import probe
 
 if not Path("/.dockerenv").exists() or os.getenv("AZ_DISPOSABLE_LAB") != "1":
     sys.exit("Only run in the disposable offline test container")
@@ -44,7 +48,7 @@ def fetch(host, ok=True):
     return r.stdout.strip()
 
 
-def udp_echo(host):
+def udp_echo(host, port=9443):
     with socket.create_connection(("127.0.0.1", 10808), timeout=6) as control:
         control.sendall(bytes([5, 1, 0]))
         assert control.recv(2) == bytes([5, 0])
@@ -53,9 +57,134 @@ def udp_echo(host):
         assert reply[:2] == bytes([5, 0])
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(6)
-            data = bytes([0, 0, 0, 1]) + socket.inet_aton(host) + (9443).to_bytes(2, "big") + b"test"
+            data = bytes([0, 0, 0, 1]) + socket.inet_aton(host) + port.to_bytes(2, "big") + b"test"
             sock.sendto(data, ("127.0.0.1", int.from_bytes(reply[-2:], "big")))
             return sock.recv(4096)[10:].decode()
+
+
+def app_dns(name, tcp=False, qtype=1, port=10808):
+    """Emulate Android sending raw DNS to its configured public resolver via SOCKS."""
+    query = (bytes.fromhex("123401000001000000000000") +
+             b"".join(bytes([len(x)]) + x.encode() for x in name.split(".")) +
+             b"\0" + qtype.to_bytes(2, "big") + b"\0\1")
+    with socket.create_connection(("127.0.0.1", port), timeout=8) as control:
+        control.sendall(b"\5\1\0")
+        assert probe.exact(control, 2) == b"\5\0"
+        dest = b"\1" + socket.inet_aton("1.1.1.1") + b"\0\x35"
+        control.sendall(b"\5\1\0" + dest if tcp else b"\5\3\0\1" + bytes(6))
+        reply = probe.exact(control, 10)
+        assert reply[:2] == b"\5\0"
+        if tcp:
+            control.sendall(len(query).to_bytes(2, "big") + query)
+            data = probe.exact(control, int.from_bytes(probe.exact(control, 2), "big"))
+        else:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(8)
+                sock.sendto(bytes(3) + dest + query, ("127.0.0.1", int.from_bytes(reply[-2:], "big")))
+                data = sock.recv(4096)[10:]
+    assert data[:2] == query[:2] and data[2] & 128 and not data[3] & 15, data
+    return list(probe.addresses(data))
+
+
+def tun_checks(pool, source):
+    # Only the emulated phone resolver and its virtual pool enter the TUN.
+    # Client sockets to the test Reality endpoint and direct WAN stay outside.
+    local = "10.10.14.1"
+    n.run("ip", "addr", "add", local + "/30", "dev", "xray0")
+    n.run("ip", "link", "set", "xray0", "up")
+    for dst in ("1.1.1.1/32", str(pool)):
+        n.run("ip", "route", "add", dst, "dev", "xray0")
+    for name, expected in (("blocked.test", source), ("direct.test", "93.184.216.1")):
+        for tcp in (False, True):
+            addr, = probe.addresses(probe.lookup(local, "1.1.1.1", name, tcp))
+            assert addr in pool
+        # Plain client, no SOCKS, no hostname passed to Xray.
+        assert n.run("curl", "--noproxy", "*", "-fsS", "--max-time", "15",
+                     f"http://{addr}:8080/").strip() == expected
+    print("Native Linux TUN: DNS UDP/TCP and both destinations OK", flush=True)
+
+
+def happ_experiment_checks(c, u, nets):
+    az = android_profile.android(p.client(c, u, "az", nets), "happ")
+    vpn = android_profile.happ_vpn(p.client(c, u, "vpn", []))
+    tcp, mobile = feed.experiments(az, vpn)
+    if not os.getenv("AZ_TEST_QUIC"):
+        start(*wan, "python3", "-u", "-c", """
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('0.0.0.0', 443))
+while True:
+    data, peer = s.recvfrom(2048)
+    s.sendto(peer[0].encode(), peer)
+""")
+    for cfg in (az, tcp, mobile):
+        (tmp / "experiment.json").write_text(json.dumps(cfg))
+        cli = start(os.getenv("HAPP_XRAY", "xray"), "run", "-c", "experiment.json")
+        try:
+            time.sleep(.5)
+            assert cli.poll() is None
+            if cfg is mobile:
+                assert fetch(real) == p.addr(c, "vpn")
+            else:
+                host = str(app_dns("blocked.test")[0])
+                assert fetch(host) == p.addr(c, "az")
+                assert udp_echo(host) == p.addr(c, "az")
+                if not os.getenv("AZ_TEST_QUIC"):
+                    try:
+                        result = udp_echo(host, 443)
+                    except TimeoutError:
+                        assert cfg is tcp
+                    else:
+                        assert cfg is az and result == p.addr(c, "az")
+            print(cfg["remarks"], "Happ experiment check OK", flush=True)
+        finally:
+            cli.terminate()
+            cli.wait()
+
+
+def android_checks(c, u, nets):
+    classic = p.client(c, u, "az", nets)
+    for target in android_profile.TARGETS:
+        cfg = android_profile.android(classic, target)
+        m.check(m.XR, cfg)
+        tun = target == "v2rayng-tun" and os.getenv("AZ_TEST_TUN")
+        if target == "v2rayng-tun" and not tun:
+            print("Native TUN skipped (set AZ_TEST_TUN=1 with /dev/net/tun)", flush=True)
+            cfg["inbounds"].pop()
+        (tmp / "mobile.json").write_text(json.dumps(cfg))
+        binary = os.getenv("HAPP_XRAY", "xray") if target == "happ" else "xray"
+        cli = start(binary, "run", "-c", "mobile.json")
+        try:
+            time.sleep(.45)
+            pool = ipaddress.ip_network(cfg["fakedns"][0]["ipPool"])
+            if tun:
+                tun_checks(pool, p.addr(c, "az"))
+            blocked, = app_dns("blocked.test")
+            direct, = app_dns("direct.test", tcp=True)
+            assert blocked in pool and direct in pool and blocked != direct
+            assert app_dns("blocked.test", tcp=True) == [blocked]
+            assert not app_dns("blocked.test", qtype=28)
+            assert not app_dns("blocked.test", qtype=65)
+            # Only an IP reaches the client. UDP echo contains no hostname.
+            assert fetch(str(blocked)) == p.addr(c, "az")
+            assert fetch(str(direct)) == "93.184.216.1"
+            assert udp_echo(str(blocked)) == p.addr(c, "az")
+            assert udp_echo(str(direct)) == "93.184.216.1"
+            if target == "happ":
+                for domain, source in (("blocked.test", p.addr(c, "az")), ("direct.test", "93.184.216.1")):
+                    assert n.run("curl", "-fsS", "--max-time", "15", "--noproxy", "",
+                                 "--proxy", "http://127.0.0.1:10809", f"http://{domain}:8080/").strip() == source
+                print("Happ local HTTP proxy: AZ and direct OK", flush=True)
+            assert fetch(real) == p.addr(c, "az")
+            fetch(str(pool[-2]), False)
+            if os.getenv("AZ_TEST_QUIC"):
+                from vless_quic import exchange
+                exchange(str(blocked))
+                print(target, "QUIC UDP/443 via local FakeDNS OK", flush=True)
+            print(target, "FakeDNS UDP/TCP, AZ, direct, IP and stale mapping checks OK", flush=True)
+        finally:
+            cli.terminate()
+            cli.wait(timeout=5)
 
 
 def awg_session(binary, v2):
@@ -263,6 +392,8 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         cli.terminate()
         cli.wait()
         print(mode, "Reality, routing and isolation OK", flush=True)
+    android_checks(c, u, nets)
+    happ_experiment_checks(c, u, nets)
     counts = m.counters()
     for mode in p.MODES:
         assert any("alice@" + mode in k and v > 0 for k, v in counts.items()), counts
@@ -274,7 +405,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     assert not any(n.present())
     print("Stats, cleanup and existing interface OK")
     from vless_lifecycle import exercise
-    exercise(tmp, n.IPS, sessions)
+    exercise(tmp, n.IPS, sessions, app_dns)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.sendto(b"still-bound", ("127.0.0.1", 443))
         udp443.settimeout(1)

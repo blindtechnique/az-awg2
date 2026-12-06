@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import time
 
+import android_profile
 import network as net
 import upstream
 import profiles as p
@@ -29,7 +31,8 @@ CTL = Path(units.CTL)
 UNIT = Path("/etc/systemd/system")
 XR = CURRENT / "xray"
 SRC = Path(__file__).resolve().parent
-FILES = ("manage.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py", "upstream.py")
+FILES = ("manage.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py", "upstream.py",
+         "android_profile.py")
 CORE = "az-vless.service"
 NETWORK = "az-vless-net.service"
 ENTRY = "az-vless-entry.socket"
@@ -118,6 +121,47 @@ def check(binary, cfg):
         net.run(binary, "run", "-test", "-c", path)
 
 
+def mobile_path(c, user, target):
+    # A classic URL already contains user["token"]. Never derive the more
+    # privileged two-profile link from that public-to-the-holder value alone.
+    message = "\0".join(("az-mobile-v1", target, user["token"], user["az"], user["vpn"]))
+    key = hmac.digest(c["private"].encode(), message.encode(), "sha256").hex()
+    return "/" + target + "-" + key
+
+
+def subscriptions(c, name):
+    user = c["users"][name]
+    p.require(p.active(user), "Срок истёк")
+    if not c["base"]:
+        return {}
+    published = json.loads(FEED.read_bytes())
+    links = {}
+    for target in android_profile.TARGETS:
+        path = mobile_path(c, user, target)
+        if path in published:
+            links[target] = c["base"] + path
+    return links
+
+
+def mobile_feed(c, classic, feed):
+    # Store a fixed number of templates. Never put server keys in feed.json.
+    try:
+        templates = {t: android_profile.android(classic, t) for t in android_profile.TARGETS}
+    except android_profile.PoolConflict:
+        # An incompatible route list must not stop existing AZ/VPN service.
+        return
+    templates["vpn"] = android_profile.happ_vpn(p.client(c, {"vpn": ""}, "vpn", []))
+    feed["mobile"] = templates
+    for user in c["users"].values():
+        if "/" + user["token"] not in feed:
+            continue
+        for target in android_profile.TARGETS:
+            item = dict(target=target, expires=user["expires"], uid=user["az"])
+            if target == "happ":
+                item["vpn"] = user["vpn"]
+            feed[mobile_path(c, user, target)] = item
+
+
 def build(c, nets, binary, verify=True):
     p.validate(c)
     server = p.server(c)
@@ -135,6 +179,7 @@ def build(c, nets, binary, verify=True):
         if feed:
             # Store one route list regardless of the number of subscribers.
             feed["template"] = p.client(c, {"az": ""}, "az", nets)
+            mobile_feed(c, feed["template"], feed)
     return {SERVER: encode(server), FEED: encode(feed), STATE: encode(c),
             ETC / "resolv.conf": b"nameserver 1.1.1.1\nnameserver 9.9.9.9\n"}
 
@@ -424,11 +469,14 @@ def parser():
         if cmd == "install":
             a.add_argument("--restore", type=Path)
             a.add_argument("--plan", action="store_true")
-    for cmd in ("add", "delete", "export", "rotate"):
+    for cmd in ("add", "delete", "export", "subscriptions", "rotate"):
         a = sub.add_parser(cmd)
         a.add_argument("name")
         if cmd == "add":
             a.add_argument("--days", type=int, default=0)
+        if cmd == "export":
+            a.add_argument("--android", choices=android_profile.TARGETS,
+                           help="Только экспериментальный JSON AntiZapret с локальным FakeDNS")
     for cmd in ("backup", "restore"):
         a = sub.add_parser(cmd)
         a.add_argument("file", type=Path)
@@ -535,8 +583,14 @@ def main(a):
         print(json.dumps({n: u["expires"] for n, u in c["users"].items() if p.active(u)}))
     elif cmd == "stats":
         print(json.dumps(counters()))
+    elif cmd == "subscriptions":
+        print(json.dumps(subscriptions(c, a.name)))
     elif cmd == "export":
-        print(json.dumps(export(c, a.name)))
+        data = export(c, a.name)
+        if a.android:
+            data = android_profile.android(data["az"], a.android)
+            check(XR, data)
+        print(json.dumps(data))
     else:
         if cmd == "settings":
             if all(getattr(a, k) is None for k in ("host", "port", "sni", "base")):

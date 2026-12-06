@@ -9,9 +9,9 @@
 # закрепляется навсегда — или задаётся вручную).
 #
 # Использование:
-#   1) если AntiZapret ещё НЕ установлен — сначала поставь базу (она перезагрузит сервер):
+#   1) если AntiZapret ещё НЕ установлен — сначала поставь базу (после неё перезагрузи сервер):
 #        AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --install-base
-#      …сервер перезагрузится…
+#      …проверь SSH и перезагрузи сервер…
 #   2) затем поставь слой AmneziaWG:
 #        AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh)
 #
@@ -64,6 +64,10 @@ set -euo pipefail
 
 # Dispatch before any AWG setup, downloads, migration or service management.
 case "${1:-}" in
+    --vless-https)
+        shift
+        exec bash "$(dirname "${BASH_SOURCE[0]}")/vless/https.sh" "$@"
+        ;;
     --vless|--vless-update|--vless-settings|--vless-remove)
         action=${1#--vless}
         action=${action#-}
@@ -220,13 +224,21 @@ preflight_base() {
         log "    reboot   — затем снова: bash install.sh --install-base"
         exit 0
     fi
-    # чистим битые сторонние репозитории от прошлых прерванных попыток
-    local changed=0
-    for f in /etc/apt/sources.list.d/*openvpn* /etc/apt/sources.list.d/*knot* \
-             /etc/apt/sources.list.d/*amnezia*; do
-        [ -e "$f" ] && { rm -f "$f"; changed=1; }
-    done
-    [ "$changed" = 1 ] && log "Убраны битые списки репозиториев от прошлых попыток"
+    if [[ -e /etc/amnezia/amneziawg/services.env || -e /etc/antizapret-vless/state.json ||
+          -e /root/antizapret ]] || compgen -G '/etc/wireguard/*.conf' >/dev/null ||
+          compgen -G '/etc/openvpn/server/*.conf' >/dev/null; then
+        log "Найдена существующая установка VPN. --install-base предназначен для чистой машины."
+        return 1
+    fi
+}
+
+check_base_script() {
+    bash -n "$1" || return 1
+    # The pinned upstream ends in a reboot command without a final newline.
+    # Refuse to run if a regenerated patch accidentally retains it.
+    local rc=0
+    grep -Eq '^[[:space:]]*((/usr)?/s?bin/)?(reboot|shutdown|poweroff|systemctl[[:space:]]+(reboot|poweroff))([[:space:];&]|$)' "$1" || rc=$?
+    [[ $rc == 1 ]] || { log "Не удалось исключить автоматическую перезагрузку в setup.sh"; return 1; }
 }
 
 install_base() {
@@ -236,23 +248,29 @@ install_base() {
     fi
     log "Установка базового AntiZapret (GubernievS)…"
     preflight_base
-    apt-get update -y >/dev/null 2>&1 || true
-    apt-get install -y git >/dev/null 2>&1 || apt-get install -y git
-    local tmp; tmp="$(mktemp -d)"
-    git clone --depth 1 "$UPSTREAM_REPO" "$tmp/AntiZapret-VPN"
-    [ -n "${ANTIZAPRET_REF:-}" ] && { git -C "$tmp/AntiZapret-VPN" fetch --depth 1 origin "$ANTIZAPRET_REF" 2>/dev/null && git -C "$tmp/AntiZapret-VPN" checkout FETCH_HEAD 2>/dev/null || true; }
-    # ОБХОД сломанного upstream: истёкший GPG-ключ OpenVPN/knot (issue #803/#808) →
-    # apt-get update падает с NO_PUBKEY. trusted=yes снимает требование подписи для
-    # этих двух репозиториев (транспорт остаётся HTTPS). Плюс ретраи на скачивание ключей.
-    sed -i 's#\[signed-by=#[trusted=yes signed-by=#g' "$tmp/AntiZapret-VPN/setup.sh" 2>/dev/null || true
-    sed -i 's#curl -fL --connect-timeout 30#curl -fL --connect-timeout 30 --retry 6 --retry-delay 3 --retry-all-errors#g' "$tmp/AntiZapret-VPN/setup.sh" 2>/dev/null || true
-    log "Применён обход GPG-ключа OpenVPN/knot (известная проблема upstream)"
-    echo
-    log "Запускается базовый setup.sh. Отвечай на его вопросы (WireGuard включи — он"
-    log "останется работать параллельно с AmneziaWG; OpenVPN оставь). В конце сервер"
-    log "ПЕРЕЗАГРУЗИТСЯ. После перезагрузки поставь слой AmneziaWG:  bash install.sh"
-    echo
-    bash "$tmp/AntiZapret-VPN/setup.sh"
+    apt-get update
+    apt-get install -y git
+    local tmp ref ssh_unit=""
+    ref="${ANTIZAPRET_REF:-caee9eb71f15b3ad6beba5a7a82769faa658e33f}"
+    tmp="$(mktemp -d /root/az-base.XXXXXXXX)"
+    git init -q "$tmp"
+    git -C "$tmp" fetch --depth 1 "$UPSTREAM_REPO" "$ref"
+    git -C "$tmp" checkout -q --detach FETCH_HEAD
+    git -C "$tmp" apply --check "$REPO_DIR/patches/base-install.patch"
+    git -C "$tmp" apply "$REPO_DIR/patches/base-install.patch"
+    check_base_script "$tmp/setup.sh" || return 1
+    log "База $(git -C "$tmp" rev-parse HEAD), рабочий каталог $tmp. Включи WireGuard."
+    log "Перед перезагрузкой проверь SSH из второй сессии. Сохрани доступ к консоли хостера."
+    if systemctl is-active --quiet ssh.socket; then ssh_unit=ssh.socket
+    elif systemctl is-active --quiet ssh.service; then ssh_unit=ssh.service
+    fi
+    local result=0
+    AZ_BASE_SOURCE="$tmp" bash "$tmp/setup.sh" || result=$?
+    if [[ -n "$ssh_unit" ]] && ! systemctl is-active --quiet ssh.socket ssh.service; then
+        systemctl start "$ssh_unit" || { log "Проверь SSH в консоли хостера"; return 1; }
+    fi
+    (( result == 0 )) || return "$result"
+    log "Проверь SSH, затем перезагрузи VPS вручную. После загрузки проверь OpenVPN и запусти установку AWG."
 }
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -587,6 +605,10 @@ setup_stats() {
 
 _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть установки/обновления бота
     local token="$1" admins="$2"
+    if [[ ! "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ || ! "$admins" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+        err "Проверь формат токена и списка администраторов"
+        return 2
+    fi
     log "Установка бота…"
     mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/awg_bot.py" "$DEST/bot/"
     [ -d "$DEST/venv" ] || python3 -m venv "$DEST/venv"
@@ -594,17 +616,21 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
     # Переменные бота (включая токен) кладём в файл с правами 600, а не в юнит:
     # /etc/systemd/system читается всеми, и токен оттуда утекает любому
     # локальному пользователю.
-    umask 077
+    # Keep the token out of subprocess arguments and replace the file atomically.
+    local envfile line
+    envfile="$(mktemp "$DEST/.bot.env.XXXXXXXX")"
     {
-        echo "# Создано install.sh $(date -u +%FT%TZ). Права 600: здесь токен."
-        sed -e "s#PASTE_TOKEN_HERE#${token}#" \
-            -e "s#^AWG_BOT_ADMINS=.*#AWG_BOT_ADMINS=${admins}#" \
-            "$REPO_DIR/bot/bot.env.template" | grep -v '^#'
-        # кнопка «Обновить слой» в боте должна тянуть ТУ ЖЕ ветку, откуда ставили,
-        # иначе установка с beta молча откатится на main
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            case "$line" in
+                AWG_BOT_TOKEN=*) printf 'AWG_BOT_TOKEN=%s\n' "$token" ;;
+                AWG_BOT_ADMINS=*) printf 'AWG_BOT_ADMINS=%s\n' "$admins" ;;
+                \#*) continue ;;
+                *) printf '%s\n' "$line" ;;
+            esac
+        done < "$REPO_DIR/bot/bot.env.template"
         echo "AWG_INSTALL_SH_URL=https://raw.githubusercontent.com/blindtechnique/az-awg2/${REPO_BRANCH}/install.sh"
-    } > "$DEST/bot.env"
-    chmod 600 "$DEST/bot.env"
+    } > "$envfile"
+    mv -f "$envfile" "$DEST/bot.env"
     cp "$REPO_DIR/bot/awg-bot.service" /etc/systemd/system/awg-bot.service
 
     # если юнит остался от прежней версии — вычищаем из него токен
@@ -612,7 +638,7 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
         sed -i '/^Environment=AWG_BOT_TOKEN=/d' /etc/systemd/system/awg-bot.service
         log "токен убран из юнита — теперь он только в $DEST/bot.env (600)"
     fi
-    systemctl daemon-reload; systemctl enable --now awg-bot
+    systemctl daemon-reload; systemctl enable awg-bot; systemctl restart awg-bot
     # запомним факт установки бота в state (для --update)
     if [ -f "$STATE" ]; then
         sed -i "s#^AWG_BOT_INSTALL=.*#AWG_BOT_INSTALL='1'#" "$STATE" 2>/dev/null \
@@ -711,7 +737,7 @@ install_bot_only() {
     # админов — самая частая операция, и требовать ради неё лезть в @BotFather
     # за токеном незачем.
     if [ -z "$token" ] && [ -z "$prev_token" ]; then
-        read -rp "  Токен бота (@BotFather): " token
+        IFS= read -rsp "  Токен бота (@BotFather): " token; echo >&2
     fi
     [ -z "$token" ] && token="$prev_token"
     if [ -z "$admins" ]; then
@@ -1025,7 +1051,7 @@ plan_entry() {
     fi
     if ! base_installed; then
         log "AntiZapret не обнаружен — слой ставить не на что."
-        log "План: сначала база (--install-base, сервер перезагрузится),"
+        log "План: сначала база (--install-base, затем ручная перезагрузка),"
         log "затем запусти этот же скрипт с выбранными параметрами слоя."
         return 0
     fi
@@ -1100,10 +1126,7 @@ main() {
         log "AntiZapret не обнаружен (нет /root/antizapret/client.sh и up.sh)."
         log "Это слой AmneziaWG — он ставится ПАРАЛЛЕЛЬНО AntiZapret."
         log ""
-        log "Поставь базу через этот же скрипт (важно: официальный установщик"
-        log "GubernievS сейчас падает из-за просроченного GPG-ключа OpenVPN —"
-        log "наш --install-base этот баг обходит):"
-        log "    bash install.sh --install-base      # поставит базу и перезагрузит сервер"
+        log "На чистой машине запусти bash install.sh --install-base и проверь SSH."
         log "затем, после перезагрузки:"
         log "    bash install.sh                     # поставит слой AmneziaWG"
         exit 1

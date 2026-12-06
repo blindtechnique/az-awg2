@@ -68,6 +68,7 @@ pyc="$("$PY" -m compileall -q bot overlay tests vless 2>&1)"
 if [ -z "$pyc" ]; then ok "py_compile по всем .py"; else bad "py_compile по всем .py"; printf '%s\n' "$pyc" | sed 's/^/      /'; fi
 
 head_ "Установщик"
+run "alpha installer" bash tests/test_alpha_install.sh
 run "VLESS: профили, изоляция, подписки и откат" "$PY" tests/test_vless.py
 run "askyn: ответ на вопрос про бота не теряется" \
     bash tests/test_install_askyn.sh install.sh

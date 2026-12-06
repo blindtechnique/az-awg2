@@ -1,0 +1,12 @@
+server {
+    listen 80 default_server;
+    server_name HOST_NAME;
+    access_log off;
+    error_log /dev/null crit;
+    server_tokens off;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/az-acme;
+        try_files $uri =404;
+    }
+    location / { return 404; }
+}

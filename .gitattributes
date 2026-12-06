@@ -22,6 +22,9 @@
 *.txt       text eol=lf
 LICENSE     text eol=lf
 
+# Unified diff context has a mandatory space before empty lines and tabs.
+patches/base-install.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
+
 *.png binary
 *.jpg binary
 *.gif binary

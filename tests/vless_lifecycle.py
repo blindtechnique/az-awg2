@@ -58,7 +58,7 @@ esac
 """
 
 
-def exercise(tmp, ips, sessions):
+def exercise(tmp, ips, sessions, app_dns):
     import network as n
     if not Path("/.dockerenv").exists() or os.getenv("AZ_DISPOSABLE_LAB") != "1":
         raise RuntimeError("Only in vless_lab")
@@ -113,6 +113,10 @@ def exercise(tmp, ips, sessions):
                         time.sleep(.05)
                 else:
                     raise AssertionError("Local SOCKS listener never started")
+                if "fakedns" in cfg:
+                    address, = app_dns(target, port=10811)
+                    assert address in ipaddress.ip_network(cfg["fakedns"][0]["ipPool"])
+                    target = str(address)
                 response = subprocess.run(["curl", "-fsS", "--max-time", "15" if allowed else "3",
                                            "--noproxy", "", "--socks5-hostname", "127.0.0.1:10811",
                                            f"http://{target}:8080/"], capture_output=True)
@@ -152,22 +156,48 @@ def exercise(tmp, ips, sessions):
     run(ctl, "sync")
     assert reserve.read_bytes() == wanted
     first = json.loads(run(ctl, "export", "alice"))
+    before_export = invocation.read_text()
+    for target in ("v2rayng", "happ", "v2rayng-tun"):
+        mobile = json.loads(run(ctl, "export", "alice", "--android", target))
+        assert mobile["outbounds"][0] == first["az"]["outbounds"][0]
+    assert invocation.read_text() == before_export
+    assert first == json.loads(run(ctl, "export", "alice"))
     token = first["subscription"].rsplit("/", 1)[1]
-    def get():
+    def get(key=token, method="GET"):
         a, b = socket.socketpair()
         with a, b:
-            b.sendall(("GET /" + token + " HTTP/1.0\r\n\r\n").encode())
+            b.sendall((method + " /" + key + " HTTP/1.0\r\n\r\n").encode())
             subprocess.run(["python3", "-I", "/opt/antizapret-vless/current/feed.py"],
                            stdin=a, stdout=a, check=True, timeout=5)
             return b.recv(65536)
     assert json.loads(get().split(b"\r\n\r\n", 1)[1]) == first["az"]
+    links = json.loads(run(ctl, "subscriptions", "alice"))
+    keys = {k: v.rsplit("/", 1)[1] for k, v in links.items()}
+    assert set(keys) == {"happ", "v2rayng", "v2rayng-tun"}
+    head, body = get(keys["happ"]).split(b"\r\n\r\n", 1)
+    assert b"200 OK" in head and b"no-store" in head and b"expire=" in head
+    assert b"dns-from-json-enable: true" in head
+    assert get(keys["happ"], "HEAD").endswith(b"\r\n\r\n")
+    assert b"404" in get("happ-" + token)
+    az, vpn = json.loads(body)
+    assert az["outbounds"][0] == first["az"]["outbounds"][0]
+    assert vpn["outbounds"][0] == first["vpn"]["outbounds"][0]
+    for target in ("v2rayng", "v2rayng-tun"):
+        assert json.loads(get(keys[target]).split(b"\r\n\r\n", 1)[1]) == json.loads(
+            run(ctl, "export", "alice", "--android", target))
+    login(az, True)
+    login(vpn, True)
     backup = tmp / "backup.json"
     run(ctl, "backup", backup)
     assert backup.stat().st_mode & 0o777 == 0o600
     run(ctl, "rotate", "alice")
     assert b"404" in get()
+    assert all(b"404" in get(key) for key in keys.values())
+    current = json.loads(run(ctl, "subscriptions", "alice"))["happ"].rsplit("/", 1)[1]
+    assert b"200 OK" in get(current)
     assert first["subscription"] != json.loads(run(ctl, "export", "alice"))["subscription"]
     run(ctl, "delete", "alice")
+    assert b"404" in get(current)
     assert json.loads(run(ctl, "list")) == {}
     run(ctl, "restore", backup, "--plan")
     assert json.loads(run(ctl, "list")) == {}

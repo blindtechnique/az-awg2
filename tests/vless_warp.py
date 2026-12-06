@@ -76,6 +76,8 @@ socketserver.ThreadingTCPServer(('93.184.216.34',8080),Echo).serve_forever()
         assert int(p["mark"], 0) == 2 and p["route_and_nat"], p
         fails(ctl, "doctor", "--require-warp-route", "vpn")
         login(profiles["az"], True, "warp.test", "172.16.0.2")
+        mobile = json.loads(run(ctl, "export", "alice", "--android", "happ"))
+        login(mobile, True, "warp.test", "172.16.0.2")
         login(profiles["az"], True)
         login(profiles["vpn"], True)
         for exchange in sessions:

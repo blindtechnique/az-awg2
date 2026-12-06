@@ -5,7 +5,6 @@
 #
 # Если код изменится, строка перестанет к чему-либо относиться, и аудит
 # сообщит об этом отдельно — чтобы список не гнил.
-install.sh :: pipe-fallible :: "$REPO_DIR/bot/bot.env.template" | grep -v '^#' :: grep -v по нашему же шаблону: в нём есть строки без решётки, иначе бот всё равно не поднялся бы
 overlay/bin/awg-doctor.sh :: pipe-predicate :: if ss -lunH 2>/dev/null | awk '{print $(NF-1)}' | grep -qE ":$p\$"; then ok "порт $p слушается" :: producer это ss по одному протоколу: десятки строк, в буфер трубы влезает целиком, SIGPIPE не наступает
 overlay/bin/awg-reintegrate.sh :: pipe-fallible :: iptables -w -t nat -S PREROUTING 2>/dev/null | grep -E 'dport (52443|52080) .*REDIRECT' \ :: файл идёт без set -e: восстановление после обновления ванили не должно падать из-за отсутствующего правила
 overlay/bin/awg-reintegrate.sh :: pipe-predicate :: if ! ip -d link show "$i" 2>/dev/null | grep -q amneziawg; then :: producer это ip link по одному интерфейсу: несколько строк, до переполнения буфера трубы далеко

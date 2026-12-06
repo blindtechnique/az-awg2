@@ -3,11 +3,13 @@ import asyncio
 import base64
 import copy
 import contextlib
+import http.client
 import io
 import ipaddress
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import shutil
 import subprocess
@@ -16,6 +18,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, AsyncMock
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "vless"), str(ROOT / "bot")]
@@ -23,6 +26,7 @@ import aiogram_stub
 aiogram_stub.install()
 os.environ.update(AWG_BOT_TOKEN="123456:AAstub", AWG_BOT_ADMINS="42", AWG_SERVICES_ENV="/nonexistent")
 import awg_bot as bot
+import android_profile as android
 import feed
 import manage as m
 import network as n
@@ -151,6 +155,84 @@ class Profiles(unittest.TestCase):
         self.assertEqual([o["sendThrough"] for o in p.server(c)["outbounds"][-2:]],
                          ["172.29.240.2", "172.28.240.2"])
 
+    def test_android_is_opt_in(self):
+        c = dict(self.c, fake="10.30.0.0/15", az="10.29.240.0/24")
+        nets = [c["fake"], "93.184.216.34/32"]
+        classic = p.client(c, self.u, "az", nets)
+        original = copy.deepcopy(classic)
+        for target in android.TARGETS:
+            cfg = android.android(classic, target)
+            self.assertEqual(cfg["fakedns"][0]["ipPool"], "198.18.0.0/15")
+            self.assertEqual(cfg["dns"]["servers"][1]["address"], "10.29.240.1")
+            self.assertEqual(cfg["outbounds"][0], original["outbounds"][0])
+            self.assertNotIn(self.u["vpn"], str(cfg))
+            self.assertNotIn(c["private"], str(cfg))
+            expected = {"happ": ["socks", "http"], "v2rayng": ["socks"], "v2rayng-tun": ["socks", "tun"]}
+            self.assertEqual([i["protocol"] for i in cfg["inbounds"]], expected[target])
+            for inbound in cfg["inbounds"]:
+                self.assertIn("fakedns", inbound["sniffing"]["destOverride"])
+            self.assertEqual(cfg["routing"]["rules"][0], original["routing"]["rules"][0])
+            self.assertEqual(classic, original)
+        with self.assertRaises(ValueError):
+            android.android(p.client(c, self.u, "vpn", nets), "happ")
+        with self.assertRaises(ValueError):
+            android.android(cfg, "happ")
+        with self.assertRaises(ValueError):
+            android.local_pool(["198.18.0.0/15", "240.18.1.0/24"], c["host"])
+
+    def test_android_offline(self):
+        classic = p.client(self.c, self.u, "az", [self.c["fake"]])
+        with tempfile.TemporaryDirectory() as folder:
+            src, dst = (Path(folder) / n for n in ("classic.json", "phone.json"))
+            src.write_text(json.dumps(classic), encoding="utf-8-sig")
+            cmd = [sys.executable, android.__file__, src, "happ", dst]
+            subprocess.run(cmd, check=True)
+            self.assertEqual(json.loads(dst.read_bytes()), android.android(classic, "happ"))
+            self.assertEqual(dst.stat().st_mode & 0o077, 0)
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            vpn = Path(folder) / "vpn.json"
+            vpn.write_text(json.dumps(p.client(self.c, self.u, "vpn", [])))
+            pair = Path(folder) / "pair.json"
+            subprocess.run(cmd[:-1] + [pair, "--vpn", vpn], check=True)
+            az, full = json.loads(pair.read_bytes())
+            self.assertEqual(az, json.loads(dst.read_bytes()))
+            self.assertEqual(full["outbounds"], json.loads(vpn.read_bytes())["outbounds"])
+            self.assertNotIn("fakedns", full)
+            for cfg in (az, full):
+                self.assertEqual([(i["listen"], i["port"]) for i in cfg["inbounds"]],
+                                 [("127.0.0.1", 10808), ("127.0.0.1", 10809)])
+
+    def test_phone_preview(self):
+        az = android.android(p.client(self.c, self.u, "az", [self.c["fake"]]), "happ")
+        profiles = android.happ_pair(az, p.client(self.c, self.u, "vpn", []))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "happ.json"
+            path.write_text(json.dumps(profiles))
+            cmd = [sys.executable, "-I", feed.__file__, "--preview", path]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as proc:
+                try:
+                    self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                    proc.stdout.readline()
+                    url = urlsplit(proc.stdout.readline().strip())
+                    self.assertEqual((url.scheme, url.hostname), ("http", "127.0.0.1"))
+                    self.assertRegex(url.path, r"^/[0-9a-f]{64}$")
+                    for method, route, status in (("HEAD", url.path, 200), ("GET", url.path, 200),
+                                                  ("GET", "/happ.json", 404), ("GET", "/", 404)):
+                        with contextlib.closing(http.client.HTTPConnection(url.hostname, url.port, timeout=3)) as conn:
+                            conn.request(method, route)
+                            response = conn.getresponse()
+                            self.assertEqual(response.status, status)
+                            body = response.read()
+                            if status == 200:
+                                self.assertIn("no-store", response.getheader("Cache-Control"))
+                                self.assertEqual(response.getheader("dns-from-json-enable"), "true")
+                                if method == "HEAD":
+                                    self.assertEqual(body, b"")
+                                else:
+                                    self.assertEqual(json.loads(body), profiles)
+                finally:
+                    proc.terminate()
+
     def test_reject(self):
         for text in ("", "garbage", ", 198.18.0.0/15, 0.0.0.0/0"):
             with self.assertRaises(ValueError):
@@ -187,6 +269,77 @@ class Profiles(unittest.TestCase):
         self.assertIn(b"404", get("old", 0))
         self.assertIn(b"404", get("ok", 1))
 
+    def test_happ_experiments_are_per_subscription(self):
+        c = self.c
+        c["users"]["bob"] = p.new_user()
+        data = json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+        path = m.mobile_path(c, c["users"]["alice"], "happ")
+        before = {k: feed.render(data, v) for k, v in data.items() if k.startswith("/")}
+        links = json.dumps({"happ": "https://sub.example/az" + path})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(feed, "ETC", Path(tmp)), \
+                patch("subprocess.check_output", return_value=links):
+            folder = Path(tmp) / "happ-experiments"
+            for action in ("on", "on", "off", "off"):
+                feed.toggle("alice", action)
+                feed.select_experiments(data, folder)
+                for k, original in before.items():
+                    got = feed.render(data, data[k])
+                    if action == "off" or k != path:
+                        self.assertEqual(got, original)
+                        continue
+                    self.assertEqual(got[:2], original)
+                    tcp, mobile = got[2:]
+                    self.assertEqual(tcp.pop("remarks"), "AntiZapret TCP (test)")
+                    self.assertEqual(tcp["routing"]["rules"].pop(0),
+                                     p.rule("deny", network="udp", port=443))
+                    self.assertEqual(tcp, {k: v for k, v in original[0].items() if k != "remarks"})
+                    self.assertEqual(mobile.pop("remarks"), "VPN Mobile (test)")
+                    dialer = mobile["outbounds"].pop()
+                    self.assertEqual(dialer["settings"]["fragment"]["packets"], "tlshello")
+                    self.assertEqual(mobile["outbounds"][0]["streamSettings"].pop("sockopt"),
+                                     {"dialerProxy": dialer["tag"]})
+                    self.assertEqual(mobile, {k: v for k, v in original[1].items() if k != "remarks"})
+
+    def test_mobile_feed_permissions(self):
+        c = self.c
+        c["users"]["bob"] = p.new_user()
+        data = json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+        self.assertNotIn(c["private"], str(data))
+        original = copy.deepcopy(data)
+        for user in c["users"].values():
+            classic = feed.render(data, data["/" + user["token"]])
+            self.assertEqual(classic, p.client(c, user, "az", [c["fake"]]))
+            for target in android.TARGETS:
+                path = m.mobile_path(c, user, target)
+                self.assertNotIn(user["token"], path)
+                result = feed.render(data, data[path])
+                az = result[0] if target == "happ" else result
+                self.assertEqual(az, android.android(classic, target))
+                self.assertNotIn(user["vpn"], str(az))
+                if target == "happ":
+                    self.assertEqual(result, android.happ_pair(az, p.client(c, user, "vpn", [])))
+                for other in c["users"].values():
+                    if other != user:
+                        self.assertNotIn(other["az"], str(result))
+                        self.assertNotIn(other["vpn"], str(result))
+        self.assertEqual(data, original)
+        self.assertEqual(m.subscriptions(dict(c, base=""), "alice"), {})
+        conflict = json.loads(m.build(c, [c["fake"], "240.18.0.0/15"], None, verify=False)[m.FEED])
+        self.assertIn("template", conflict)
+        self.assertNotIn("mobile", conflict)
+
+    def test_happ_bot_private(self):
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), answer=AsyncMock())
+        cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
+        link = "https://sub.example/az/happ-secret"
+        with patch.object(bot, "vl_call", AsyncMock(side_effect=[{"alice": 0}, {"happ": link}])), \
+                patch.object(bot, "vl_link", AsyncMock()) as send:
+            asyncio.run(bot.vl_menu(cb, AsyncMock(), "happ:alice"))
+            self.assertEqual(send.await_args.args[-1], link)
+            msg.chat.type = "group"
+            asyncio.run(bot.vl_menu(cb, AsyncMock(), "happ:alice"))
+            send.assert_awaited_once()
+
     def test_bot_private_only(self):
         msg = SimpleNamespace(chat=SimpleNamespace(type="group", id=-1), answer=AsyncMock())
         with patch.object(bot, "vl_call", new_callable=AsyncMock) as call:
@@ -220,7 +373,7 @@ class Profiles(unittest.TestCase):
             with patch.object(m.time, "time", return_value=9999999999), self.assertRaises(FileNotFoundError):
                 confirm(nonce)
 
-    @unittest.skipUnless(shutil.which("qrencode") and shutil.which("zbarimg"), "QR tools unavailable")
+    @unittest.skipUnless(__import__("importlib.util").util.find_spec("segno") and shutil.which("zbarimg"), "QR tools unavailable")
     def test_bot_export_roundtrip(self):
         with patch.object(n, "discover", return_value=[self.c["fake"]]):
             data = m.export(self.c, "alice")
@@ -240,6 +393,20 @@ class Profiles(unittest.TestCase):
             asyncio.run(bot.vl_send(msg, "alice"))
         self.assertEqual(seen, {"az-alice.json": data["az"], "vpn-alice.json": data["vpn"],
                                 "link.png": data["link"], "subscription.png": data["subscription"]})
+
+    def test_copy_subscription_in_protected_chat(self):
+        msg = SimpleNamespace(answer=AsyncMock(), answer_photo=AsyncMock())
+        for size in (256, 257):
+            with patch.object(bot, "FSInputFile", Path):
+                asyncio.run(bot.vl_link(msg, "happ", "Happ", "a" * size))
+            kw = msg.answer.await_args_list[0].kwargs
+            self.assertTrue(kw["protect_content"])
+            if size == 256:
+                button = kw["reply_markup"].inline_keyboard[0][0]
+                self.assertEqual(button.copy_text, {"text": "a" * size})
+            else:
+                self.assertIsNone(kw["reply_markup"])
+            msg.answer.reset_mock()
 
     def test_bot_hidden_when_disabled(self):
         with patch.object(bot, "kb", side_effect=lambda rows: rows), patch.object(bot, "layers_available", return_value=(True, False)):

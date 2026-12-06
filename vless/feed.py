@@ -1,40 +1,161 @@
-"""One request per systemd socket activation. No path or token logging."""
-from http.server import BaseHTTPRequestHandler
+"""One request per systemd socket activation, or an explicit local phone preview."""
+import copy
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
-import pwd
 from pathlib import Path
+import secrets
 import socket
 import sys
 import time
 
 
-class Feed(BaseHTTPRequestHandler):
+ETC = Path("/etc/antizapret-vless")
+
+
+def experiments(az, vpn):
+    # Keep both originals intact, including their credentials and route order.
+    tcp = copy.deepcopy(az)
+    tcp["remarks"] = "AntiZapret TCP (test)"
+    tcp["routing"]["rules"].insert(0, dict(type="field", network="udp", port=443, outboundTag="deny"))
+    mobile = copy.deepcopy(vpn)
+    mobile["remarks"] = "VPN Mobile (test)"
+    stream = mobile["outbounds"][0]["streamSettings"]
+    stream.setdefault("sockopt", {})["dialerProxy"] = "mobile-tls"
+    mobile["outbounds"].append(dict(
+        tag="mobile-tls", protocol="freedom",
+        settings=dict(fragment=dict(packets="tlshello", length="400-600", interval="10-20"))))
+    return [tcp, mobile]
+
+
+def selector(path):
+    return hashlib.sha256(path.encode()).hexdigest()
+
+
+def select_experiments(data, folder):
+    # Empty markers contain no subscription URLs. Rotation changes the path.
+    enabled = {p.name for p in folder.glob("*") if p.is_file()}
+    for path, item in data.items():
+        if item.get("target") == "happ":
+            item["experiments"] = bool(enabled and selector(path) in enabled)
+
+
+def toggle(name, action):
+    import subprocess
+    from urllib.parse import urlsplit
+
+    links = json.loads(subprocess.check_output(["az-vless", "subscriptions", name]))
+    if not links.get("happ"):
+        raise SystemExit("No active Happ subscription")
+    path = "/" + urlsplit(links["happ"]).path.rsplit("/", 1)[-1]
+    folder = ETC / "happ-experiments"
+    if action == "on":
+        folder.mkdir(mode=0o700, exist_ok=True)
+        (folder / selector(path)).touch(mode=0o600)
+    else:
+        (folder / selector(path)).unlink(missing_ok=True)
+    print("Happ experiments", action)
+
+
+def with_id(template, uid):
+    profile = copy.deepcopy(template)
+    profile["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"] = uid
+    return profile
+
+
+def render(data, item):
+    target = item.get("target")
+    if not target:
+        return with_id(data["template"], item["uid"])
+    templates = data["mobile"]
+    az = with_id(templates[target], item["uid"])
+    if target == "happ":
+        vpn = with_id(templates["vpn"], item["vpn"])
+        return [az, vpn] + (experiments(az, vpn) if item.get("experiments") else [])
+    return az
+
+
+class Response(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def do_GET(self):
-        item = self.server.get(self.path) if self.path.startswith("/") else None
-        if not item or (item["expires"] and item["expires"] <= time.time()):
-            self.send_error(404)
-            return
-        profile = self.server["template"]
-        profile["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"] = item["uid"]
+    def do_HEAD(self):
+        self.do_GET()
+
+    def send_profile(self, profile, target, expires):
         body = json.dumps(profile).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Length", str(len(body)))
+        if target:
+            self.send_header("Profile-Title", "AntiZapret + VPN" if target == "happ" else "AntiZapret Android")
+            self.send_header("Profile-Update-Interval", "6")
+            if expires:
+                self.send_header("Subscription-Userinfo", f"expire={expires}")
+        if target == "happ":
+            self.send_header("Content-Disposition", 'attachment; filename="antizapret.json"')
+            self.send_header("dns-from-json-enable", "true")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+
+class Feed(Response):
+    def do_GET(self):
+        item = self.server.get(self.path) if self.path.startswith("/") else None
+        if not item or (item["expires"] and item["expires"] <= time.time()):
+            self.send_error(404)
+            return
+        self.send_profile(render(self.server, item), item.get("target"), item["expires"])
+
+
+def preview(path):
+    """Temporary Termux import. Only one selected file, no directory serving."""
+    profiles = json.loads(path.read_bytes())
+    if not isinstance(profiles, list) or len(profiles) != 2:
+        raise SystemExit("Expected the two-profile Happ JSON array")
+    token = "/" + secrets.token_hex(32)
+
+    class Preview(Response):
+        timeout = 5
+
+        def do_GET(self):
+            if not secrets.compare_digest(self.path.encode(), token.encode()):
+                self.send_error(404)
+                return
+            self.send_profile(profiles, "happ", 0)
+
+    with HTTPServer(("127.0.0.1", 0), Preview) as server:
+        server.timeout = 1
+        print("Private local import URL (10 minutes, Ctrl+C to stop):", flush=True)
+        print(f"http://127.0.0.1:{server.server_port}{token}", flush=True)
+        until = time.monotonic() + 600
+        while time.monotonic() < until:
+            server.handle_request()
 
 
 if __name__ == "__main__":
-    data = Path("/etc/antizapret-vless/feed.json").read_bytes()
+    if len(sys.argv) == 4 and sys.argv[1] == "--happ-experiments" and sys.argv[3] in ("on", "off"):
+        toggle(sys.argv[2], sys.argv[3])
+        sys.exit(0)
+    if len(sys.argv) == 3 and sys.argv[1] == "--preview":
+        try:
+            preview(Path(sys.argv[2]))
+        except KeyboardInterrupt:
+            pass
+        sys.exit(0)
+    import pwd
+
+    if len(sys.argv) != 1:
+        raise SystemExit("Usage: feed.py --happ-experiments NAME on|off")
+    data = json.loads((ETC / "feed.json").read_bytes())
+    select_experiments(data, ETC / "happ-experiments")
     nobody = pwd.getpwnam("nobody")
     os.setgroups([])
     os.setgid(nobody.pw_gid)
     os.setuid(nobody.pw_uid)
     with socket.socket(fileno=sys.stdin.fileno()) as conn:
         conn.settimeout(5)
-        Feed(conn, ("127.0.0.1", 0), json.loads(data))
+        Feed(conn, ("127.0.0.1", 0), data)
