@@ -1,8 +1,20 @@
-# AZ-AWG2
+<div align="center">
 
-**AmneziaWG 2.0 и 3.1, VLESS Reality и Telegram-бот для [AntiZapret VPN](https://github.com/GubernievS/AntiZapret-VPN).**
+# AZ-AWG2 · AmneziaWG и VLESS Reality
 
-На одном VPS можно оставить штатные OpenVPN и WireGuard, добавить AmneziaWG и по желанию включить VLESS с подписками для Happ и v2rayNG. Администратор управляет клиентами через SSH или Telegram. Списки доменов, DNS, Fake IP и правила WARP остаются под управлением AntiZapret.
+**Добавьте AmneziaWG 2.0 и 3.1 к работающему AntiZapret, подключите VLESS Reality и управляйте клиентами через Telegram или SSH. Для каждого протокола доступны выборочная маршрутизация и полный VPN.**
+
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![AmneziaWG](https://img.shields.io/badge/AmneziaWG-2.0%20%C2%B7%203.1-2ea44f)](#amneziawg)
+[![VLESS Reality](https://img.shields.io/badge/VLESS-Reality-7654C4.svg)](#vless-reality)
+[![OS](https://img.shields.io/badge/Ubuntu%2024.04%2B%20%C2%B7%20Debian%2013%2B-e95420?logo=ubuntu&logoColor=white)](#установка)
+[![Bash](https://img.shields.io/badge/bash-4EAA25?logo=gnubash&logoColor=white)](install.sh)
+[![Telegram bot](https://img.shields.io/badge/Telegram-бот-26A5E4?logo=telegram&logoColor=white)](#telegram-бот)
+[![Based on AntiZapret-VPN](https://img.shields.io/badge/based%20on-AntiZapret--VPN-555)](https://github.com/GubernievS/AntiZapret-VPN)
+
+Штатные OpenVPN и WireGuard продолжают работать. Действующие профили AWG 3.0 сохраняются. Для Happ и v2rayNG доступны персональные подписки.
+
+</div>
 
 > [!IMPORTANT]
 > Это ветка разработки **alpha**. Перед обновлением действующего сервера сохраните резервную копию вне VPS. Если нужен стабильный выпуск, откройте [main](https://github.com/blindtechnique/az-awg2/tree/main) и следуйте инструкции той ветки.
@@ -10,6 +22,8 @@
 [Установка](#установка) · [Обновление](#обновление) · [Telegram](#telegram-бот) · [AmneziaWG](#amneziawg) · [VLESS и Happ](#vless-reality) · [Статистика](#статистика) · [Доктор](#диагностика)
 
 ## Какой профиль выбрать
+
+Списки доменов, DNS, Fake IP и правила WARP остаются под управлением AntiZapret. На одном сервере можно выдать разные режимы для телефона, компьютера и роутера.
 
 | Режим | Что проходит через сервер | Как проверить |
 |---|---|---|
