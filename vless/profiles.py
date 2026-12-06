@@ -12,6 +12,9 @@ from urllib.parse import urlencode, urlsplit
 FLOW = "xtls-rprx-vision"
 # Xray removes this client-only suffix on the wire. Plain Vision rejects UDP/443.
 CLIENT_FLOW = FLOW + "-udp443"
+FINGERPRINTS = ("chrome", "firefox", "safari", "ios", "android", "edge")
+SNIFFING = ("auto", "on", "route", "off")
+DEFAULTS = dict(fingerprint="chrome", happ_fingerprint="firefox", sniffing="auto")
 INBOUND = "clients"
 MODES = ("az", "vpn")
 NAME = r"[A-Za-z0-9_-]{1,32}"
@@ -28,8 +31,41 @@ def hostname(s):
     return s
 
 
+def titles(c):
+    name = c.get("title") or urlsplit(c.get("base", "")).hostname or c["host"]
+
+    def fit(suffix):
+        limit = 25 - len(suffix)
+        return (name if len(name) <= limit else name[:limit-1].rstrip() + "…") + suffix
+
+    return dict(az=fit(""), both=fit(" + VPN"))
+
+
+def listeners(c):
+    return [c["port"], *c.get("old_ports", [])]
+
+
+def short_ids(c):
+    return sorted([c["sid"], *c.get("old_ids", []), *c.get("next_ids", [])])
+
+
+def sniff(mode, fake=False):
+    if mode == "auto" and not fake:
+        return None
+    if mode == "off":
+        return (dict(enabled=True, destOverride=["fakedns"], metadataOnly=True, routeOnly=False)
+                if fake else dict(enabled=False))
+    return dict(enabled=True, destOverride=(["fakedns"] if fake else []) + ["http", "tls", "quic"],
+                routeOnly=mode == "route")
+
+
 def validate(c):
     require(c["version"] == 1, "Неизвестный формат состояния")
+    hours = c.get("update_hours", 6)
+    require(type(hours) is int and 1 <= hours <= 8760, "Интервал обновления от 1 до 8760 часов")
+    title = c.get("title", "")
+    require(isinstance(title, str) and len(title) <= 25 and (not title or title.isprintable())
+            and title == title.strip(), "Название подписки должно занимать до 25 печатных символов")
     hostname(c["host"])
     hostname(c["sni"])
     require(1 <= c["port"] <= 65535, "Некорректный TCP-порт")
@@ -41,7 +77,21 @@ def validate(c):
         hostname(u.hostname)
     for k in ("private", "public"):
         require(re.fullmatch(r"[\w-]{43}", c[k], re.ASCII), "Некорректный ключ Reality")
-    require(re.fullmatch("[a-f0-9]{16}", c["sid"]), "Некорректный shortId")
+    ports = listeners(c)
+    require(all(type(n) is int and 1 <= n <= 65535 for n in ports) and len(set(ports)) == len(ports),
+            "Некорректные порты VLESS")
+    names = [c["sni"], *c.get("old_sni", [])]
+    require(len(set(map(hostname, names))) == len(names), "Повтор SNI")
+    ids_all = short_ids(c)
+    require(all(re.fullmatch("[a-f0-9]{16}", x) for x in ids_all) and len(set(ids_all)) == len(ids_all),
+            "Некорректный или повторный Short ID")
+    days, due = c.get("sid_days", 0), c.get("sid_due", 0)
+    require(type(days) is int and 0 <= days <= 3650 and type(due) is int and due >= 0
+            and bool(days) == bool(due), "Некорректное расписание Short ID")
+    for options in (c, *c["users"].values()):
+        require(options.get("fingerprint", "chrome") in FINGERPRINTS
+                and options.get("happ_fingerprint", "chrome") in FINGERPRINTS
+                and options.get("sniffing", "auto") in SNIFFING, "Некорректные параметры профиля")
     # RFC 8410 PKCS#8 X25519. Only the public SPKI leaves OpenSSL on stdout.
     secret = base64.urlsafe_b64decode(c["private"] + "=")
     result = subprocess.run(["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
@@ -50,13 +100,22 @@ def validate(c):
     public = base64.urlsafe_b64encode(result.stdout[-32:]).decode().rstrip("=")
     require(result.returncode == 0 and len(result.stdout) == 44 and hmac.compare_digest(public, c["public"]),
             "Ключи Reality не образуют пару")
-    ids, tokens = set(), set()
+    days, due = c.get("key_days", 0), c.get("key_due", 0)
+    require(type(days) is int and 0 <= days <= 3650 and type(due) is int and due >= 0
+            and bool(days) == bool(due), "Некорректное расписание ключей REALITY")
+    if "subscription_key" in c:
+        require(re.fullmatch("[a-f0-9]{64}", c["subscription_key"]), "Некорректный ключ подписок")
+    ids, tokens, saved_links = set(), set(), set()
     for name, user in c["users"].items():
         require(re.fullmatch(NAME, name) and type(user["expires"]) is int
                 and re.fullmatch("[a-f0-9]{64}", user["token"]), "Некорректный клиент")
-        require(user.get("happ_fingerprint", "chrome") in ("chrome", "firefox"), "Некорректный TLS-профиль Happ")
         require(user["token"] not in tokens, "Повтор токена")
         tokens.add(user["token"])
+        for target, digest in user.get("legacy_links", {}).items():
+            require(target in ("happ", "happ-az", "v2rayng", "v2rayng-tun")
+                    and re.fullmatch("[a-f0-9]{64}", digest) and digest not in saved_links,
+                    "Некорректный сохранённый адрес подписки")
+            saved_links.add(digest)
         for mode in MODES:
             uid = user[mode]
             require(str(uuid.UUID(uid)) == uid and uid not in ids, "Повтор UUID")
@@ -93,8 +152,8 @@ def rule(tag, **match):
 
 
 def reality(c, server=False):
-    settings = (dict(target=c["sni"] + ":443", serverNames=[c["sni"]],
-                     privateKey=c["private"], shortIds=[c["sid"]]) if server else
+    settings = (dict(target=c["sni"] + ":443", serverNames=[c["sni"], *c.get("old_sni", [])],
+                     privateKey=c["private"], shortIds=short_ids(c)) if server else
                 dict(serverName=c["sni"], password=c["public"], shortId=c["sid"], fingerprint="chrome"))
     return dict(network="tcp", security="reality", realitySettings=settings)
 
@@ -141,6 +200,10 @@ def client(c, u, mode, nets):
     cfg = dict(log=dict(loglevel="warning"),
                inbounds=[dict(listen="127.0.0.1", port=10808, protocol="socks", settings=dict(udp=True))],
                outbounds=[proxy])
+    proxy["streamSettings"]["realitySettings"]["fingerprint"] = u.get("fingerprint", "chrome")
+    analysis = sniff(u.get("sniffing", "auto"))
+    if analysis is not None:
+        cfg["inbounds"][0]["sniffing"] = analysis
     if mode == "az":
         dns = addr(c, "az", 1)
         cfg["dns"] = az_dns(dns)
@@ -155,6 +218,6 @@ def client(c, u, mode, nets):
 
 
 def link(c, u, name):
-    q = urlencode(dict(type="tcp", security="reality", flow=FLOW, fp="chrome",
+    q = urlencode(dict(type="tcp", security="reality", flow=FLOW, fp=u.get("fingerprint", "chrome"),
                        pbk=c["public"], sni=c["sni"], sid=c["sid"], encryption="none"))
     return f"vless://{u['vpn']}@{c['host']}:{c['port']}?{q}#VPN-{name}"

@@ -63,14 +63,16 @@ def android(classic, target):
         c = dict(host=endpoint["address"], port=endpoint["port"], sni=reality["serverName"],
                  public=reality["password"], sid=reality["shortId"], fake=fake,
                  az=str(ipaddress.ip_network(dns + "/24", strict=False)))
-        expected = p.client(c, {"az": user["id"]}, "az", routes[1:])
+        mode = next((m for m in p.SNIFFING if p.sniff(m) == cfg["inbounds"][0].get("sniffing")), None)
+        p.require(mode and reality["fingerprint"] in p.FINGERPRINTS, "Неизвестные параметры клиента")
+        expected = p.client(c, dict(az=user["id"], fingerprint=reality["fingerprint"], sniffing=mode), "az", routes[1:])
         p.require(cfg == expected and fake in routes, "Нужен исходный JSON AntiZapret из export")
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise ValueError("Нужен исходный JSON AntiZapret из export") from exc
 
     pool = local_pool(routes, c["host"])
     cfg["remarks"] = "AntiZapret Android (" + target + ")"
-    sniff = dict(enabled=True, destOverride=["fakedns", "http", "tls", "quic"], routeOnly=False)
+    sniff = p.sniff(mode, fake=True)
     cfg["inbounds"][0].update(tag="socks", sniffing=sniff)
     if target == "happ":
         happ_inbounds(cfg)
@@ -104,6 +106,11 @@ def happ_pair(az, vpn):
         expected = dict(log=az["log"], inbounds=[dict(listen="127.0.0.1", port=10808,
                         protocol="socks", settings=dict(udp=True))],
                         outbounds=[copy.deepcopy(az["outbounds"][0])])
+        analysis = vpn["inbounds"][0].get("sniffing")
+        p.require(any(analysis == p.sniff(mode) and az["inbounds"][0]["sniffing"] == p.sniff(mode, fake=True)
+                      for mode in p.SNIFFING), "Разные настройки анализа")
+        if analysis is not None:
+            expected["inbounds"][0]["sniffing"] = analysis
         users = expected["outbounds"][0]["settings"]["vnext"][0]["users"]
         uid = vpn["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"]
         p.require(uid and uid != users[0]["id"], "Повтор UUID")

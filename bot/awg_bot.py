@@ -72,6 +72,7 @@ class Flow(StatesGroup):
     name = State()
     azcfg_input = State()
     vless_name = State()
+    vless_setting = State()
 
 
 # какой config-файл AntiZapret редактирует админ (chat_id → имя файла)
@@ -1262,6 +1263,139 @@ async def vl_name(m: Message, state: FSMContext):
         await m.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
 
 
+VL_FIELDS = {
+    "key-days": "Смена ключей REALITY в днях от 1 до 3650, либо 0 для отключения",
+    "update-hours": "Интервал обновления подписок в целых часах от 1 до 8760",
+    "title": "Название подписки до 25 символов. Для возврата к домену отправьте один знак минус",
+    "host": "Публичный адрес выдачи", "port": "TCP-порт REALITY", "sni": "Домен SNI",
+    "sid-days": "Интервал смены Short ID в днях от 1 до 3650, либо 0 для отключения",
+}
+VL_CLIENT = {"fingerprint": "uTLS обычных профилей", "happ-fingerprint": "uTLS Happ", "sniffing": "Sniffing"}
+VL_BACK = "vl:settings"
+
+
+def vl_overview(info):
+    def names(values):
+        return ", ".join(map(str, values)) or "нет"
+
+    lines = [f"Вход {info['host']}:{info['port']} · SNI {info['sni']}",
+             f"Прежние порты · {names(info['old_ports'])}",
+             f"Прежние SNI · {names(info['old_sni'])}",
+             "Подписка · " + info["titles"]["az"] + (" (авто)" if info["automatic_title"] else ""),
+             "С полным VPN · " + info["titles"]["both"],
+             f"Обновление подписок · каждые {info['update_hours']} ч",
+             f"Клиентов · {info['clients']}",
+             "", "Публичный ключ REALITY", info["public_key"],
+             (f"Смена ключей каждые {info['key_days']} дн. · {info['next_keys']}" if info["key_days"]
+              else "Автосмена ключей выключена"),
+             "", "Для новых клиентов",
+             f"uTLS · {info['fingerprint']} · Happ {info['happ_fingerprint']}",
+             f"Sniffing · {info['sniffing']}", "",
+             f"Метка Short ID · {info['sid_label']} · прежних {info['old_ids']} · запас {info['reserve']}",
+             (f"Смена каждые {info['sid_days']} дн. · {info['next_rotation']}" if info["sid_days"]
+              else "Автосмена Short ID выключена")]
+    cert = info.get("certificate")
+    if cert:
+        lines.extend(["", "HTTPS подписки · " + (cert["domain"] or "не настроен")])
+        if cert["managed"]:
+            lines.extend(["Срок · " + (cert["expires"] or "не определён"),
+                          "Автопродление · " + ("включено" if cert["automatic"] else "проверьте Certbot")])
+        else:
+            lines.append("Нет сертификата под управлением установщика.")
+    lines.extend(info.get("notes", []))
+    if info.get("result"):
+        lines.append(info["result"])
+    return html.escape("\n".join(lines))
+
+
+async def vl_preview(message, *args):
+    report = await vl_call("settings", *args, "--prepare", str(message.chat.id))
+    rows = []
+    if report.get("nonce"):
+        rows.append([("Применить в течение 2 минут", "vl:save:" + report["nonce"])])
+    else:
+        report["result"] = "Изменений нет."
+    await message.answer("<b>План VLESS</b>\n" + vl_overview(report), parse_mode="HTML",
+                         reply_markup=kb(rows + [back(VL_BACK)]))
+
+
+@dp.message(Flow.vless_setting, F.text)
+async def vl_setting_input(m: Message, state: FSMContext):
+    if not is_admin(m.chat.id) or m.chat.type != "private" or m.from_user.id != m.chat.id:
+        return
+    key = (await state.get_data()).get("field")
+    await state.clear()
+    if key not in VL_FIELDS:
+        return
+    try:
+        value = m.text.strip()
+        await vl_preview(m, "--" + key + "=" + ("" if key == "title" and value == "-" else value))
+    except (ValueError, RuntimeError, OSError):
+        await m.answer("План не готов. Проверьте значение, доступность SNI и занятость порта.",
+                       reply_markup=kb([back(VL_BACK)]))
+
+
+async def vl_settings(c, state, op, value):
+    nav = kb([back(VL_BACK)])
+    if op == "settings":
+        info = await vl_call("settings")
+        return await show(c, "<b>Настройки VLESS</b>\n" + vl_overview(info), kb([
+            [("Адрес", "vl:field:host"), ("Порт", "vl:field:port"), ("SNI", "vl:field:sni")],
+            [("uTLS", "vl:choice:fingerprint"), ("uTLS Happ", "vl:choice:happ-fingerprint")],
+            [("Sniffing", "vl:choice:sniffing")],
+            [("Новый Short ID", "vl:newid"), ("Автосмена", "vl:field:sid-days")],
+            [("Ключи REALITY", "vl:keys")],
+            [("Название подписки", "vl:field:title"), ("Интервал", "vl:field:update-hours")],
+            [("Статус HTTPS подписки", "vl:cert:status")],
+            [("Отключить прежние значения", "vl:history")], back("vl:menu")]))
+    if op == "save" and re.fullmatch("[a-f0-9]{32}", value):
+        report = await vl_call("settings", "--confirm", value, "--admin", str(c.from_user.id))
+        return await show(c, vl_overview(report), nav)
+    if op == "field" and value in VL_FIELDS:
+        await state.set_state(Flow.vless_setting)
+        await state.update_data(field=value)
+        return await show(c, VL_FIELDS[value] + ". Введите новое значение.", nav)
+    if op == "newid":
+        return await vl_preview(c.message, "--rotate-sid")
+    if op == "history":
+        return await show(c, "Сначала обновите подписки и файлы. Какую группу прежних значений отключить?",
+                          kb([[("Порты", "vl:retire:ports"), ("SNI", "vl:retire:sni"),
+                               ("Short ID", "vl:retire:ids")], back(VL_BACK)]))
+    if op == "retire" and value in ("ports", "sni", "ids"):
+        return await vl_preview(c.message, "--retire", value)
+    if op == "cert" and value == "status":
+        info = await vl_call("settings", "--certificate", "status")
+        return await show(c, vl_overview(info), nav)
+    if op == "keys":
+        info = await vl_call("settings")
+        text = ("<b>Ключи REALITY · X25519</b>\nПубличный ключ\n<code>" + html.escape(info["public_key"])
+                + "</code>\n\nПриватный ключ остаётся на сервере. После смены обновите подписки "
+                  "и заново выдайте отдельные файлы. Старые профили перестанут подключаться.")
+        return await show(c, text, kb([[("Создать новую пару", "vl:newkeys")],
+                                       [("Автосмена ключей", "vl:field:key-days")], back(VL_BACK)]))
+    if op == "newkeys":
+        return await vl_preview(c.message, "--rotate-keys")
+    field, _, option = value.partition(":")
+    if field in VL_CLIENT:
+        choices = (("auto", "on", "route", "off") if field == "sniffing"
+                   else ("chrome", "firefox", "safari", "ios", "android", "edge"))
+        if op == "choice":
+            labels = {"auto": "Штатный режим", "on": "Включить", "route": "Только маршрутизация",
+                      "off": "Выключить анализ"}
+            buttons = [(labels.get(x, x), "vl:scope:" + field + ":" + x) for x in choices]
+            note = " · Android сохраняет восстановление FakeDNS" if field == "sniffing" else ""
+            return await show(c, VL_CLIENT[field] + note,
+                              kb([buttons[i:i+2] for i in range(0, len(buttons), 2)] + [back(VL_BACK)]))
+        if option in choices:
+            if op == "scope":
+                return await show(c, VL_CLIENT[field] + " · " + option, kb([
+                    [("Только новые клиенты", "vl:future:" + value)],
+                    [("Новые и существующие", "vl:everyone:" + value)], back(VL_BACK)]))
+            if op in ("future", "everyone"):
+                return await vl_preview(c.message, "--" + field, option, *(["--existing"] if op == "everyone" else []))
+    return await show(c, "Откройте настройки заново.", nav)
+
+
 async def vl_menu(c, state, action):
     if c.message.chat.type != "private" or c.from_user.id != c.message.chat.id:
         return await c.message.answer("VLESS доступен администратору в личном чате.")
@@ -1269,6 +1403,8 @@ async def vl_menu(c, state, action):
     nav = kb([back("vl:menu")])
     try:
         op, _, name = action.partition(":")
+        if op in ("settings", "save", "field", "keys", "newkeys", "newid", "history", "retire", "cert", "choice", "scope", "future", "everyone"):
+            return await vl_settings(c, state, op, name)
         if op == "add":
             await state.set_state(Flow.vless_name)
             return await show(c, "Введите имя. Для временного клиента добавьте срок в днях, например ivan 7.", nav)
@@ -1282,7 +1418,8 @@ async def vl_menu(c, state, action):
         if op in ("menu", "page"):
             page = int(name) if name.isdigit() else 0
             start = page * 10
-            rows = [[("➕ Создать", "vl:add"), ("🩺 Диагностика", "vl:doctor")]]
+            rows = [[("➕ Создать", "vl:add"), ("🩺 Диагностика", "vl:doctor")],
+                    [("⚙️ Настройки VLESS", VL_BACK)]]
             rows.extend([((n + (" ⏳" if users[n] else "")), "vl:user:" + n)] for n in sorted(users)[start:start+10])
             if page:
                 rows.append([("←", f"vl:page:{page-1}")])

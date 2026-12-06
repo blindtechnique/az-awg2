@@ -1,4 +1,4 @@
-from profiles import addr
+from profiles import addr, listeners
 
 ROOT = "/opt/antizapret-vless/current"
 CTL = "/usr/local/bin/az-vless"
@@ -6,6 +6,7 @@ ETC = "/etc/antizapret-vless"
 
 
 def units(c):
+    sockets = "\n".join(f"ListenStream=0.0.0.0:{port}" for port in listeners(c))
     return {
         "az-vless-net.service": f"""[Unit]
 Description=AntiZapret VLESS private network
@@ -40,7 +41,7 @@ WantedBy=multi-user.target
         "az-vless-entry.socket": f"""[Unit]
 Description=Public Reality TCP listener
 [Socket]
-ListenStream=0.0.0.0:{c['port']}
+{sockets}
 [Install]
 WantedBy=sockets.target
 """,

@@ -1,4 +1,5 @@
 """One request per systemd socket activation, or an explicit local phone preview."""
+import base64
 import copy
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -85,25 +86,31 @@ def toggle(name, action, *, tls=False):
     print("Happ TLS" if tls else "Happ experiments", action)
 
 
-def with_id(template, uid):
+def with_id(template, uid, item):
     profile = copy.deepcopy(template)
     profile["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"] = uid
+    if "fingerprint" in item:
+        reality(profile)["fingerprint"] = item["fingerprint"]
+    analysis = item.get("fake_sniff" if "fakedns" in profile else "sniff")
+    if analysis is not None:
+        for inbound in profile["inbounds"]:
+            inbound["sniffing"] = analysis
     return profile
 
 
 def render(data, item):
     target = item.get("target")
     if not target:
-        return with_id(data["template"], item["uid"])
+        return with_id(data["template"], item["uid"], item)
     templates = data["mobile"]
-    az = with_id(templates[target], item["uid"])
+    az = with_id(templates[target], item["uid"], item)
     if target == "happ":
         # No full credential in this entry. Even experimental switches must
         # never turn an already shared AZ link into a two-profile subscription.
         if "vpn" not in item:
             reality(az)["fingerprint"] = item["happ_fingerprint"]
             return [az]
-        vpn = with_id(templates["vpn"], item["vpn"])
+        vpn = with_id(templates["vpn"], item["vpn"], item)
         result = [az, vpn]
         if "happ_fingerprint" in item:
             for profile in result:
@@ -123,18 +130,20 @@ class Response(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
-    def send_profile(self, profile, target, expires):
+    def send_profile(self, profile, target, expires, titles=None):
         body = json.dumps(profile).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Length", str(len(body)))
-        if target:
-            title = "AntiZapret Android"
-            if target == "happ":
-                title = "AntiZapret" if len(profile) == 1 else "AntiZapret + VPN"
+        if target or titles:
+            both = target == "happ" and len(profile) > 1
+            title = (titles or {"az": "AntiZapret", "both": "AntiZapret + VPN"})["both" if both else "az"]
+            if not title.isascii() or title.lower().startswith("base64:"):
+                title = "base64:" + base64.b64encode(title.encode()).decode("ascii")
             self.send_header("Profile-Title", title)
-            self.send_header("Profile-Update-Interval", "6")
+            self.send_header("Profile-Update-Interval", str((titles or {}).get("update_hours", 6)))
+        if target:
             if expires:
                 self.send_header("Subscription-Userinfo", f"expire={expires}")
         if target == "happ":
@@ -151,7 +160,7 @@ class Feed(Response):
         if not item or (item["expires"] and item["expires"] <= time.time()):
             self.send_error(404)
             return
-        self.send_profile(render(self.server, item), item.get("target"), item["expires"])
+        self.send_profile(render(self.server, item), item.get("target"), item["expires"], self.server.get("titles"))
 
 
 def preview(path):

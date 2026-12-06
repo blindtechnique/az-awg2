@@ -87,7 +87,7 @@ systemctl enable --now certbot.timer
 # Check the certificate and local listener before advertising the subscription.
 check() { curl -q -sS --noproxy '*' --resolve "$domain:$port:127.0.0.1" --max-time 8 -o /dev/null -w '%{http_code}' "$1"; }
 [[ $(check "$base/") == 404 ]] || die 'Ошибка проверки HTTPS'
-if [[ -z $old ]]; then az-vless settings --base "$base"; fi
+if [[ -z $old ]]; then az-vless settings --base "$base" --yes; fi
 systemctl is-active --quiet az-vless-feed.socket
 [[ $(check "$base/happ-$(printf '%064d' 0)") == 404 ]] || die 'Проверьте обработчик подписки'
 echo "HTTPS настроен. Проверьте доступ к $base/ с телефона (ожидается HTTP 404)."

@@ -13,7 +13,7 @@ import tempfile
 import ports
 import upstream
 
-from profiles import addr, require, routes
+from profiles import addr, require, routes, listeners
 
 NS = "az-vless"
 DEV = "azvl-host"
@@ -103,17 +103,17 @@ def discover(c, fresh=False, check_port=False, report=None):
     require(transit.prefixlen == 30 and transit.subnet_of(pool) and
             not any(transit.overlaps(s) for s in occupied), "Занята транзитная сеть VLESS")
     require(c["fake"] == fake, "Изменился Fake IP. Нужна перенастройка VLESS")
-    port = c["port"]
     for proto in ("udp", "tcp"):
         require(any(line.startswith("-A PREROUTING ") and f"-s {prefix}.29.0.0/16 " in line
                     and f"-p {proto} " in line and "--dport 53 " in line
                     and "--to-destination 127.1.1.1" in line for line in iptables.splitlines()),
                 "Не найден штатный DNS DNAT AntiZapret для " + proto)
     # Omit potentially large dynamic Fake IP maps during the periodic check.
-    require(not redirected(iptables, port), f"TCP {port} занят перенаправлением NAT")
-    ports.check(run, port, items, verified)
-    if check_port:
-        require(not run("ss", "-H", "-ltn", "sport", "=", f":{port}").strip(), f"TCP {port} занят")
+    for port in listeners(c):
+        require(not redirected(iptables, port), f"TCP {port} занят перенаправлением NAT")
+        ports.check(run, port, items, verified)
+        if check_port is True or (check_port and port in check_port):
+            require(not run("ss", "-H", "-ltn", "sport", "=", f":{port}").strip(), f"TCP {port} занят")
     if report is not None:
         report.update(backend=backend, warp=upstream.warp(run, c, items, iptables))
     return nets

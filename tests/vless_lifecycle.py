@@ -87,12 +87,12 @@ def exercise(tmp, ips, sessions, app_dns):
         result = subprocess.run(cmd, capture_output=True)
         assert result.returncode != 0, cmd[:2]
 
-    def login(profile, allowed, target=None, expected_source=None):
+    def login(profile, allowed, target=None, expected_source=None, public_port=None):
         cfg = json.loads(json.dumps(profile))
         settings = json.loads(run(ctl, "settings"))
         import ipaddress
         backend = str(ipaddress.ip_network(settings["transit"])[2])
-        cfg["outbounds"][0]["settings"]["vnext"][0].update(address=backend, port=14443)
+        cfg["outbounds"][0]["settings"]["vnext"][0].update(address="127.0.0.1" if public_port else backend, port=public_port or 14443)
         mode = "az" if "routing" in cfg else "vpn"
         target = target or ("blocked.test" if mode == "az" else "93.184.216.34")
         expected_source = expected_source or str(ipaddress.ip_network(settings[mode])[2])
@@ -180,16 +180,26 @@ def exercise(tmp, ips, sessions, app_dns):
     assert b"dns-from-json-enable: true" in head
     assert get(keys["happ"], "HEAD").endswith(b"\r\n\r\n")
     assert b"404" in get("happ-" + token)
-    assert b"Profile-Title: AntiZapret\r\n" in head
+    assert b"Profile-Title: sub.example\r\n" in head
     restricted, = json.loads(body)
     assert first["vpn"]["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"].encode() not in body
     both = json.loads(run(ctl, "subscriptions", "alice", "--happ", "both"))
     full_key = both["happ"].rsplit("/", 1)[1]
     assert full_key != keys["happ"]
     combined = get(full_key)
-    assert b"Profile-Title: AntiZapret + VPN" in combined
+    assert b"Profile-Title: sub.example + VPN" in combined
     az, vpn = json.loads(combined.split(b"\r\n\r\n", 1)[1])
     assert restricted == az
+    import base64
+    title = "Мой VPN"
+    run(ctl, "settings", "--title", title, "--update-hours", "1")
+    renamed, same = get(keys["happ"]).split(b"\r\n\r\n", 1)
+    assert b"Profile-Update-Interval: 1" in renamed
+    assert b"Profile-Title: base64:" + base64.b64encode(title.encode()) in renamed and same == body
+    assert b"Profile-Title: base64:" + base64.b64encode((title + " + VPN").encode()) in get(full_key, "HEAD")
+    run(ctl, "settings", "--title", "", "--update-hours", "6")
+    assert b"Profile-Title: sub.example" in get(keys["happ"])
+    assert invocation.read_text() == before_export
     for mode, profile in (("az", az), ("vpn", vpn)):
         expected = copy.deepcopy(first[mode]["outbounds"][0])
         reality = expected["streamSettings"]["realitySettings"]
@@ -349,8 +359,98 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     src.write_text(src.read_text() + ", 93.184.216.35/32")
     run(ctl, "sync")
     assert "93.184.216.35/32" in run(ctl, "export", "alice")
-    run(ctl, "settings", "--port", "28443")
+    original = json.loads(run(ctl, "export", "alice"))
+    before = invocation.read_text()
+    preview = json.loads(run(ctl, "settings", "--port", "28443", "--plan"))
+    assert preview["restart"] and preview["confirm"] and plan["port"] in preview["old_ports"]
+    fails(ctl, "settings", "--port", "28443")
+    assert invocation.read_text() == before
+    run(ctl, "settings", "--fingerprint", "firefox", "--happ-fingerprint", "chrome", "--sniffing", "off")
+    assert original == json.loads(run(ctl, "export", "alice"))
+    run(ctl, "add", "custom")
+    custom = json.loads(run(ctl, "export", "custom"))
+    assert "fp=firefox" in custom["link"]
+    for mode in ("az", "vpn"):
+        assert custom[mode]["inbounds"][0]["sniffing"] == {"enabled": False}
+    for setting in ("off", "route", "on", "auto"):
+        run(ctl, "settings", "--sniffing", setting, "--existing", "--yes")
+        mobile = json.loads(run(ctl, "export", "custom", "--android", "happ"))
+        login(mobile, True, "blocked.test")
+    run(ctl, "delete", "custom")
+    assert invocation.read_text() == before
+    run(ctl, "settings", "--sid-days", "30", "--yes")
+    before = invocation.read_text()
+    run(ctl, "settings", "--rotate-sid", "--yes")
+    rotated = json.loads(run(ctl, "export", "alice"))
+    assert original["subscription"] == rotated["subscription"] and original["link"] != rotated["link"]
+    state_file = Path("/etc/antizapret-vless/state.json")
+    state_data = json.loads(state_file.read_text())
+    state_data["sid_due"] = 1
+    state_file.write_text(json.dumps(state_data))
+    run(ctl, "sync")
+    latest = json.loads(run(ctl, "export", "alice"))
+    assert latest["link"] != rotated["link"] and invocation.read_text() == before
+    for profile in (original, rotated, latest):
+        login(profile["vpn"], True)
+    run(ctl, "settings", "--sid-days", "0")
+    run(ctl, "settings", "--retire", "ids", "--yes")
+    login(original["vpn"], False)
+    login(latest["vpn"], True)
+    print("Profile defaults, Android sniffing, manual and scheduled Short ID rotation and retirement OK", flush=True)
+    run(ctl, "settings", "--port", "28443", "--yes")
+    entry = Path("/etc/systemd/system/az-vless-entry.socket").read_text()
+    assert "ListenStream=0.0.0.0:28443" in entry and f"ListenStream=0.0.0.0:{plan['port']}" in entry
     assert ":28443?" in run(ctl, "export", "alice")
+    # Exercise the real socket proxy with both ListenStream descriptors.
+    import ipaddress
+    backend = str(ipaddress.ip_network(plan["transit"])[2])
+    with subprocess.Popen(["systemd-socket-activate", "-l", f"127.0.0.1:{plan['port']}",
+                           "-l", "127.0.0.1:28443", "/usr/lib/systemd/systemd-socket-proxyd",
+                           backend + ":14443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proxy:
+        try:
+            time.sleep(.3)
+            login(latest["vpn"], True, public_port=plan["port"])
+            login(latest["vpn"], True, public_port=28443)
+        finally:
+            proxy.terminate()
+    print("Both retained and new TCP ports accepted the existing VPN profile", flush=True)
+    run(ctl, "settings", "--retire", "ports", "--yes")
+    assert Path("/etc/systemd/system/az-vless-entry.socket").read_text().count("ListenStream=") == 1
+    # Simulate an installation where the original URL HMAC used the REALITY key.
+    state_data = json.loads(state_file.read_text())
+    state_data.pop("subscription_key")
+    state_file.write_text(json.dumps(state_data))
+    run(ctl, "sync")
+    def urls():
+        return [json.loads(run(ctl, "subscriptions", "alice", "--happ", scope)) for scope in ("az", "both")]
+    old_links = urls()
+    old_profile = json.loads(run(ctl, "export", "alice"))
+    before = state_file.read_bytes()
+    assert json.loads(run(ctl, "settings", "--rotate-keys", "--plan"))["restart"]
+    fails(ctl, "settings", "--rotate-keys")
+    fails(ctl, "settings", "--key-days", "7")
+    assert state_file.read_bytes() == before
+    run(ctl, "settings", "--rotate-keys", "--yes")
+    assert urls() == old_links
+    assert state_data["private"] not in state_file.read_text()
+    login(old_profile["vpn"], False)
+    manual = json.loads(run(ctl, "export", "alice"))
+    login(manual["vpn"], True)
+    assert manual["subscription"] == old_profile["subscription"]
+    run(ctl, "settings", "--key-days", "7", "--yes")
+    state_data = json.loads(state_file.read_text())
+    state_data["key_due"] = 1
+    state_file.write_text(json.dumps(state_data))
+    run(ctl, "sync")
+    run(ctl, "settings", "--key-days", "0")
+    assert urls() == old_links
+    login(manual["vpn"], False)
+    combined_key = old_links[1]["happ"].rsplit("/", 1)[1]
+    renewed = json.loads(get(combined_key).split(b"\r\n\r\n", 1)[1])
+    login(renewed[1], True)
+    run(ctl, "rotate", "alice")
+    assert b"404" in get(combined_key) and urls() != old_links
+    print("Manual and automatic REALITY rotation retained legacy URLs; token revocation still works", flush=True)
     upgrade = tmp / "upgrade"
     shutil.copytree(root / "vless", upgrade)
     module = upgrade / "network.py"

@@ -17,6 +17,7 @@ import tempfile
 import time
 
 import android_profile
+import options
 import network as net
 import upstream
 import profiles as p
@@ -32,7 +33,7 @@ UNIT = Path("/etc/systemd/system")
 XR = CURRENT / "xray"
 SRC = Path(__file__).resolve().parent
 FILES = ("manage.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py", "upstream.py",
-         "android_profile.py")
+         "android_profile.py", "options.py", "setup_vless.py")
 CORE = "az-vless.service"
 NETWORK = "az-vless-net.service"
 ENTRY = "az-vless-entry.socket"
@@ -107,11 +108,14 @@ def stage(binary, digest):
     return release
 
 
-def initial(args, binary):
+def keypair(binary):
     keys = dict(line.split(":", 1) for line in net.run(binary, "x25519").splitlines() if ":" in line)
+    return dict(private=keys["PrivateKey"].strip(), public=keys["Password (PublicKey)"].strip())
+
+
+def initial(args, binary):
     return dict(version=1, host=args.host, port=args.port, sni=args.sni, base=args.base.rstrip("/"),
-                private=keys["PrivateKey"].strip(), public=keys["Password (PublicKey)"].strip(),
-                sid=secrets.token_hex(8), users={})
+                **keypair(binary), subscription_key=secrets.token_hex(32), sid=secrets.token_hex(8), users={})
 
 
 def check(binary, cfg):
@@ -125,9 +129,26 @@ def mobile_path(c, user, target):
     # A classic URL already contains user["token"]. Never derive the more
     # privileged two-profile link from that public-to-the-holder value alone.
     message = "\0".join(("az-mobile-v1", target, user["token"], user["az"], user["vpn"]))
-    key = hmac.digest(c["private"].encode(), message.encode(), "sha256").hex()
+    key = user.get("legacy_links", {}).get(target)
+    if not key:
+        secret = c.get("subscription_key", c["private"])
+        key = hmac.digest(secret.encode(), message.encode(), "sha256").hex()
     prefix = "happ" if target == "happ-az" else target
     return "/" + prefix + "-" + key
+
+
+def rotate_keys(c, now):
+    # Pre-upgrade URLs were HMACs keyed by the REALITY private key. Preserve
+    # only their final opaque suffixes, never the retired private key.
+    if "subscription_key" not in c:
+        for user in c["users"].values():
+            user["legacy_links"] = {t: mobile_path(c, user, t).rsplit("-", 1)[1]
+                                    for t in (*android_profile.TARGETS, "happ-az")}
+        c["subscription_key"] = secrets.token_hex(32)
+    c.update(keypair(XR))
+    if c.get("key_days"):
+        c["key_due"] = now + c["key_days"] * 86400
+    p.validate(c)
 
 
 def happ_az_path(c, user):
@@ -166,13 +187,23 @@ def mobile_feed(c, classic, feed):
             continue
         for target in android_profile.TARGETS:
             item = dict(target=target, expires=user["expires"], uid=user["az"])
+            item.update(profile_options(user))
             if target == "happ":
-                feed[happ_az_path(c, user)] = dict(item, happ_fingerprint="firefox")
+                feed[happ_az_path(c, user)] = dict(item, happ_fingerprint=user.get("happ_fingerprint", "firefox"))
                 item["vpn"] = user["vpn"]
                 # Old accounts and their URLs retain their original TLS settings.
                 if "happ_fingerprint" in user:
                     item["happ_fingerprint"] = user["happ_fingerprint"]
             feed[mobile_path(c, user, target)] = item
+
+
+def profile_options(user):
+    result = {}
+    if user.get("fingerprint", "chrome") != "chrome":
+        result["fingerprint"] = user["fingerprint"]
+    if user.get("sniffing", "auto") != "auto":
+        result.update(sniff=p.sniff(user["sniffing"]), fake_sniff=p.sniff(user["sniffing"], fake=True))
+    return result
 
 
 def build(c, nets, binary, verify=True):
@@ -188,8 +219,9 @@ def build(c, nets, binary, verify=True):
     if c["base"]:
         for u in c["users"].values():
             if p.active(u):
-                feed["/" + u["token"]] = dict(expires=u["expires"], uid=u["az"])
+                feed["/" + u["token"]] = dict(expires=u["expires"], uid=u["az"], **profile_options(u))
         if feed:
+            feed["titles"] = dict(p.titles(c), update_hours=c.get("update_hours", 6))
             # Store one route list regardless of the number of subscribers.
             feed["template"] = p.client(c, {"az": ""}, "az", nets)
             mobile_feed(c, feed["template"], feed)
@@ -388,7 +420,8 @@ def release_reservation():
 def withdrawn(old, new):
     # Replacing a token also withdraws access, even when the UUIDs stay unchanged.
     return sorted(name for name, user in old.get("users", {}).items()
-                  if new["users"].get(name) != user or not p.active(user))
+                  if not p.active(user) or any(new["users"].get(name, {}).get(k) != user[k]
+                                              for k in ("az", "vpn", "token", "expires")))
 
 
 def apply(c, release=None, fresh=False, recovering=False, periodic=False):
@@ -411,7 +444,7 @@ def apply(c, release=None, fresh=False, recovering=False, periodic=False):
 
 
 def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
-    nets = net.discover(c, check_port=fresh or (not recovering and old["port"] != c["port"]))
+    nets = net.discover(c, check_port=fresh or (not recovering and set(p.listeners(c)) - set(p.listeners(old))))
     binary = (release or CURRENT) / "xray"
     files = build(c, nets, binary, verify=not periodic)
     files.update({UNIT / name: content.encode() for name, content in units.units(c).items()})
@@ -539,10 +572,17 @@ def sync():
         expired = [n for n, u in c["users"].items() if not p.active(u)]
         for name in expired:
             del c["users"][name]
+        if c.get("sid_due") and c["sid_due"] <= time.time():
+            options.rotate(c, int(time.time()))
         apply(c, recovering=pending.exists(), periodic=True)
     except Exception:
         close_access()
         raise
+    # Expiry and pending withdrawals have already been enforced. A failed
+    # key generation must leave the working pair available until the retry.
+    if c.get("key_due") and c["key_due"] <= time.time():
+        rotate_keys(c, int(time.time()))
+        apply(c)
 
 
 def ticket(c, action, name, admin):
@@ -576,6 +616,66 @@ def confirmation(c, a):
     a.cmd, a.name = saved["action"], saved["name"]
 
 
+def revision(c):
+    stat = STATE.stat()
+    return [stat.st_ino, stat.st_ctime_ns, hashlib.sha256(encode(c)).hexdigest()]
+
+
+def settings(c, a):
+    # Telegram stores only the proposed arguments, bound to this administrator
+    # and state revision. Recheck network availability at confirmation time.
+    confirmed = False
+    if a.confirm:
+        p.require(not a.plan and not a.prepare, "Подтверждение нельзя совместить с планом")
+        p.require(a.admin and re.fullmatch("[0-9a-f]{32}", a.confirm), "Неверное подтверждение")
+        path = CONFIRM / ("settings-" + a.confirm + ".json")
+        saved = json.loads(path.read_bytes())
+        path.unlink()
+        p.require(saved["until"] >= time.time() and saved["admin"] == a.admin
+                  and saved["revision"] == revision(c), "Подтверждение устарело")
+        a = argparse.Namespace(**saved["args"])
+        confirmed = True
+    target = options.change(c, a, int(time.time()))
+    report = options.summary(target)
+    if a.certificate:
+        p.require(c == target and not a.rotate_keys, "Проверяйте HTTPS отдельно")
+        report["certificate"] = options.certificate(c)
+    elif target != c or a.rotate_keys:
+        if target["sni"] != c["sni"]:
+            options.check_sni(target["sni"])
+        nets = net.discover(target, check_port=set(p.listeners(target)) - set(p.listeners(c)))
+        build(target, nets, XR)
+        report.update(options.impact(c, target, a))
+    else:
+        print(json.dumps(report))
+        return
+    if a.rotate_keys:
+        report["public_key"] = "будет создан при применении"
+    if a.rotate_sid and (a.plan or (a.prepare and not confirmed) or (not a.yes and not confirmed)):
+        report["sid_label"] = "новый при применении"
+    if a.certificate == "status" or a.plan:
+        pass
+    elif a.prepare and not confirmed:
+        CONFIRM.mkdir(mode=0o700, exist_ok=True)
+        for path in CONFIRM.glob("settings-*.json"):
+            if time.time() - path.stat().st_mtime > 120:
+                path.unlink(missing_ok=True)
+        nonce = secrets.token_hex(16)
+        write(CONFIRM / ("settings-" + nonce + ".json"), encode(dict(
+            admin=a.prepare, revision=revision(c), args=vars(a), until=time.time()+120)))
+        report["nonce"] = nonce
+    else:
+        if report["confirm"] and not (a.yes or confirmed):
+            print(json.dumps(report, ensure_ascii=False, indent=2), file=sys.stderr)
+            raise ValueError("Проверьте план и повторите с --yes")
+        if a.rotate_keys:
+            rotate_keys(target, int(time.time()))
+            report.update(options.summary(target))
+        apply(target)
+        report["result"] = "Настройки сохранены."
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
 def parser():
     ap = argparse.ArgumentParser(description="Локальный модуль AntiZapret VLESS")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -585,12 +685,10 @@ def parser():
             a.add_argument("--xray", required=cmd == "update")
             a.add_argument("--sha256", required=cmd == "update", help="SHA-256 распакованного бинарника")
         if cmd != "update":
-            for flag in ("host", "sni", "base"):
-                a.add_argument("--" + flag)
-            a.add_argument("--port", type=int)
+            options.arguments(a, install=cmd == "install")
         if cmd == "install":
             a.add_argument("--restore", type=Path)
-            a.add_argument("--plan", action="store_true")
+            a.add_argument("--download", action="store_true", help="Скачать проверенный Xray для Linux amd64")
     for cmd in ("add", "delete", "export", "subscriptions", "rotate"):
         a = sub.add_parser(cmd)
         a.add_argument("name")
@@ -633,21 +731,36 @@ def main(a):
             c = json.loads(a.restore.read_bytes())
             p.validate(c)
         else:
-            p.require(a.host and a.sni, "Укажите --host и --sni")
-            a.port = 8443 if a.port is None else a.port
+            p.require(a.host, "Укажите --host")
+            a.sni = a.sni or options.DEFAULT_SNI
+            a.port = (443 if a.download else 8443) if a.port is None else a.port
             a.base = a.base or ""
-            c = dict(host=a.host, sni=a.sni, port=a.port)
+            c = dict(host=a.host, sni=a.sni, port=a.port, title=(a.title or "").strip())
+            p.require(len(c["title"]) <= 25 and (not c["title"] or c["title"].isprintable()), "Проверьте название подписки")
             p.hostname(a.host)
             p.hostname(a.sni)
-            p.require(1 <= a.port <= 65535, "Некорректный TCP-порт")
+            p.require(1 <= a.port <= 65535 and a.port != 18089, "Некорректный TCP-порт")
+            if a.update_hours is not None:
+                p.require(1 <= a.update_hours <= 8760, "Интервал обновления от 1 до 8760 часов")
+                c["update_hours"] = a.update_hours
+            c.update({k: getattr(a, k) for k in p.DEFAULTS if getattr(a, k) is not None})
+            options.schedule(c, a.sid_days or 0, int(time.time()))
+            options.key_schedule(c, a.key_days or 0, int(time.time()))
         report = {}
         net.discover(c, fresh=not a.restore, check_port=True, report=report if a.plan else None)
         if a.plan:
             report.update({k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})
+            report.update(options.defaults(c), update_hours=c.get("update_hours", 6), titles=p.titles(dict(c, base=c.get("base", a.base))), sid_days=c.get("sid_days", 0), key_days=c.get("key_days", 0), download=a.download)
             print(json.dumps(report))
             return
-        p.require(a.xray and a.sha256, "Укажите --xray и --sha256")
-        release = stage(a.xray, a.sha256)
+        if a.download:
+            p.require(not a.xray and not a.sha256, "Выберите загрузку или локальный Xray")
+            import setup_vless
+            with tempfile.TemporaryDirectory() as tmp:
+                release = stage(setup_vless.download(Path(tmp)), setup_vless.BINARY)
+        else:
+            p.require(a.xray and a.sha256, "Укажите --download или --xray и --sha256")
+            release = stage(a.xray, a.sha256)
         if not a.restore:
             c.update(initial(a, release / "xray"))
         ETC.mkdir(mode=0o700, exist_ok=True)
@@ -672,6 +785,8 @@ def main(a):
         cmd = a.cmd
     if cmd == "update":
         apply(c, stage(a.xray, a.sha256), recovering=recovering)
+    elif cmd == "settings":
+        settings(c, a)
     elif cmd == "remove":
         remove(c)
     elif cmd == "backup":
@@ -689,7 +804,7 @@ def main(a):
         restored["users"] = {k: u for k, u in restored["users"].items() if p.active(u)}
         summary = dict(withdraw=withdrawn(c, restored), grant_or_restore=withdrawn(restored, c))
         print(json.dumps(summary), file=sys.stderr)
-        nets = net.discover(restored, check_port=c["port"] != restored["port"])
+        nets = net.discover(restored, check_port=set(p.listeners(restored)) - set(p.listeners(c)))
         build(restored, nets, XR)
         if a.plan:
             return
@@ -718,19 +833,13 @@ def main(a):
             check(XR, data)
         print(json.dumps(data))
     else:
-        if cmd == "settings":
-            if all(getattr(a, k) is None for k in ("host", "port", "sni", "base")):
-                print(json.dumps({k: c.get(k) for k in ("host", "port", "sni", "base", "az", "vpn", "transit", "fake")}))
-                return
-            for k in ("host", "port", "sni", "base"):
-                if getattr(a, k) is not None:
-                    c[k] = a.base.rstrip("/") if k == "base" else getattr(a, k)
-        elif cmd == "add":
+        if cmd == "add":
             p.require(all(a.name.lower() != n.lower() for n in c["users"]), "Имя уже занято")
-            c["users"][a.name] = p.new_user(a.days)
+            c["users"][a.name] = dict(p.new_user(a.days), **options.defaults(c))
         elif cmd == "delete":
             del c["users"][a.name]
         elif cmd == "rotate":
+            c["users"][a.name].pop("legacy_links", None)
             c["users"][a.name]["token"] = secrets.token_hex(32)
         else:
             raise ValueError("Неизвестная команда")

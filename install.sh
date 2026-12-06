@@ -15,6 +15,9 @@
 #   2) затем поставь слой AmneziaWG:
 #        AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh)
 #
+# Отдельный модуль VLESS в полной копии alpha:
+#   --vless                     мастер установки в терминале
+#   --vless-settings            меню настроек или аргументы az-vless settings
 # Флаги слоя AmneziaWG:
 #   --awg31                     новый слой awg3 с RandomTrailers и DisableCookies
 #   --disable-cookies on|off|omit   для нового профиля. По умолчанию обе опции 3.1 включены
@@ -74,6 +77,12 @@ case "${1:-}" in
         shift
         module="$(dirname "${BASH_SOURCE[0]}")/vless/manage.py"
         [[ -f "$module" ]] || { echo "Для VLESS запустите install.sh из локальной копии alpha" >&2; exit 2; }
+        if [[ $# == 0 && -t 0 && ( -z $action || $action == settings ) ]]; then
+            exec python3 "$(dirname "$module")/setup_vless.py" "${action:-install}"
+        fi
+        if [[ $action == settings && -x /usr/local/bin/az-vless ]]; then
+            exec /usr/local/bin/az-vless settings "$@"
+        fi
         exec python3 "$module" "${action:-install}" "$@"
         ;;
 esac
@@ -985,6 +994,9 @@ menu_existing() {
     echo "   7) Посмотреть или сменить UDP-порты 2.0 и 3.1"
     echo "   8) Домен маскировки клиентов 3.1"
     echo "   9) Добавить отдельный профиль 3.1"
+    if [[ -f "$REPO_DIR/vless/setup_vless.py" ]]; then
+        echo "  10) VLESS Reality · установка и настройки"
+    fi
     echo "   0) Выход"
     local m b
     read -rp "Выбор [4]: " m
@@ -1026,6 +1038,13 @@ menu_existing() {
         7) python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --ports ;;
         8) python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --mimic31 ;;
         9) exec python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --add31 ;;
+        10)
+            [[ -f "$REPO_DIR/vless/setup_vless.py" ]] || { err "Нет модуля VLESS"; exit 2; }
+            if [[ -x /usr/local/bin/az-vless ]]; then
+                exec bash "$REPO_DIR/install.sh" --vless-settings
+            fi
+            exec bash "$REPO_DIR/install.sh" --vless
+            ;;
         4) exec bash "$REPO_DIR/update.sh" "$REPO_BRANCH" ;;
         0) log "Выход" ;;
         *) err "Неизвестный пункт"; exit 2 ;;

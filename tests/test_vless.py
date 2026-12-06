@@ -28,6 +28,8 @@ os.environ.update(AWG_BOT_TOKEN="123456:AAstub", AWG_BOT_ADMINS="42", AWG_SERVIC
 import awg_bot as bot
 import android_profile as android
 import feed
+import options
+import setup_vless
 import manage as m
 import network as n
 import profiles as p
@@ -421,6 +423,145 @@ class Profiles(unittest.TestCase):
               patch.object(bot, "main_menu", return_value="keyboard")):
             asyncio.run(bot.vl_name(msg, AsyncMock()))
             msg.answer.assert_awaited_with("home", parse_mode="HTML", reply_markup="keyboard")
+
+    def test_subscription_titles(self):
+        self.assertEqual(p.titles(self.c), dict(az="sub.example", both="sub.example + VPN"))
+        args = m.parser().parse_args(["settings", "--title", "Моя подписка"])
+        c = options.change(self.c, args, 1000)
+        self.assertEqual(p.titles(c)["both"], "Моя подписка + VPN")
+        self.assertEqual(len(p.titles(dict(c, title="x"*25))["both"]), 25)
+        for bad in ("x"*26, "header\r\nInjected", "x\x00y"):
+            args.title = bad
+            with self.assertRaises(ValueError):
+                options.change(self.c, args, 1000)
+
+    def test_simple_installer(self):
+        with (patch("builtins.input", side_effect=["vpn.example", "", "", ""]),
+              patch.object(options, "check_sni", return_value="TLSv1.3"),
+              patch.object(subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO())):
+            setup_vless.install()
+            run.assert_called_once()
+            args = run.call_args.args[0]
+            self.assertEqual(args[-1], "--plan")
+            self.assertIn("--download", args)
+            self.assertEqual(args[args.index("--port")+1], "443")
+            self.assertEqual(args[args.index("--sni")+1], options.DEFAULT_SNI)
+
+    def test_pinned_download_rejects_bad_archive(self):
+        with (tempfile.TemporaryDirectory() as d, patch.object(subprocess, "run"),
+              patch("platform.system", return_value="Linux"), patch("platform.machine", return_value="x86_64")):
+            (Path(d)/"xray.zip").write_bytes(b"invalid")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                setup_vless.download(Path(d))
+            self.assertFalse((Path(d)/"xray").exists())
+
+    def test_settings_preserve_profiles_and_urls(self):
+        c, u = self.c, self.u
+        def change(*args):
+            return options.change(c, m.parser().parse_args(["settings", *args]), 1000)
+        before = m.build(c, [c["fake"]], None, verify=False)
+        updated = change("--fingerprint", "safari", "--happ-fingerprint", "chrome", "--sniffing", "off")
+        after = m.build(updated, [c["fake"]], None, verify=False)
+        self.assertEqual(before[m.FEED], after[m.FEED])
+        self.assertEqual(before[m.SERVER], after[m.SERVER])
+        self.assertEqual(c["users"], updated["users"])
+        for mode in p.SNIFFING:
+            updated = change("--fingerprint", "safari", "--happ-fingerprint", "chrome",
+                             "--sniffing", mode, "--existing")
+            user = updated["users"]["alice"]
+            self.assertEqual(m.happ_az_path(c, u), m.happ_az_path(updated, user))
+            data = json.loads(m.build(updated, [c["fake"]], None, verify=False)[m.FEED])
+            classic = feed.render(data, data["/" + u["token"]])
+            self.assertEqual(feed.reality(classic)["fingerprint"], "safari")
+            self.assertEqual(classic["inbounds"][0].get("sniffing"), p.sniff(mode))
+            self.assertIn("fp=safari", p.link(updated, user, "alice"))
+            pair = feed.render(data, data[m.mobile_path(c, u, "happ")])
+            self.assertEqual(feed.render(data, data[m.happ_az_path(c, u)]), pair[:1])
+            for profile in pair:
+                self.assertEqual(feed.reality(profile)["fingerprint"], "chrome")
+            for inbound in pair[0]["inbounds"]:
+                self.assertEqual(inbound["sniffing"], p.sniff(mode, fake=True))
+                self.assertIn("fakedns", inbound["sniffing"]["destOverride"])
+            for inbound in pair[1]["inbounds"]:
+                self.assertEqual(inbound.get("sniffing"), p.sniff(mode))
+            android.happ_pair(android.android(classic, "happ"), p.client(updated, user, "vpn", []))
+            for target in ("v2rayng", "v2rayng-tun"):
+                self.assertEqual(feed.render(data, data[m.mobile_path(c, u, target)]),
+                                 android.android(classic, target))
+
+    def test_retained_endpoints_and_rotation(self):
+        def change(c, *args):
+            return options.change(c, m.parser().parse_args(["settings", *args]), 1000)
+        c = change(self.c, "--port", "443", "--sni", "new.example", "--sid-days", "30")
+        self.assertEqual(p.listeners(c), [443, 38443])
+        self.assertEqual(units.units(c)[m.ENTRY].count("ListenStream="), 2)
+        self.assertEqual(p.reality(c, True)["realitySettings"]["serverNames"], ["new.example", "tls.example"])
+        self.assertNotIn(c["sid"], json.dumps(options.summary(c)))
+        server = p.server(c)
+        new = change(c, "--rotate-sid")
+        self.assertEqual(server, p.server(new))
+        self.assertNotEqual(c["sid"], new["sid"])
+        self.assertIn(c["sid"], p.short_ids(new))
+        self.assertEqual(new["sid_due"], 1000 + 30 * 86400)
+        self.assertEqual(change(new, "--sid-days", "0")["sid_due"], 0)
+        self.assertEqual(p.listeners(change(new, "--port", "38443")), [38443, 443])
+        self.assertEqual(p.listeners(change(new, "--retire", "ports")), [443])
+        self.assertNotIn(c["sid"], p.short_ids(change(new, "--retire", "ids")))
+        self.assertNotIn("old_sni", change(new, "--retire", "sni"))
+        for args in (("--port", "18089"), ("--sid-days", "-1"), ("--key-days", "-1"), ("--update-hours", "0"), ("--sni", "invalid/name"), ("--existing",)):
+            with self.assertRaises(ValueError):
+                change(c, *args)
+
+    def test_settings_confirmation(self):
+        with (tempfile.TemporaryDirectory() as d, patch.object(m, "STATE", Path(d)/"state"),
+              patch.object(m, "CONFIRM", Path(d)/"tickets"), patch.object(n, "discover", return_value=[]),
+              patch.object(m, "build"), patch.object(m, "apply") as apply):
+            m.write(m.STATE, m.encode(self.c))
+            def settings(*args):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    m.settings(self.c, m.parser().parse_args(["settings", *args]))
+                return json.loads(out.getvalue())
+            self.assertTrue(settings("--port", "443", "--plan")["restart"])
+            apply.assert_not_called()
+            token = settings("--port", "443", "--prepare", "42")["nonce"]
+            with self.assertRaises(ValueError):
+                settings("--confirm", token, "--admin", "43")
+            token = settings("--port", "443", "--prepare", "42")["nonce"]
+            m.write(m.STATE, m.encode(self.c))
+            with self.assertRaises(ValueError):
+                settings("--confirm", token, "--admin", "42")
+            token = settings("--port", "443", "--prepare", "42")["nonce"]
+            apply.assert_not_called()
+            settings("--confirm", token, "--admin", "42")
+            self.assertEqual(apply.call_args.args[0]["port"], 443)
+            with self.assertRaises(FileNotFoundError):
+                settings("--confirm", token, "--admin", "42")
+
+    def test_key_plan_and_schedule(self):
+        args = m.parser().parse_args(["settings", "--rotate-keys", "--plan"])
+        target = options.change(self.c, args, 1000)
+        self.assertEqual(target, self.c)
+        self.assertTrue(options.impact(self.c, target, args)["confirm"])
+        self.assertNotIn(self.c["private"], json.dumps(options.summary(target)))
+        options.key_schedule(target, 7, 1000)
+        self.assertEqual(target["key_due"], 1000 + 7 * 86400)
+        options.key_schedule(target, 0, 1000)
+        self.assertEqual(target["key_due"], 0)
+        with tempfile.TemporaryDirectory() as d, patch.object(options, "MANAGED", Path(d)/"base"):
+            self.assertFalse(options.certificate(self.c)["managed"])
+
+    def test_settings_bot_preview(self):
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), answer=AsyncMock())
+        cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
+        report = dict(options.summary(self.c), nonce="b"*32)
+        with patch.object(bot, "vl_call", AsyncMock(return_value=report)) as call, patch.object(bot, "kb", lambda x: x):
+            asyncio.run(bot.vl_menu(cb, AsyncMock(), "future:sniffing:off"))
+            call.assert_awaited_once_with("settings", "--sniffing", "off", "--prepare", "42")
+            self.assertIn("vl:save:", str(msg.answer.await_args.kwargs))
+            self.assertNotIn(self.c["sid"], str(msg.answer.await_args))
+            msg.chat.type = "group"
+            asyncio.run(bot.vl_menu(cb, AsyncMock(), "save:" + "b"*32))
+            self.assertEqual(call.await_count, 1)
 
     def test_live_acl(self):
         server = p.server(self.c)
