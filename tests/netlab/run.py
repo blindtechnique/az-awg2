@@ -69,7 +69,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="az-lab-") as tmp:
         image = build(Path(tmp), case)
     # No host mounts, Docker socket, published ports, credentials or external network.
-    docker = ["docker", "run", "--rm", "--network=none", "--cap-add=NET_ADMIN",
+    # Do not inherit the runner's unreachable DNS in the offline namespaces.
+    docker = ["docker", "run", "--rm", "--network=none", "--dns=127.0.0.1", "--dns-search=.", "--cap-add=NET_ADMIN",
               "--cap-add=SYS_ADMIN", "--security-opt=apparmor=unconfined", "--device=/dev/net/tun",
               "--sysctl=net.ipv4.conf.default.route_localnet=1"]
     if case == "standard":
