@@ -53,6 +53,7 @@ def validate(c):
     for name, user in c["users"].items():
         require(re.fullmatch(NAME, name) and type(user["expires"]) is int
                 and re.fullmatch("[a-f0-9]{64}", user["token"]), "Некорректный клиент")
+        require(user.get("happ_fingerprint", "chrome") in ("chrome", "firefox"), "Некорректный TLS-профиль Happ")
         require(user["token"] not in tokens, "Повтор токена")
         tokens.add(user["token"])
         for mode in MODES:
@@ -64,6 +65,7 @@ def validate(c):
 def new_user(days=0):
     require(0 <= days <= 36500, "Срок от 0 до 36500 дней")
     return dict(az=str(uuid.uuid4()), vpn=str(uuid.uuid4()), token=secrets.token_hex(32),
+                happ_fingerprint="firefox",
                 expires=int(time.time()) + days * 86400 if days else 0)
 
 

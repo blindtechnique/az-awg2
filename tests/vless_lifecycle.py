@@ -1,6 +1,7 @@
 """Exercise installed CLI and real namespace/Xray in vless_lab's disposable container.
 Only the service manager is simulated. No host mounts are writable.
 """
+import copy
 import hashlib
 import json
 import os
@@ -180,8 +181,12 @@ def exercise(tmp, ips, sessions, app_dns):
     assert get(keys["happ"], "HEAD").endswith(b"\r\n\r\n")
     assert b"404" in get("happ-" + token)
     az, vpn = json.loads(body)
-    assert az["outbounds"][0] == first["az"]["outbounds"][0]
-    assert vpn["outbounds"][0] == first["vpn"]["outbounds"][0]
+    for mode, profile in (("az", az), ("vpn", vpn)):
+        expected = copy.deepcopy(first[mode]["outbounds"][0])
+        reality = expected["streamSettings"]["realitySettings"]
+        assert reality["fingerprint"] == "chrome"
+        reality["fingerprint"] = "firefox"
+        assert profile["outbounds"][0] == expected
     for target in ("v2rayng", "v2rayng-tun"):
         assert json.loads(get(keys[target]).split(b"\r\n\r\n", 1)[1]) == json.loads(
             run(ctl, "export", "alice", "--android", target))

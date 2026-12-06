@@ -271,6 +271,7 @@ class Profiles(unittest.TestCase):
 
     def test_happ_experiments_are_per_subscription(self):
         c = self.c
+        del c["users"]["alice"]["happ_fingerprint"]  # pre-upgrade account
         c["users"]["bob"] = p.new_user()
         data = json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
         path = m.mobile_path(c, c["users"]["alice"], "happ")
@@ -298,6 +299,12 @@ class Profiles(unittest.TestCase):
                     self.assertEqual(reality["fingerprint"], fp)
                     reality["fingerprint"] = "chrome"
                     self.assertEqual(trial, source)
+            feed.toggle("alice", "firefox", tls=True)
+            feed.select_experiments(data, folder)
+            limited = feed.render(data, data[path])
+            self.assertEqual(limited[:4], baseline)
+            self.assertEqual([feed.reality(x)["fingerprint"] for x in limited[4:]], ["firefox"] * 2)
+            self.assertEqual(len(limited), 6)
             feed.toggle("alice", "off", tls=True)
             feed.select_experiments(data, folder)
             self.assertEqual(feed.render(data, data[path]), baseline)
@@ -336,10 +343,16 @@ class Profiles(unittest.TestCase):
                 self.assertNotIn(user["token"], path)
                 result = feed.render(data, data[path])
                 az = result[0] if target == "happ" else result
-                self.assertEqual(az, android.android(classic, target))
-                self.assertNotIn(user["vpn"], str(az))
+                expected = android.android(classic, target)
                 if target == "happ":
-                    self.assertEqual(result, android.happ_pair(az, p.client(c, user, "vpn", [])))
+                    pair = android.happ_pair(expected, p.client(c, user, "vpn", []))
+                    for profile in pair:
+                        feed.reality(profile)["fingerprint"] = "firefox"
+                    self.assertEqual(result, pair)
+                    self.assertEqual(feed.tls_trials(*result, mode="firefox"), [])
+                else:
+                    self.assertEqual(az, expected)
+                self.assertNotIn(user["vpn"], str(az))
                 for other in c["users"].values():
                     if other != user:
                         self.assertNotIn(other["az"], str(result))

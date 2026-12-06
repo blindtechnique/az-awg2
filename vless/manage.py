@@ -159,6 +159,9 @@ def mobile_feed(c, classic, feed):
             item = dict(target=target, expires=user["expires"], uid=user["az"])
             if target == "happ":
                 item["vpn"] = user["vpn"]
+                # Old accounts and their URLs retain their original TLS settings.
+                if "happ_fingerprint" in user:
+                    item["happ_fingerprint"] = user["happ_fingerprint"]
             feed[mobile_path(c, user, target)] = item
 
 

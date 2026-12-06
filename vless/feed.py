@@ -29,15 +29,21 @@ def experiments(az, vpn):
     return [tcp, mobile]
 
 
-def tls_trials(az, vpn):
+def reality(profile):
+    return profile["outbounds"][0]["streamSettings"]["realitySettings"]
+
+
+def tls_trials(az, vpn, mode="on"):
     """Compare bundled TLS implementations without changing the two originals."""
     result = []
-    for fingerprint in ("firefox", "safari"):
+    choices = ("firefox",) if mode == "firefox" else ("chrome", "firefox", "safari")
+    for fingerprint in choices:
+        if fingerprint == reality(az)["fingerprint"]:
+            continue
         for original, title in ((az, "AntiZapret"), (vpn, "VPN")):
             profile = copy.deepcopy(original)
             profile["remarks"] = f"{title} {fingerprint.title()} (test)"
-            stream = profile["outbounds"][0]["streamSettings"]
-            stream["realitySettings"]["fingerprint"] = fingerprint
+            reality(profile)["fingerprint"] = fingerprint
             result.append(profile)
     return result
 
@@ -53,7 +59,7 @@ def select_experiments(data, folder):
         if item.get("target") == "happ":
             key = selector(path)
             item["experiments"] = key in enabled
-            item["tls_trial"] = key + ".tls" in enabled
+            item["tls_trial"] = "firefox" if key + ".firefox" in enabled else key + ".tls" in enabled
 
 
 def toggle(name, action, *, tls=False):
@@ -65,12 +71,17 @@ def toggle(name, action, *, tls=False):
         raise SystemExit("No active Happ subscription")
     path = "/" + urlsplit(links["happ"]).path.rsplit("/", 1)[-1]
     folder = ETC / "happ-experiments"
-    marker = folder / (selector(path) + (".tls" if tls else ""))
-    if action == "on":
+    key = selector(path)
+    if action not in ("on", "off") and not (tls and action == "firefox"):
+        raise SystemExit("Unknown Happ selection")
+    suffixes = (".tls", ".firefox") if tls else ("",)
+    selected = ".firefox" if action == "firefox" else suffixes[0]
+    if action != "off":
         folder.mkdir(mode=0o700, exist_ok=True)
-        marker.touch(mode=0o600)
-    else:
-        marker.unlink(missing_ok=True)
+        (folder / (key + selected)).touch(mode=0o600)
+    for suffix in suffixes:
+        if action == "off" or suffix != selected:
+            (folder / (key + suffix)).unlink(missing_ok=True)
     print("Happ TLS" if tls else "Happ experiments", action)
 
 
@@ -89,10 +100,13 @@ def render(data, item):
     if target == "happ":
         vpn = with_id(templates["vpn"], item["vpn"])
         result = [az, vpn]
+        if "happ_fingerprint" in item:
+            for profile in result:
+                reality(profile)["fingerprint"] = item["happ_fingerprint"]
         if item.get("experiments"):
             result.extend(experiments(az, vpn))
         if item.get("tls_trial"):
-            result.extend(tls_trials(az, vpn))
+            result.extend(tls_trials(az, vpn, item["tls_trial"]))
         return result
     return az
 
@@ -158,7 +172,7 @@ def preview(path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] in ("--happ-experiments", "--happ-tls") and sys.argv[3] in ("on", "off"):
+    if len(sys.argv) == 4 and sys.argv[1] in ("--happ-experiments", "--happ-tls"):
         toggle(sys.argv[2], sys.argv[3], tls=sys.argv[1] == "--happ-tls")
         sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--preview":
@@ -170,7 +184,7 @@ if __name__ == "__main__":
     import pwd
 
     if len(sys.argv) != 1:
-        raise SystemExit("Usage: feed.py (--happ-experiments | --happ-tls) NAME on|off")
+        raise SystemExit("Usage: feed.py --happ-experiments NAME on|off or --happ-tls NAME on|firefox|off")
     data = json.loads((ETC / "feed.json").read_bytes())
     select_experiments(data, ETC / "happ-experiments")
     nobody = pwd.getpwnam("nobody")
