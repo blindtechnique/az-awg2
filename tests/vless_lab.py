@@ -28,6 +28,8 @@ tmp = Path(tempfile.mkdtemp())
 os.chdir(tmp)
 procs = []
 real = "93.184.216.34"
+from vless_warp import SOURCE, AZ, BUSY, EXPECTED
+
 fake = "198.18.0.7"
 ns = ["ip", "netns", "exec", n.NS]
 wan = ["ip", "netns", "exec", "wan"]
@@ -228,16 +230,16 @@ table ip antizapret {
  map mapping { type ipv4_addr : ipv4_addr; elements = { 198.18.0.7 : 93.184.216.34 }; }
  chain mapping_hook {
   type nat hook prerouting priority -50; policy accept;
-  ip saddr 10.28.0.0/15 ip daddr 198.18.0.0/15 dnat to ip daddr map @mapping
+  ip saddr SOURCE_POOL ip daddr 198.18.0.0/15 dnat to ip daddr map @mapping
  }
 }
-""")
+""".replace("SOURCE_POOL", SOURCE))
     for proto in ("tcp", "udp"):
-        run("iptables", "-A", "INPUT", "-s", "10.28.0.0/15", "-p", proto, "!", "--dport", "53", "-j", "DROP")
-        run("iptables", "-t", "nat", "-A", "PREROUTING", "-s", "10.29.0.0/16", "-p", proto,
+        run("iptables", "-A", "INPUT", "-s", SOURCE, "-p", proto, "!", "--dport", "53", "-j", "DROP")
+        run("iptables", "-t", "nat", "-A", "PREROUTING", "-s", AZ, "-p", proto,
             "--dport", "53", "-j", "DNAT", "--to-destination", "127.1.1.1")
     run("ip", "link", "add", "awg-fixture", "type", "dummy")
-    run("ip", "addr", "add", "10.29.240.1/24", "dev", "awg-fixture")
+    run("ip", "addr", "add", BUSY + "/24", "dev", "awg-fixture")
     run("ip", "link", "set", "awg-fixture", "up")
     before = run("nft", "list", "table", "ip", "antizapret")
     n.IPS = tmp / "ips"
@@ -272,7 +274,7 @@ table ip conflict {
     else:
         raise AssertionError("Missed named NAT set")
     run("nft", "delete", "table", "ip", "conflict")
-    assert c["az"] == "10.29.239.0/24"
+    assert c["az"] == EXPECTED
     c["users"]["alice"] = u = p.new_user()
     for name, data in units.units(c).items():
         (tmp / name).write_text(data.replace(units.CTL, "/bin/true").replace(units.ROOT + "/xray", str(m.XR)))
@@ -407,7 +409,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     for exchange in sessions:
         exchange()
     assert before == run("nft", "list", "table", "ip", "antizapret")
-    assert "10.29.240.1" in run("ip", "addr", "show", "awg-fixture")
+    assert BUSY in run("ip", "addr", "show", "awg-fixture")
     assert not any(n.present())
     print("Stats, cleanup and existing interface OK")
     from vless_lifecycle import exercise

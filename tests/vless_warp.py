@@ -3,9 +3,18 @@ Real netfilter marking, policy routing and SNAT. A veth models the WARP link.
 """
 from contextlib import contextmanager
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
+
+
+# Reverse the usual AZ/VPN order and use smaller pools in the second run.
+CUSTOM = os.getenv("AZ_TEST_CUSTOM_POOLS") == "1"
+SOURCE = "10.74.0.0/17" if CUSTOM else "10.28.0.0/15"
+AZ = "10.74.0.0/18" if CUSTOM else "10.29.0.0/16"
+BUSY = "10.74.63.1" if CUSTOM else "10.29.240.1"
+EXPECTED = "10.74.62.0/24" if CUSTOM else "10.29.239.0/24"
 
 
 def nft(text):
@@ -15,7 +24,7 @@ def nft(text):
 @contextmanager
 def legacy_mapping(run, on_mixed=None):
     saved = run("nft", "list", "table", "ip", "antizapret")
-    match = ["PREROUTING", "-s", "10.28.0.0/15", "-d", "198.18.0.0/15", "-j"]
+    match = ["PREROUTING", "-s", SOURCE, "-d", "198.18.0.0/15", "-j"]
     tables = (("nat", "ANTIZAPRET-MAPPING"), ("mangle", "ANTIZAPRET-WARP"))
     for table, chain in tables:
         run("iptables", "-t", table, "-N", chain)
@@ -50,8 +59,8 @@ def exercise(run, fails, ctl, login, profiles, sessions):
     run(*other, "ip", "link", "set", "eth0", "up")
     run(*other, "ip", "addr", "add", real + "/32", "dev", "lo")
     route = ["default", "via", "172.16.0.1", "dev", dev, "table", "13335"]
-    policy = ["from", "10.29.0.0/16", "fwmark", "2", "lookup", "13335", "priority", "10000"]
-    snat = ["POSTROUTING", "-s", "10.29.0.0/16", "-o", dev, "-m", "mark", "--mark", "0x2",
+    policy = ["from", AZ, "fwmark", "2", "lookup", "13335", "priority", "10000"]
+    snat = ["POSTROUTING", "-s", AZ, "-o", dev, "-m", "mark", "--mark", "0x2",
             "-j", "SNAT", "--to-source", "172.16.0.2"]
     run("ip", "route", "add", *route)
     run("ip", "rule", "add", *policy)
@@ -116,8 +125,8 @@ add element ip antizapret mapping { 198.18.0.10 : 93.184.216.34 }
 add set ip antizapret warp { type ipv4_addr; }
 add element ip antizapret warp { 198.18.0.10 }
 add chain ip antizapret warp_hook { type filter hook prerouting priority -150; }
-add rule ip antizapret warp_hook ip saddr 10.29.0.0/16 ip daddr 198.18.0.0/15 ip daddr @warp meta mark set 0x2
-""")
+add rule ip antizapret warp_hook ip saddr AZ_POOL ip daddr 198.18.0.0/15 ip daddr @warp meta mark set 0x2
+""".replace("AZ_POOL", AZ))
             check("nft-map", "warp_hook")
             run("nft", "delete", "table", "ip", "antizapret")
             nft(saved)

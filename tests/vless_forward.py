@@ -1,6 +1,7 @@
 """Offline forwarding matrix. The veth represents traffic after AWG decryption."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -63,46 +64,73 @@ def connect(ip):
         return sock.connect_ex((ip, 14443)) == 0
 
 
-def stock(prefix, op):
+def stock(source, az, vpn, op):
     for proto in ("tcp", "udp"):
-        run("iptables", "-t", "nat", op, "PREROUTING", "-s", prefix + ".29.0.0/16", "-p", proto,
+        run("iptables", "-t", "nat", op, "PREROUTING", "-s", az, "-p", proto,
             "--dport", "53", "-j", "DNAT", "--to-destination", "127.1.1.1")
-        run("iptables", op, "INPUT", "-s", prefix + ".28.0.0/15", "-p", proto, "!", "--dport", "53", "-j", "DROP")
-    run("iptables", "-t", "nat", op, "POSTROUTING", "-o", "outside", "-s", prefix + ".28.0.0/15", "-j", "MASQUERADE")
+        if vpn:
+            run("iptables", "-t", "nat", op, "PREROUTING", "-s", vpn, "-p", proto,
+                "--dport", "53", "-j", "DNAT", "--to-destination", "127.2.2.2")
+        run("iptables", op, "INPUT", "-s", source, "-p", proto, "!", "--dport", "53", "-j", "DROP")
+    run("iptables", "-t", "nat", op, "POSTROUTING", "-o", "outside", "-s", source, "-j", "MASQUERADE")
 
 
-def exercise(prefix, fake, backend):
-    client = pair("postawg", "az-awg-test", prefix + ".29.9.1", prefix + ".29.9.2")
+def exercise(source, az, vpn, fake, backend):
+    pool = ipaddress.ip_network(az)
+    mapped = str(ipaddress.ip_network(fake)[7])
+    client = pair("postawg", "az-awg-test", str(pool[1]), str(pool[2]))
     nat = ["iptables", "-t", "nat"]
-    jump = ["PREROUTING", "-s", prefix + ".28.0.0/15", "-d", fake + ".0.0/15", "-j", "ANTIZAPRET-MAPPING"]
+    jump = ["PREROUTING", "-s", source, "-d", fake, "-j", "ANTIZAPRET-MAPPING"]
     if backend == "iptables-chain":
         run(*nat, "-N", "ANTIZAPRET-MAPPING")
         run(*nat, "-A", *jump)
-        run(*nat, "-A", "ANTIZAPRET-MAPPING", "-d", fake + ".0.7", "-j", "DNAT",
+        run(*nat, "-A", "ANTIZAPRET-MAPPING", "-d", mapped, "-j", "DNAT",
             "--to-destination", "93.184.216.34")
     else:
         run("nft", "-f", "-", data=f"""
 table ip antizapret {{
- map mapping {{ type ipv4_addr : ipv4_addr; elements = {{ {fake}.0.7 : 93.184.216.34 }}; }}
+ map mapping {{ type ipv4_addr : ipv4_addr; elements = {{ {mapped} : 93.184.216.34 }}; }}
  chain mapping_hook {{
   type nat hook prerouting priority -50; policy accept;
-  ip saddr {prefix}.28.0.0/15 ip daddr {fake}.0.0/15 dnat to ip daddr map @mapping
+  ip saddr {source} ip daddr {fake} dnat to ip daddr map @mapping
  }}
 }}
 """)
-    stock(prefix, "-A")
+    stock(source, az, vpn, "-A")
+    net.SERVICES.write_text("AZ_SUBNET='192.168.252.0/22'\n" if vpn else "")
     net.IPS = Path("/tmp/ips")
-    net.IPS.write_text(", " + fake + ".0.0/15")
+    net.IPS.write_text(", " + fake)
     c = {"port": 8443}
     report = {}
     net.discover(c, fresh=True, report=report)
     assert report["backend"] == backend and report["warp"]["policies"] == []
+    assert report["pools"]["az"] == az and report["source_pool"] == source
+    if vpn:
+        assert report["pools"]["vpn"] == vpn
+        assert c["transit"].startswith("172.31.")
+        assert c["az"] == "192.168.251.0/24"  # .252 through .255 reserved by inactive AWG
+        before = dict(c)
+        net.discover(c)
+        assert c == before
+        # A changed AWG reservation must stop discovery, never renumber
+        # the installed VLESS pair or rewrite the AWG configuration.
+        saved = net.SERVICES.read_text()
+        collision = saved + "AZ31_SUBNET=192.168.251\n"
+        net.SERVICES.write_text(collision)
+        try:
+            net.discover(c)
+        except ValueError as exc:
+            assert "VLESS az" in str(exc)
+        else:
+            raise AssertionError("Accepted overlapping AWG reservation")
+        assert c == before and net.SERVICES.read_text() == collision
+        net.SERVICES.write_text(saved)
     ns = ["ip", "netns", "exec", net.NS]
 
     def fetch(vless):
         cmd = ns if vless else client
         bind = ["--interface", addr(c, "az")] if vless else []
-        run(*cmd, "curl", "-fsS", "--max-time", "4", *bind, "http://" + fake + ".0.7:8080/")
+        run(*cmd, "curl", "-fsS", "--max-time", "4", *bind, f"http://{mapped}:8080/")
 
     fetch(False)
     net.up(c)
@@ -113,7 +141,7 @@ table ip antizapret {{
             list(pool.map(fetch, [False, True] * 12))
     net.down()
     fetch(False)
-    print(backend, prefix, fake, "forwarding before/during/after, concurrent flows and isolated ingress OK")
+    print(backend, source, fake, "forwarding before/during/after, concurrent flows and isolated ingress OK")
     run("ip", "netns", "del", "postawg")
     if backend == "iptables-chain":
         run(*nat, "-D", *jump)
@@ -121,7 +149,7 @@ table ip antizapret {{
         run(*nat, "-X", "ANTIZAPRET-MAPPING")
     else:
         run("nft", "delete", "table", "ip", "antizapret")
-    stock(prefix, "-D")
+    stock(source, az, vpn, "-D")
 
 
 if __name__ == "__main__":
@@ -131,6 +159,10 @@ if __name__ == "__main__":
     run("ip", "link", "set", "lo", "up")
     wan = pair("wan", "outside", "93.184.216.1", "93.184.216.34")
     with listener(wan, "8080"):
-        for case in [("10", "10.30"), ("172", "172.30"), ("172", "198.18")]:
+        net.SERVICES = Path("/tmp/services.env")
+        for case in [("10.28.0.0/15", "10.29.0.0/16", None, "10.30.0.0/15"),
+                     ("172.28.0.0/15", "172.29.0.0/16", None, "172.30.0.0/15"),
+                     ("172.28.0.0/15", "172.29.0.0/16", None, "198.18.0.0/15"),
+                     ("192.168.224.0/19", "192.168.240.0/20", "192.168.228.0/22", "10.97.64.0/18")]:
             for backend in ("nft-map", "iptables-chain"):
                 exercise(*case, backend)

@@ -20,6 +20,9 @@ def arguments(a, install=False):
         a.add_argument("--" + key)
     a.add_argument("--port", type=int)
     a.add_argument("--update-hours", type=int, help="Интервал обновления подписок в часах, по умолчанию 6")
+    a.add_argument("--happ-flag", help="Один значок для обеих строк Happ, например CZ. Минус убирает флаг")
+    a.add_argument("--happ-az-flag", help="Значок AntiZapret в Happ, например EE или 🇪🇪")
+    a.add_argument("--happ-vpn-flag", help="Значок VPN (full) в Happ, например RU или 🇷🇺")
     a.add_argument("--title", help="Название подписки до 25 символов. Пустая строка возвращает домен")
     a.add_argument("--fingerprint", choices=p.FINGERPRINTS, help="uTLS обычных профилей и v2rayNG")
     a.add_argument("--happ-fingerprint", choices=p.FINGERPRINTS, help="uTLS подписки Happ")
@@ -38,6 +41,20 @@ def arguments(a, install=False):
     a.add_argument("--prepare", type=int, help="Подготовить подтверждение для администратора Telegram")
     a.add_argument("--confirm")
     a.add_argument("--admin", type=int)
+
+
+def set_flags(c, args):
+    for mode in p.MODES:
+        key = f"happ_{mode}_flag"
+        value = getattr(args, key, None)
+        if value is None:
+            value = getattr(args, "happ_flag", None)
+        if value is not None:
+            c[key] = p.happ_flag(value)
+
+
+def flags(c):
+    return {mode: p.happ_flag(c.get(f"happ_{mode}_flag", "")) for mode in p.MODES}
 
 
 def defaults(c):
@@ -82,6 +99,7 @@ def change(old, a, now):
         c["update_hours"] = a.update_hours
     if a.title is not None:
         c["title"] = a.title.strip()
+    set_flags(c, a)
     explicit = {k: getattr(a, k) for k in p.DEFAULTS if getattr(a, k) is not None}
     c.update(explicit)
     if a.existing:
@@ -105,6 +123,7 @@ def summary(c):
     due = c.get("sid_due", 0)
     return dict(**{k: c[k] for k in ("host", "port", "sni", "base", "az", "vpn", "transit", "fake")},
                 **defaults(c), titles=p.titles(c), automatic_title=not c.get("title"),
+                happ_flags=flags(c),
                 old_ports=c.get("old_ports", []), old_sni=c.get("old_sni", []),
                 sid_label=hashlib.sha256(c["sid"].encode()).hexdigest()[:8],
                 old_ids=len(c.get("old_ids", [])), reserve=len(c.get("next_ids", [])),
@@ -141,6 +160,8 @@ def impact(old, c, a):
         notes.append("Интервал вступит в силу при следующем обновлении подписки. Телефон может отложить фоновое обновление.")
     if a.title is not None:
         notes.append("Название обновится при загрузке подписки, если приложение принимает заголовок Profile-Title. Ссылки сохраняются.")
+    if flags(old) != flags(c):
+        notes.append("Обновите подписку в Happ для смены значков. Адреса и маршруты остаются прежними.")
     if a.rotate_sid:
         notes.append("Новый Short ID попадёт в выдачу. Прежние ID сохраняются до явного удаления.")
     if c.get("sid_days") and a.sid_days:

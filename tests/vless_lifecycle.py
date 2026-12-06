@@ -195,6 +195,15 @@ def exercise(tmp, ips, sessions, app_dns):
     assert b"Profile-Title: sub.example + VPN" in combined
     az, vpn = json.loads(combined.split(b"\r\n\r\n", 1)[1])
     assert restricted == az
+    assert [az["remarks"], vpn["remarks"]] == ["AntiZapret", "VPN (full)"]
+    run(ctl, "settings", "--happ-az-flag", "EE", "--happ-vpn-flag", "RU")
+    flagged = json.loads(get(full_key).split(b"\r\n\r\n", 1)[1])
+    assert flagged == [dict(az, remarks="🇪🇪 AntiZapret"), dict(vpn, remarks="🇷🇺 VPN (full)")]
+    assert json.loads(get(keys["happ"]).split(b"\r\n\r\n", 1)[1]) == flagged[:1]
+    assert json.loads(run(ctl, "export", "alice", "--android", "happ"))["remarks"] == "🇪🇪 AntiZapret"
+    run(ctl, "settings", "--happ-flag=-")
+    assert get(full_key).split(b"\r\n\r\n", 1)[1] == combined.split(b"\r\n\r\n", 1)[1]
+    assert invocation.read_text() == before_export
     import base64
     title = "Мой VPN"
     run(ctl, "settings", "--title", title, "--update-hours", "1")
@@ -420,7 +429,7 @@ m.main(m.parser().parse_args(['delete', 'alice']))
             # can all differ. Model an existing provider SNAT in the lab only.
             outgoing = "93.184.216.2"
             nat = ["iptables", "-t", "nat"]
-            rule = ["POSTROUTING", "-s", "10.28.0.0/15", "-o", "outside",
+            rule = ["POSTROUTING", "-s", vless_warp.SOURCE, "-o", "outside",
                     "-j", "SNAT", "--to-source", outgoing]
             run("ip", "addr", "add", outgoing + "/32", "dev", "outside")
             try:

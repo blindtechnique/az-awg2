@@ -26,9 +26,9 @@ def happ_inbounds(cfg):
     cfg["inbounds"].append(http)
 
 
-def happ_vpn(classic):
+def happ_vpn(classic, flag=""):
     cfg = copy.deepcopy(classic)
-    cfg["remarks"] = "VPN (full)"
+    cfg["remarks"] = p.happ_name("VPN (full)", flag)
     happ_inbounds(cfg)
     return cfg
 
@@ -47,7 +47,7 @@ def local_pool(routes, host):
     raise PoolConflict("Оба пула Android FakeDNS пересекаются с маршрутами или адресом сервера")
 
 
-def android(classic, target):
+def android(classic, target, flag=""):
     p.require(target in TARGETS, "Неизвестный клиент Android")
     cfg = copy.deepcopy(classic)
     # Only transform our unedited AZ export. Reject VPN, bundles, custom rules
@@ -71,7 +71,7 @@ def android(classic, target):
         raise ValueError("Нужен исходный JSON AntiZapret из export") from exc
 
     pool = local_pool(routes, c["host"])
-    cfg["remarks"] = "AntiZapret Android (" + target + ")"
+    cfg["remarks"] = p.happ_name("AntiZapret", flag) if target == "happ" else "AntiZapret Android (" + target + ")"
     sniff = p.sniff(mode, fake=True)
     cfg["inbounds"][0].update(tag="socks", sniffing=sniff)
     if target == "happ":
@@ -100,7 +100,7 @@ def android(classic, target):
     return cfg
 
 
-def happ_pair(az, vpn):
+def happ_pair(az, vpn, flag=""):
     """Accept only a matching unmodified full VPN export, never arbitrary files."""
     try:
         expected = dict(log=az["log"], inbounds=[dict(listen="127.0.0.1", port=10808,
@@ -118,7 +118,7 @@ def happ_pair(az, vpn):
         p.require(vpn == expected, "Параметры сервера не совпадают")
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise ValueError("Нужен исходный VPN JSON того же сервера") from exc
-    return [az, happ_vpn(vpn)]
+    return [az, happ_vpn(vpn, flag)]
 
 
 def main():
@@ -127,13 +127,20 @@ def main():
     parser.add_argument("target", choices=TARGETS)
     parser.add_argument("output", type=Path)
     parser.add_argument("--vpn", type=Path, help="Добавить полный VPN в JSON-массив подписки Happ")
+    parser.add_argument("--happ-flag", default="", help="Флаг профилей Happ, например CZ или 🇨🇿")
+    parser.add_argument("--happ-az-flag", help="Значок AntiZapret")
+    parser.add_argument("--happ-vpn-flag", help="Значок VPN (full)")
     args = parser.parse_args()
+    if (args.happ_flag or args.happ_az_flag or args.happ_vpn_flag) and args.target != "happ":
+        parser.error("Значки доступны только для Happ")
+    if args.happ_vpn_flag and not args.vpn:
+        parser.error("--happ-vpn-flag требует --vpn")
     if args.vpn and args.target != "happ":
         parser.error("--vpn доступен только для happ")
     try:
-        cfg = android(json.loads(args.classic.read_text(encoding="utf-8-sig")), args.target)
+        cfg = android(json.loads(args.classic.read_text(encoding="utf-8-sig")), args.target, args.happ_az_flag or args.happ_flag)
         if args.vpn:
-            cfg = happ_pair(cfg, json.loads(args.vpn.read_text(encoding="utf-8-sig")))
+            cfg = happ_pair(cfg, json.loads(args.vpn.read_text(encoding="utf-8-sig")), args.happ_vpn_flag or args.happ_flag)
         data = json.dumps(cfg, indent=2) + "\n"
         with open(args.output, "x", encoding="utf-8",
                   opener=lambda path, flags: os.open(path, flags, 0o600)) as f:

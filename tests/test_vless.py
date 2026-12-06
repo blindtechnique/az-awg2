@@ -55,7 +55,33 @@ class Profiles(unittest.TestCase):
 
     def test_alt(self):
         c = self.c
-        self.assertEqual(n.allocate("172", [ipaddress.ip_network(c["az"])], "az"), "172.29.239.0/24")
+        self.assertEqual(n.allocate(ipaddress.ip_network("172.29.0.0/16"), [ipaddress.ip_network(c["az"])], "az"), "172.29.239.0/24")
+
+    def test_pool_roles_and_conflicts(self):
+        net = ipaddress.ip_network
+        def dns(cidr, dst="127.1.1.1"):
+            return "".join(f"-A PREROUTING -s {cidr} -p {proto} -m {proto} --dport 53 "
+                           f"-j DNAT --to-destination {dst}:53\n" for proto in ("tcp", "udp"))
+        def pools(nat):
+            return upstream.client_pools(net("10.74.0.0/17"), net("172.22.0.0/20"), nat)
+        az = dns("10.74.0.0/18")
+        self.assertEqual(pools(az)["vpn"], net("10.74.64.0/18"))
+        self.assertEqual(pools(az + dns("10.74.80.0/20", "127.2.2.2"))["vpn"], net("10.74.80.0/20"))
+        for bad in ("", az.splitlines()[0], az.replace("-s ", "! -s "), az + dns("10.74.64.0/18"),
+                    dns("10.74.0.0/20"), dns("10.77.0.0/18"), az + dns("10.74.0.0/20", "127.2.2.2"),
+                    az + dns("0.0.0.0/0", "127.2.2.2")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                pools(bad)
+        with self.assertRaises(ValueError):
+            pools(az + dns("10.74.64.0/18", "127.2.2.2").replace("-s ", "-i eth0 -s "))
+        reserved = n.awg_networks("AZ3_SUBNET=10.74.3\nVPN31_SUBNET=10.74.65", pools(az))
+        self.assertEqual(list(reserved), [net("10.74.3.0/24"), net("10.74.65.0/24")])
+        with self.assertRaises(ValueError):
+            list(n.awg_networks("VPN_SUBNET=10.74.2", pools(az)))
+        pool = net("10.74.0.0/22")
+        self.assertEqual(n.allocate(pool, [net("10.74.3.1"), net("10.74.0.0/23")], "az"), "10.74.2.0/24")
+        with self.assertRaises(ValueError):
+            n.allocate(pool, [pool], "az")
 
     def test_dynamic_mapping_validation(self):
         def match(field, value):
@@ -73,7 +99,7 @@ class Profiles(unittest.TestCase):
                  {"chain": dict(base, name=chain)}, {"rule": entry}]
         nat = (":ANTIZAPRET-MAPPING - [0:0]\n"
                "-A PREROUTING -s 10.28.0.0/15 -d 10.30.0.0/15 -j ANTIZAPRET-MAPPING\n")
-        self.assertEqual(upstream.detect(items, nat)[:3], ("iptables-chain", "10", "10.30.0.0/15"))
+        self.assertEqual(upstream.detect(items, nat)[:3], ("iptables-chain", ipaddress.ip_network("10.28.0.0/15"), "10.30.0.0/15"))
         items.append({"rule": row})
         nat += "-A ANTIZAPRET-MAPPING -d 10.30.0.7/32 -j DNAT --to-destination 93.184.216.34"
         for action in ({"xt": {"type": "target", "name": "DNAT"}}, {"dnat": {"addr": "93.184.216.34"}}):
@@ -200,6 +226,10 @@ class Profiles(unittest.TestCase):
             self.assertEqual(az, json.loads(dst.read_bytes()))
             self.assertEqual(full["outbounds"], json.loads(vpn.read_bytes())["outbounds"])
             self.assertNotIn("fakedns", full)
+            flagged = Path(folder) / "flagged.json"
+            subprocess.run(cmd[:-1] + [flagged, "--vpn", vpn, "--happ-flag", "CZ"], check=True)
+            self.assertEqual(json.loads(flagged.read_bytes()),
+                             [dict(az, remarks="🇨🇿 AntiZapret"), dict(full, remarks="🇨🇿 VPN (full)")])
             for cfg in (az, full):
                 self.assertEqual([(i["listen"], i["port"]) for i in cfg["inbounds"]],
                                  [("127.0.0.1", 10808), ("127.0.0.1", 10809)])
@@ -424,6 +454,36 @@ class Profiles(unittest.TestCase):
             asyncio.run(bot.vl_name(msg, AsyncMock()))
             msg.answer.assert_awaited_with("home", parse_mode="HTML", reply_markup="keyboard")
 
+    def test_happ_flags(self):
+        for value in ("cz", "CZ", "🇨🇿"):
+            self.assertEqual(p.happ_flag(value), "🇨🇿")
+        for value in ("C", "CZ RU", "123", "🇨", "🇨🇿🇩🇪", "🚀", "CZ\nDE"):
+            with self.assertRaises(ValueError):
+                p.happ_flag(value)
+        self.assertEqual(p.happ_flag("-"), "")
+        args = m.parser().parse_args(["settings", "--happ-flag", "cz"])
+        c = options.change(self.c, args, 1000)
+        self.assertFalse(options.impact(self.c, c, args)["restart"])
+        self.assertEqual(options.summary(c)["happ_flags"], {"az": "🇨🇿", "vpn": "🇨🇿"})
+        self.assertEqual(p.titles(c), p.titles(self.c))
+        def rendered(cfg):
+            data = json.loads(m.build(cfg, [cfg["fake"]], None, verify=False)[m.FEED])
+            return {k: feed.render(data, v) for k, v in data.items() if k.startswith("/")}
+        original, flagged = rendered(self.c), rendered(c)
+        for key, value in flagged.items():
+            if isinstance(value, list):
+                for profile in value:
+                    self.assertIn(profile["remarks"], ("🇨🇿 AntiZapret", "🇨🇿 VPN (full)"))
+                    profile["remarks"] = profile["remarks"][3:]
+        self.assertEqual(original, flagged)
+        args = m.parser().parse_args(["settings", "--happ-az-flag", "EE", "--happ-vpn-flag", "RU"])
+        split = options.change(c, args, 1000)
+        pair = rendered(split)[m.mobile_path(split, self.u, "happ")]
+        self.assertEqual([x["remarks"] for x in pair], ["🇪🇪 AntiZapret", "🇷🇺 VPN (full)"])
+        reset = options.change(split, m.parser().parse_args(["settings", "--happ-az-flag=-"]), 1000)
+        self.assertEqual(options.flags(reset), {"az": "", "vpn": "🇷🇺"})
+        self.assertEqual(p.titles(reset), p.titles(self.c))
+
     def test_subscription_titles(self):
         self.assertEqual(p.titles(self.c), dict(az="sub.example", both="sub.example + VPN"))
         args = m.parser().parse_args(["settings", "--title", "Моя подписка"])
@@ -562,6 +622,18 @@ class Profiles(unittest.TestCase):
             msg.chat.type = "group"
             asyncio.run(bot.vl_menu(cb, AsyncMock(), "save:" + "b"*32))
             self.assertEqual(call.await_count, 1)
+
+    def test_bot_happ_flag(self):
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), from_user=SimpleNamespace(id=42),
+                              text="🇨🇿", answer=AsyncMock())
+        state = AsyncMock()
+        state.get_data.return_value = {"field": "happ-az-flag"}
+        report = dict(options.summary(dict(self.c, happ_az_flag="🇨🇿")), nonce="b"*32)
+        with patch.object(bot, "is_admin", return_value=True), patch.object(bot, "kb", lambda x: x), \
+                patch.object(bot, "vl_call", AsyncMock(return_value=report)) as call:
+            asyncio.run(bot.vl_setting_input(msg, state))
+            call.assert_awaited_once_with("settings", "--happ-az-flag=🇨🇿", "--prepare", "42")
+            self.assertIn("🇨🇿", msg.answer.await_args.args[0])
 
     def test_live_acl(self):
         server = p.server(self.c)

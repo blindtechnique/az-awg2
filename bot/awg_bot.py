@@ -1264,6 +1264,8 @@ async def vl_name(m: Message, state: FSMContext):
 
 
 VL_FIELDS = {
+    "happ-az-flag": "Значок AntiZapret в Happ. Отправьте код страны (EE), флаг (🇪🇪) или минус для отключения",
+    "happ-vpn-flag": "Значок VPN (full) в Happ. Отправьте код страны (RU), флаг (🇷🇺) или минус для отключения",
     "key-days": "Смена ключей REALITY в днях от 1 до 3650, либо 0 для отключения",
     "update-hours": "Интервал обновления подписок в целых часах от 1 до 8760",
     "title": "Название подписки до 25 символов. Для возврата к домену отправьте один знак минус",
@@ -1282,6 +1284,8 @@ def vl_overview(info):
              f"Прежние порты · {names(info['old_ports'])}",
              f"Прежние SNI · {names(info['old_sni'])}",
              "Подписка · " + info["titles"]["az"] + (" (авто)" if info["automatic_title"] else ""),
+             "Значок AntiZapret · " + (info.get("happ_flags", {}).get("az") or "нет"),
+             "Значок VPN (full) · " + (info.get("happ_flags", {}).get("vpn") or "нет"),
              "С полным VPN · " + info["titles"]["both"],
              f"Обновление подписок · каждые {info['update_hours']} ч",
              f"Клиентов · {info['clients']}",
@@ -1331,7 +1335,8 @@ async def vl_setting_input(m: Message, state: FSMContext):
         value = m.text.strip()
         await vl_preview(m, "--" + key + "=" + ("" if key == "title" and value == "-" else value))
     except (ValueError, RuntimeError, OSError):
-        await m.answer("План не готов. Проверьте значение, доступность SNI и занятость порта.",
+        await m.answer("Введите код страны, флаг или минус." if key in ("happ-az-flag", "happ-vpn-flag") else
+                       "План не готов. Проверьте значение, доступность SNI и занятость порта.",
                        reply_markup=kb([back(VL_BACK)]))
 
 
@@ -1345,6 +1350,7 @@ async def vl_settings(c, state, op, value):
             [("Sniffing", "vl:choice:sniffing")],
             [("Новый Short ID", "vl:newid"), ("Автосмена", "vl:field:sid-days")],
             [("Ключи REALITY", "vl:keys")],
+            [("Значок AntiZapret", "vl:field:happ-az-flag"), ("Значок VPN", "vl:field:happ-vpn-flag")],
             [("Название подписки", "vl:field:title"), ("Интервал", "vl:field:update-hours")],
             [("Статус HTTPS подписки", "vl:cert:status")],
             [("Отключить прежние значения", "vl:history")], back("vl:menu")]))

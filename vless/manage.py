@@ -176,11 +176,12 @@ def subscriptions(c, name, happ="az"):
 def mobile_feed(c, classic, feed):
     # Store a fixed number of templates. Never put server keys in feed.json.
     try:
-        templates = {t: android_profile.android(classic, t) for t in android_profile.TARGETS}
+        flags = options.flags(c)
+        templates = {t: android_profile.android(classic, t, flags["az"]) for t in android_profile.TARGETS}
     except android_profile.PoolConflict:
         # An incompatible route list must not stop existing AZ/VPN service.
         return
-    templates["vpn"] = android_profile.happ_vpn(p.client(c, {"vpn": ""}, "vpn", []))
+    templates["vpn"] = android_profile.happ_vpn(p.client(c, {"vpn": ""}, "vpn", []), flags["vpn"])
     feed["mobile"] = templates
     for user in c["users"].values():
         if "/" + user["token"] not in feed:
@@ -736,6 +737,7 @@ def main(a):
             a.port = (443 if a.download else 8443) if a.port is None else a.port
             a.base = a.base or ""
             c = dict(host=a.host, sni=a.sni, port=a.port, title=(a.title or "").strip())
+            options.set_flags(c, a)
             p.require(len(c["title"]) <= 25 and (not c["title"] or c["title"].isprintable()), "Проверьте название подписки")
             p.hostname(a.host)
             p.hostname(a.sni)
@@ -750,7 +752,7 @@ def main(a):
         net.discover(c, fresh=not a.restore, check_port=True, report=report if a.plan else None)
         if a.plan:
             report.update({k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})
-            report.update(options.defaults(c), update_hours=c.get("update_hours", 6), titles=p.titles(dict(c, base=c.get("base", a.base))), sid_days=c.get("sid_days", 0), key_days=c.get("key_days", 0), download=a.download)
+            report.update(options.defaults(c), happ_flags=options.flags(c), update_hours=c.get("update_hours", 6), titles=p.titles(dict(c, base=c.get("base", a.base))), sid_days=c.get("sid_days", 0), key_days=c.get("key_days", 0), download=a.download)
             print(json.dumps(report))
             return
         if a.download:
@@ -829,7 +831,7 @@ def main(a):
     elif cmd == "export":
         data = export(c, a.name)
         if a.android:
-            data = android_profile.android(data["az"], a.android)
+            data = android_profile.android(data["az"], a.android, options.flags(c)["az"])
             check(XR, data)
         print(json.dumps(data))
     else:

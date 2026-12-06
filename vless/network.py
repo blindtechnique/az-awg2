@@ -47,13 +47,47 @@ def run(*args, data=None):
     return p.stdout
 
 
-def allocate(prefix, used, mode):
-    second = 29 if mode == "az" else 28
-    for i in range(240, 15, -1):
-        net = ip.IPv4Network(f"{prefix}.{second}.{i}.0/24")
-        if not any(net.overlaps(other) for other in used):
-            return str(net)
-    raise ValueError("Нет свободной подсети VLESS")
+TRANSIT = tuple(map(ip.IPv4Network, ("192.168.240.0/20", "172.31.240.0/20", "10.255.240.0/20")))
+
+
+def free_blocks(pool, used):
+    blocks = [pool]
+    for other in ip.collapse_addresses(x for x in used if x.version == 4 and pool.overlaps(x)):
+        remaining = []
+        for block in blocks:
+            if not block.overlaps(other):
+                remaining.append(block)
+            elif other.subnet_of(block):
+                remaining.extend(block.address_exclude(other))
+        blocks = remaining
+    return sorted(blocks)
+
+
+def allocate(pool, used, mode):
+    # Keep the traditional .240 preference on /16. Smaller pools can use
+    # their entire range once routes and reserved AWG networks are excluded.
+    blocks = [b for b in free_blocks(pool, used) if b.prefixlen <= 24]
+    if pool.prefixlen == 16:
+        preferred = ip.IPv4Network((int(pool.network_address) + 240*256, 24))
+        for block in reversed(blocks):
+            if block.network_address <= preferred.network_address:
+                return str(min(preferred, ip.IPv4Network((block.broadcast_address, 24), strict=False)))
+    require(blocks, f"Нет свободной /24 для VLESS {mode} в {pool}")
+    return str(ip.IPv4Network((blocks[-1].broadcast_address, 24), strict=False))
+
+
+def awg_networks(text, pools):
+    # Disabled AWG interfaces still own their networks. Read only literal
+    # values and never execute services.env. A conflicting role is ambiguous.
+    for key, value in re.findall(r"""(?m)^[ \t]*(?:export[ \t]+)?(\w*SUBNET\w*)=["']?([0-9.]+(?:/\d+)?)""", text):
+        if value.count(".") == 2:
+            value += ".0"
+        net = ip.IPv4Network(value if "/" in value else value + "/24", strict=False)
+        match = re.fullmatch(r"(AZ|VPN)\d*_SUBNET", key)
+        if match:
+            role = match[1].lower()
+            require(net.subnet_of(pools[role]), f"{key} {net} вне обнаруженной сети {role} {pools[role]}")
+        yield net
 
 
 def redirected(text, port):
@@ -73,7 +107,8 @@ def discover(c, fresh=False, check_port=False, report=None):
     # are owned by AntiZapret and never become part of our configuration.
     items = json.loads(run("nft", "-j", "-n", "--terse", "list", "ruleset"))["nftables"]
     iptables = run("iptables-save", "-t", "nat")
-    backend, prefix, fake, verified = upstream.detect(items, iptables)
+    backend, source, fake, verified = upstream.detect(items, iptables)
+    pools = upstream.client_pools(source, ip.IPv4Network(fake), iptables)
     nets = routes(IPS.read_text(), fake)
     require(Path("/proc/sys/net/ipv4/ip_forward").read_text().strip() == "1", "Выключен IPv4 forwarding")
     used = []
@@ -82,32 +117,29 @@ def discover(c, fresh=False, check_port=False, report=None):
         if dst != "default" and row.get("dev") != DEV:
             used.append(ip.ip_network(dst, strict=False))
     if SERVICES.exists():
-        for subnet in re.findall(r"""(?m)^\w*SUBNET\w*=["']?(\d+\.\d+\.\d+)""", SERVICES.read_text()):
-            used.append(ip.IPv4Network(subnet + ".0/24"))
-    for mode, second in (("az", 29), ("vpn", 28)):
+        for reserved in awg_networks(SERVICES.read_text(), pools):
+            require(not reserved.overlaps(ip.IPv4Network(fake)), f"Пересечение AWG {reserved} с Fake IP {fake}")
+            used.append(reserved)
+    occupied = used + [ip.IPv4Network(s) for s in nets]
+    for mode, pool in pools.items():
         if fresh:
-            c[mode] = allocate(prefix, used, mode)
+            c[mode] = allocate(pool, occupied, mode)
         net = ip.IPv4Network(c[mode])
-        require(net.prefixlen == 24 and str(net).startswith(f"{prefix}.{second}.")
-                and not any(net.overlaps(x) for x in used), "Конфликт подсети " + mode)
+        require(net.prefixlen == 24 and net.subnet_of(pool)
+                and not any(net.overlaps(x) for x in occupied),
+                f"Конфликт сети VLESS {mode} {net} или изменение пула {pool}. Автоматическая замена отключена")
     if fresh:
         c["fake"] = fake
-    pool = ip.IPv4Network("192.168.240.0/20")
-    occupied = used + [ip.IPv4Network(s) for s in nets]
+    require(c["fake"] == fake, "Изменился Fake IP. Нужна перенастройка VLESS")
+    occupied.extend([source, *pools.values()])
     if "transit" not in c:
-        candidate = next((s for s in pool.subnets(new_prefix=30)
-                          if not any(s.overlaps(x) for x in occupied)), None)
+        candidate = next((ip.IPv4Network((b.network_address, 30)) for pool in TRANSIT
+                          for b in free_blocks(pool, occupied) if b.prefixlen <= 30), None)
         require(candidate, "Нет свободной транзитной /30")
         c["transit"] = str(candidate)
     transit = ip.IPv4Network(c["transit"])
-    require(transit.prefixlen == 30 and transit.subnet_of(pool) and
+    require(transit.prefixlen == 30 and any(transit.subnet_of(pool) for pool in TRANSIT) and
             not any(transit.overlaps(s) for s in occupied), "Занята транзитная сеть VLESS")
-    require(c["fake"] == fake, "Изменился Fake IP. Нужна перенастройка VLESS")
-    for proto in ("udp", "tcp"):
-        require(any(line.startswith("-A PREROUTING ") and f"-s {prefix}.29.0.0/16 " in line
-                    and f"-p {proto} " in line and "--dport 53 " in line
-                    and "--to-destination 127.1.1.1" in line for line in iptables.splitlines()),
-                "Не найден штатный DNS DNAT AntiZapret для " + proto)
     # Omit potentially large dynamic Fake IP maps during the periodic check.
     for port in listeners(c):
         require(not redirected(iptables, port), f"TCP {port} занят перенаправлением NAT")
@@ -115,7 +147,8 @@ def discover(c, fresh=False, check_port=False, report=None):
         if check_port is True or (check_port and port in check_port):
             require(not run("ss", "-H", "-ltn", "sport", "=", f":{port}").strip(), f"TCP {port} занят")
     if report is not None:
-        report.update(backend=backend, warp=upstream.warp(run, c, items, iptables))
+        report.update(backend=backend, source_pool=str(source), pools={k: str(v) for k, v in pools.items()},
+                      warp=upstream.warp(run, c, items, iptables))
     return nets
 
 

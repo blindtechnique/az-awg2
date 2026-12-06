@@ -46,6 +46,9 @@ def install():
     port, sni, extra = "443", options.DEFAULT_SNI, []
     if yes("Расширенные настройки?"):
         extra.extend(["--update-hours", ask("Интервал обновления подписки в часах", "6")])
+        az_flag = ask("Значок AntiZapret в Happ, например CZ или 🇨🇿, Enter без флага")
+        extra.extend(["--happ-az-flag", az_flag, "--happ-vpn-flag",
+                      ask("Значок VPN (full) в Happ, минус без флага", az_flag)])
         extra.extend(["--title", ask("Название подписки до 25 символов, Enter для домена")])
         port = ask("TCP-порт REALITY", port)
         sni = ask("SNI", sni)
@@ -91,6 +94,8 @@ def configure():
     cmd = ["az-vless", "settings"]
     subprocess.run(cmd, check=True)
     choices = [("Интервал обновления подписки в часах", "update-hours"),
+               ("Значок AntiZapret в Happ, код страны, флаг или минус", "happ-az-flag"),
+               ("Значок VPN (full) в Happ, код страны, флаг или минус", "happ-vpn-flag"),
                ("Название подписки, Enter для домена", "title"), ("Адрес выдачи", "host"), ("TCP-порт", "port"), ("SNI", "sni"),
                ("uTLS обычных профилей " + "/".join(p.FINGERPRINTS), "fingerprint"),
                ("uTLS Happ " + "/".join(p.FINGERPRINTS), "happ-fingerprint"),

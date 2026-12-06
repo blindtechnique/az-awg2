@@ -31,6 +31,22 @@ def hostname(s):
     return s
 
 
+def happ_flag(value):
+    require(isinstance(value, str), "Нужен код страны или флаг")
+    value = value.strip()
+    if value in ("", "-"):
+        return ""
+    if re.fullmatch("[A-Za-z]{2}", value):
+        return "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in value.upper())
+    require(len(value) == 2 and all(0x1F1E6 <= ord(ch) <= 0x1F1FF for ch in value),
+            "Введите две латинские буквы, например CZ, или эмодзи флага")
+    return value
+
+
+def happ_name(name, flag=""):
+    return (happ_flag(flag) + " " + name).strip()
+
+
 def titles(c):
     name = c.get("title") or urlsplit(c.get("base", "")).hostname or c["host"]
 
@@ -63,6 +79,8 @@ def validate(c):
     require(c["version"] == 1, "Неизвестный формат состояния")
     hours = c.get("update_hours", 6)
     require(type(hours) is int and 1 <= hours <= 8760, "Интервал обновления от 1 до 8760 часов")
+    for mode in MODES:
+        happ_flag(c.get(f"happ_{mode}_flag", ""))
     title = c.get("title", "")
     require(isinstance(title, str) and len(title) <= 25 and (not title or title.isprintable())
             and title == title.strip(), "Название подписки должно занимать до 25 печатных символов")
