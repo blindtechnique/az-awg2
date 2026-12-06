@@ -1,0 +1,39 @@
+name: Alpha network lab
+
+on:
+  push:
+    branches: [alpha]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alpha-network-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  network:
+    if: github.ref == 'refs/heads/alpha'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [standard, custom]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Check Linux networking support
+        run: |
+          sudo modprobe tun
+          sudo modprobe veth
+          test -c /dev/net/tun
+      - name: Run isolated AWG and VLESS tests
+        run: python3 tests/netlab/run.py "${{ matrix.case }}"

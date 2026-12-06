@@ -331,7 +331,8 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
 """)
     start("dnsmasq", "-k", "--no-resolv", "--no-hosts", "--bind-interfaces", "--user=root",
           "--server=/slow.test/127.0.0.1#15353", "--listen-address=127.1.1.1", "--address=/localhost/127.0.0.1",
-          "--address=/warp.test/198.18.0.10", "--address=/blocked.test/" + fake, "--address=/direct.test/93.184.216.35")
+          "--address=/warp.test/198.18.0.10", "--address=/blocked.test/" + fake,
+          "--address=/fallback.test/" + fake, "--address=/direct.test/93.184.216.35")
     sessions = [awg_session(os.environ["AWG_PEER"], v) for v in (True, False)] if os.getenv("AWG_PEER") else []
     for exchange in sessions:
         exchange()

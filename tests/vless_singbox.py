@@ -76,9 +76,23 @@ def phone(az, phase):
         try:
             fetch(addr)
         except sp.CalledProcessError:
+            Path("offline-ip").write_text(str(addr))
             print("sing-box unavailable AZ resolver did not fall back to direct", flush=True)
             return
         raise AssertionError("unexpected HTTP response with the tunnel blocked")
+    if phase == "restored":
+        addr = Path("offline-ip").read_text()
+        for attempt in range(3):
+            try:
+                source = fetch(addr)
+            except sp.CalledProcessError:
+                if attempt == 2:
+                    raise
+                time.sleep(1)
+            else:
+                assert source == az, source
+                print("Recovered the same FakeIP through AZ without restarting sing-box", flush=True)
+                return
     if phase == "reconnect":
         for ip, source in json.loads(saved.read_text()).items():
             assert fetch(ip) == source
@@ -134,9 +148,9 @@ def exercise(binary, c, u, nets):
                     # Remove the literal route. The blocked name still uses
                     # server-side mapping, even with the phone's cached FakeIP.
                     download(c, u, [net for net in nets if net != "93.184.216.34/32"])
+                outage = ["OUTPUT", "-d", "192.0.2.1", "-p", "tcp", "--dport", "443", "-j", "REJECT"]
                 if phase == "offline":
-                    run(*ns, "iptables", "-I", "OUTPUT", "-d", "192.0.2.1", "-p", "tcp",
-                        "--dport", "443", "-j", "REJECT")
+                    run(*ns, "iptables", "-I", *outage)
                 with service(*ns, binary, "run", "-c", "remote.json") as proc:
                     for _ in range(80):
                         if proc.poll() is not None:
@@ -146,8 +160,12 @@ def exercise(binary, c, u, nets):
                         time.sleep(.1)
                     else:
                         raise TimeoutError("sing-box TUN")
-                    print(run(*ns, "python3", "-B", str(Path(__file__).resolve()), p.addr(c, "az"), phase),
-                          flush=True)
+                    probe_cmd = [*ns, "python3", "-B", str(Path(__file__).resolve()), p.addr(c, "az")]
+                    print(run(*probe_cmd, phase), flush=True)
+                    if phase == "offline":
+                        run(*ns, "iptables", "-D", *outage)
+                        print(run(*probe_cmd, "restored"), flush=True)
+                        assert proc.poll() is None
     finally:
         run("ip", "netns", "del", "sb-phone")
 
