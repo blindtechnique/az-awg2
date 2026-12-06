@@ -1,23 +1,17 @@
 #!/usr/bin/env bash
-# install.sh — установщик AntiZapret-AWG 2.0 и 3.1.
+# install.sh — установка AZ-AWG2 с AmneziaWG 2.0 и 3.1, Telegram-ботом и VLESS Reality.
 #
-# МОДЕЛЬ: слой настоящего AmneziaWG 2.0 ПАРАЛЛЕЛЬНО уже установленному AntiZapret.
-# Ванильный AntiZapret не трогается ни байтом: wg-quick, порты 51443/51080,
-# редиректы 540/580 и 52xxx, client.sh, админ-панели — всё работает штатно.
-# AmneziaWG живёт на своих интерфейсах antizapret-awg/vpn-awg, своих подсетях
-# (третий октет +1) и своём UDP-порту (рандомный, выбирается один раз и
-# закрепляется навсегда — или задаётся вручную).
+# Выполняйте команды от root из полной копии выбранной ветки проекта.
+# На чистом VPS начните с bash install.sh --install-base, проверьте SSH
+# и перезагрузите VPS вручную. Если AntiZapret уже работает, пропустите этот шаг.
+# bash install.sh запускает установку AWG или меню действующего сервера.
 #
-# Использование:
-#   1) если AntiZapret ещё НЕ установлен — сначала поставь базу (после неё перезагрузи сервер):
-#        AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh) --install-base
-#      …проверь SSH и перезагрузи сервер…
-#   2) затем поставь слой AmneziaWG:
-#        AWG_REPO_BRANCH=beta bash <(curl -fsSL https://raw.githubusercontent.com/blindtechnique/az-awg2/beta/install.sh)
-#
-# Отдельный модуль VLESS в полной копии alpha:
+# Отдельный модуль VLESS:
 #   --vless                     мастер установки в терминале
 #   --vless-settings            меню настроек или аргументы az-vless settings
+#   --vless-https               публикация подписок через HTTPS
+#   --vless-update              обновление модуля с --xray и --sha256
+#   --vless-remove              отключение модуля с сохранением состояния
 # Флаги слоя AmneziaWG:
 #   --awg31                     новый слой awg3 с RandomTrailers и DisableCookies
 #   --disable-cookies on|off|omit   для нового профиля. По умолчанию обе опции 3.1 включены
@@ -76,7 +70,7 @@ case "${1:-}" in
         action=${action#-}
         shift
         module="$(dirname "${BASH_SOURCE[0]}")/vless/manage.py"
-        [[ -f "$module" ]] || { echo "Для VLESS запустите install.sh из локальной копии alpha" >&2; exit 2; }
+        [[ -f "$module" ]] || { echo "Для VLESS запустите install.sh из полной копии проекта" >&2; exit 2; }
         if [[ $# == 0 && -t 0 && ( -z $action || $action == settings ) ]]; then
             exec python3 "$(dirname "$module")/setup_vless.py" "${action:-install}"
         fi
@@ -88,8 +82,6 @@ case "${1:-}" in
 esac
 
 REPO_URL="https://github.com/blindtechnique/az-awg2"
-# ветка beta: слой AmneziaWG 3.1, awg-doctor, самотест, шифрование бэкапа.
-# Переключиться на стабильную: AWG_REPO_BRANCH=main bash install.sh
 # An explicit channel wins. Keep the installed channel on subsequent updates.
 REPO_BRANCH="${AWG_REPO_BRANCH:-}"
 # Direct execution from a local checkout should follow that checkout.
