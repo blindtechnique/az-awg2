@@ -7,6 +7,7 @@ import base64
 import fcntl
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -261,10 +262,25 @@ class Probe:
                     self.report("NOTICE", f"{self.service}: шлюз не ответил на ICMP. Проверьте передачу данных и firewall")
                 else:
                     self.report("OK", f"{self.service}: шлюз отвечает через туннель")
+                if os.environ.get("AWG_DOCTOR_DNS") == "1":
+                    self.check_dns()
                 return
             time.sleep(1)
         raise ProbeError("локальный handshake не получен за 30 с; клиент запущен, "
                          "но путь из сети пользователя этим тестом не проверяется")
+
+    def check_dns(self):
+        entries = re.findall(r"(?mi)^DNS\s*=\s*([^\r\n]+)", self.client.read_text())
+        if len(entries) != 1:
+            raise ProbeError("Не найден однозначный DNS в выданном профиле")
+        for raw in dict.fromkeys(x.strip() for x in entries[0].split(",")):
+            resolver = str(ipaddress.IPv4Address(raw))
+            self.net("маршрут DNS", ["ip", "route", "replace", resolver + "/32", "dev", self.name])
+            result = self.net("DNS", ["dig", "-4", "@" + resolver, "example.org", "A", "+short",
+                                     "+time=4", "+tries=1"], required=False, timeout=7)
+            if result.returncode or not re.search(r"(?m)^(?!0\.0\.0\.0$)[0-9.]+$", result.stdout):
+                raise ProbeError(f"DNS {resolver} из профиля не вернул IPv4 для example.org")
+            self.report("OK", f"{self.service}: DNS {resolver} отвечает через туннель")
 
     def cleanup(self):
         self.cleaning = True

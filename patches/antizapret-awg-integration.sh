@@ -769,7 +769,7 @@ plan_services() {
     # Запись вынесена к вызывающему: без этого --plan писал бы services.env,
     # то есть «показать, ничего не делая» было бы неправдой.
     log "Режим: parallel · подсети antizapret=$AZ_SUBNET.0/24 vpn=$VPN_SUBNET.0/24"
-    log "Порты AmneziaWG: antizapret=$AZ_PORT vpn=$VPN_PORT (закреплены) · DNS=$SERVER_DNS"
+    log "Порты AmneziaWG: antizapret=$AZ_PORT vpn=$VPN_PORT (закреплены) · DNS AntiZapret=$SERVER_DNS"
 }
 
 write_services() {
@@ -814,7 +814,9 @@ VPN3_SPLIT=0
 MTU3=$MTU3
 EOF
     if [ -n "$preserved" ]; then printf '%s\n' "$preserved" >> "$SERVICES.new"; fi
-    mv -f "$SERVICES.new" "$SERVICES"
+    python3 "$OVERLAY/bin/awg-export.py" --sync-dns "$SERVICES" "$DEST/clients" \
+        /root/antizapret "$WG_DIR" "$SERVICES.new" || return 1
+    rm -f "$SERVICES.new"
 }
 
 # ── слой 3.0: интерфейсы, профиль обфускации, юниты ─────────────────────────

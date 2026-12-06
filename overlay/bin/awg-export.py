@@ -25,6 +25,8 @@ from pathlib import Path
 import tempfile
 import base64
 import json
+import ipaddress
+import shlex
 import os
 import re
 import struct
@@ -80,6 +82,31 @@ class QrUnavailable(RuntimeError):
     """Нет ни segno, ни qrcode — ошибка окружения, а не переполнение QR."""
 
 
+def compact_segments(text):
+    """Native AWG QR fallback. Only change INI spacing and hex letter case."""
+    if not text.lstrip().startswith("[Interface]") or "[Peer]" not in text:
+        return None
+    lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line:
+            key, value = map(str.strip, line.split("=", 1))
+            if key in ("DNS", "AllowedIPs"):
+                value = ",".join(v.strip() for v in value.split(","))
+            line = key + "=" + value
+        lines.append(line)
+    raw = "\n".join(lines)
+    # QR alphanumeric mode stores two hexadecimal digits in 11 bits.
+    # Keep the literal 0x and all key material outside the hex run untouched.
+    match = re.search(r"(?m)^I1=<b 0x((?:[0-9A-Fa-f]{2})+)>$", raw)
+    if not match:
+        return [raw] if raw != text else None
+    i, j = match.span(1)
+    return [raw[:i], raw[i:j].upper(), raw[j:]]
+
+
 def write_qr(payload: str, path: str, scale: int = 6) -> bool:
     """Записать QR-код PNG. Предпочитаем segno (без Pillow).
 
@@ -132,6 +159,16 @@ def write_qr(payload: str, path: str, scale: int = 6) -> bool:
                 continue
             os.replace(tmp, path)
             return True
+        segments = compact_segments(payload)
+        if segments:
+            for ecc in ("m", "l"):
+                try:
+                    code = segno.make(segments, error=ecc, micro=False, boost_error=False)
+                    code.save(tmp, kind="png", scale=scale, border=4)
+                except segno.DataOverflowError:
+                    continue
+                os.replace(tmp, path)
+                return True
         return _overflow()
 
     try:
@@ -142,25 +179,29 @@ def write_qr(payload: str, path: str, scale: int = 6) -> bool:
         raise QrUnavailable("не установлены ни segno, ни qrcode")
 
     # box_size/border как у qrcode.make() — геометрию печати не меняем.
-    for level in (qrcode.constants.ERROR_CORRECT_M, qrcode.constants.ERROR_CORRECT_L):
-        qr = qrcode.QRCode(version=None, error_correction=level,
-                           box_size=10, border=4)
-        try:
-            qr.add_data(payload)
-            qr.make(fit=True)
-        # Переполнение qrcode сообщает двумя способами: DataOverflowError и —
-        # начиная с подбора версии в make(fit=True) — голым ValueError
-        # «Invalid version (was 41, expected 1 to 40)». Ловим оба, но ТОЛЬКО
-        # вокруг подбора: точно такой же ValueError умеет бросать PIL на записи,
-        # причём уже ПОСЛЕ создания файла, и глушить его нельзя — иначе на диске
-        # молча останется битый нулевой .png.
-        except (QrOverflow, ValueError):
+    for parts in ([payload], compact_segments(payload)):
+        if not parts:
             continue
-        # format по той же причине, что kind у segno: расширение «.tmp» для
-        # PIL ничего не значит.
-        qr.make_image(fill_color="black", back_color="white").save(tmp, format="PNG")
-        os.replace(tmp, path)
-        return True
+        for level in (qrcode.constants.ERROR_CORRECT_M, qrcode.constants.ERROR_CORRECT_L):
+            qr = qrcode.QRCode(version=None, error_correction=level,
+                               box_size=10, border=4)
+            try:
+                for part in parts:
+                    qr.add_data(part)
+                qr.make(fit=True)
+            # Переполнение qrcode сообщает двумя способами: DataOverflowError и —
+            # начиная с подбора версии в make(fit=True) — голым ValueError
+            # «Invalid version (was 41, expected 1 to 40)». Ловим оба, но ТОЛЬКО
+            # вокруг подбора: точно такой же ValueError умеет бросать PIL на записи,
+            # причём уже ПОСЛЕ создания файла, и глушить его нельзя — иначе на диске
+            # молча останется битый нулевой .png.
+            except (QrOverflow, ValueError):
+                continue
+            # format по той же причине, что kind у segno: расширение «.tmp» для
+            # PIL ничего не значит.
+            qr.make_image(fill_color="black", back_color="white").save(tmp, format="PNG")
+            os.replace(tmp, path)
+            return True
     return _overflow()
 
 
@@ -422,7 +463,109 @@ def tree(root, mode):
         undo.pop_all()
 
 
+def dns_pair(value):
+    parts = [str(ipaddress.IPv4Address(x.strip())) for x in value.split(",")]
+    if not 1 <= len(parts) <= 2 or any(ipaddress.ip_address(x).is_unspecified for x in parts):
+        raise ValueError("Ожидались один или два IPv4-адреса DNS")
+    return parts[0], parts[-1]
+
+
+def setting(text, key):
+    matches = re.findall(r"(?m)^[ \t]*" + re.escape(key) + r"[ \t]*=[ \t]*(.*)$", text)
+    if len(matches) > 1:
+        raise ValueError(f"Повтор поля {key}")
+    return " ".join(shlex.split(matches[0], comments=True)) if matches else ""
+
+
+def native_vpn_dns(base, wg):
+    # Prefer the current upstream template over potentially stale exports.
+    for files in ((wg / "templates" / name for name in ("vpn-client-am.conf", "vpn-client-wg.conf")),
+                  (base / "client/wireguard/vpn").glob("*.conf")):
+        answers = set()
+        for conf in files:
+            if not conf.is_file():
+                continue
+            value = setting(conf.read_text().split("[Peer]", 1)[0], "DNS")
+            if value and not re.search(r"[$%{}<>]", value):
+                answers.add(dns_pair(value))
+        if len(answers) > 1:
+            raise ValueError("У штатных VPN-профилей разные DNS. Сверьте их перед обновлением")
+        if answers:
+            return answers.pop()
+    return None
+
+
+def sync_dns(services, clients, base, wg, candidate=None):
+    """Repair only the historical full-profile default. Never regenerate peers."""
+    old = services.read_text() if services.exists() else ""
+    text = candidate.read_text() if candidate else old
+    setup = base / "setup"
+    mode = setting(setup.read_text(), "VPN_DNS") if setup.is_file() else ""
+    native = native_vpn_dns(base, wg) if mode == "2" else None
+    if mode == "2" and not native:
+        print("Нет штатного DNS полного VPN. Сохраняем прежние настройки.", file=sys.stderr)
+    changed = []
+    with ExitStack() as undo:
+        for suffix in ("", "3", "31"):
+            key = "VPN" + suffix + "_DNS"
+            if not setting(text, key):
+                continue
+            gateway = setting(old, "AZ" + suffix + "_DNS") or setting(text, "AZ" + suffix + "_DNS")
+            previous = setting(old, key)
+            marker = key + "_AUTO"
+            managed_dns = setting(old, marker)
+            legacy = dns_pair(managed_dns or gateway)
+            custom = previous and dns_pair(previous) != legacy
+            # Only undo a previous automatic override on a known return to redirect mode.
+            keep_auto = bool(managed_dns and mode != "1" and not native)
+            desired = native
+            if managed_dns and not native:
+                desired = legacy if keep_auto else dns_pair(gateway)
+            if custom:
+                value = previous
+            elif desired:
+                value = ",".join(desired) if native or keep_auto else gateway
+            else:
+                continue
+            value = ",".join(str(ipaddress.IPv4Address(v.strip())) for v in value.split(","))
+            text = re.sub(r"(?m)^" + key + r"=.*$", key + "=" + value, text)
+            text = re.sub(r"(?m)^" + marker + r"=.*\n?", "", text)
+            if not custom and (native or keep_auto):
+                text = text.rstrip("\n") + "\n" + marker + "=" + value + "\n"
+            if custom or desired == legacy:
+                continue
+            folder = clients / ("vpn" + suffix)
+            if folder.is_symlink():
+                raise ValueError("Недопустимая ссылка на каталог клиентов")
+            for conf in sorted(folder.glob("*-am.conf")):
+                if conf.is_symlink():
+                    raise ValueError("Недопустимая ссылка на конфиг")
+                raw = conf.read_bytes()
+                dns = setting(raw.decode().split("[Peer]", 1)[0], "DNS")
+                if not dns or dns_pair(dns) != legacy:
+                    continue
+                new, count = re.subn(rb"(?m)^[ \t]*DNS[ \t]*=[^\r\n]*",
+                                     ("DNS = " + ", ".join(desired)).encode(), raw)
+                if count != 1:
+                    raise ValueError(f"Неоднозначный DNS в {conf.name}")
+                publish(conf, new, undo)
+                changed.append(str(conf.relative_to(clients)))
+        if old != text:
+            put_file(services, text.encode())
+        undo.pop_all()
+    if native:
+        print("DNS штатного полного VPN", ", ".join(native))
+    if changed:
+        print("Обновлён DNS. Повторно импортируйте", ", ".join(changed))
+
+
 def managed():
+    if len(sys.argv) in (6, 7) and sys.argv[1] == "--sync-dns":
+        try:
+            sync_dns(*map(Path, sys.argv[2:]))
+        except (ValueError, OSError, KeyError) as exc:
+            sys.exit(f"DNS: {exc}")
+        return True
     if len(sys.argv) != 3 or sys.argv[1] not in ("--publish", "--repair-tree", "--check-tree", "--check-profiles", "--migrate-tree"):
         return False
     path = Path(sys.argv[2])

@@ -84,6 +84,20 @@ class ClientPresets(unittest.TestCase):
                 self.assertEqual(ask.await_args.kwargs["preset"], "default")
         asyncio.run(check())
 
+    def test_dense_qr_is_a_photo_like_beta(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(bot, "FSInputFile", side_effect=lambda path, **kw: path), \
+                patch.object(bot.bot, "send_document", new_callable=AsyncMock) as doc, \
+                patch.object(bot.bot, "send_photo", new_callable=AsyncMock, create=True) as photo:
+            conf = Path(root) / "phone-am.conf"
+            conf.write_text("[Interface]\nI1 = <b 0x" + "01" * 1200 + ">")
+            qr = Path(root) / "phone.conf.png"
+            qr.write_bytes(b"png")
+            asyncio.run(bot.send_snapshot(42, "vpn", "phone", str(conf), str(qr), ""))
+            doc.assert_awaited_once()
+            self.assertEqual(doc.await_args.args, (42, str(conf)))
+            photo.assert_awaited_once()
+            self.assertEqual(photo.await_args.args, (42, str(qr)))
+
     def test_resend_uses_saved_marker(self):
         with tempfile.TemporaryDirectory() as root, patch.object(bot, "CLIENT_DIR", root), \
                 patch.object(bot.bot, "send_document", new_callable=AsyncMock) as send, \
@@ -157,6 +171,20 @@ class ClientPresets(unittest.TestCase):
             asyncio.run(bot.send_snapshot(42, "vpn", "phone", "", "", str(path)))
             file.assert_called_once_with(str(path), filename="phone-vpn.txt")
             send.assert_awaited_once()
+
+    def test_amnezia_series(self):
+        import base64
+        import struct
+        packed = bytes(range(256)) * 11
+        uri = "vpn://" + base64.urlsafe_b64encode(packed).decode().rstrip("=")
+        parts = bot.amnezia_qr_parts(uri)
+        self.assertEqual(len(parts), 4)
+        blocks = []
+        for i, part in enumerate(parts):
+            raw = base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+            self.assertEqual(struct.unpack(">hBBI", raw[:8]), (1984, len(parts), i, len(raw) - 8))
+            blocks.append(raw[8:])
+        self.assertEqual(b"".join(blocks), packed)
 
 
 if __name__ == "__main__":

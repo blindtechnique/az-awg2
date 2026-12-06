@@ -6,6 +6,7 @@
 # Использование:
 #   awg-client activate NAME SERVICE    повторить применение сохранённого ключа
 #   awg-client repair-exports            пересобрать ссылки и QR из .conf
+#   awg-client sync-dns                  сверить DNS полного VPN со штатным
 #   client-awg.sh add <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31] [--ttl 2h] [--client-preset default|testa|testb|testc]
 #   TestA, TestB и TestC меняют только MTU, J и I нового клиента. По умолчанию используется профиль слоя.
 #   client-awg.sh del   <name> [antizapret|vpn]    # удалить клиента
@@ -281,8 +282,7 @@ add_client() {
         # умер бы молча, без единой строки в выводе — искать такое потом больно
         allowed="${SUBNET}.0/24, ${dns}/32$(cat /etc/wireguard/ips 2>/dev/null || true)"
     else
-        # полный туннель: внутренний DNS сервера (стабильный, не зависит от смены
-        # публичного IP); ::/0 добавлен чтобы IPv6 не утекал мимо туннеля
+        # Полный туннель наследует отдельную настройку DNS штатного VPN.
         dns="${DNS_SRV:-10.29.8.1}"; allowed="0.0.0.0/0, ::/0"
     fi
     # Импорт .conf в AmneziaVPN 5.1.1.10 извлекает DNS только парой.
@@ -290,6 +290,7 @@ add_client() {
     # В AllowedIPs остаётся один маршрут к резолверу.
     client_dns="$dns"
     [[ "$dns" == *,* ]] || client_dns="$dns, $dns"
+    if [[ "$dns" == *,* && "$dns" != *" "* ]]; then client_dns="${dns/,/, }"; fi
 
     # Ключ сервера берём ДО рендера, обычным присваиванием: die внутри $( ) в
     # heredoc убивает только подоболочку — cat дописал бы «PublicKey = »
@@ -549,7 +550,7 @@ expire_check() {
 # Читающие команды (list, overview) оставлены без замка сознательно — иначе
 # бот вис бы на всё время восстановления.
 case "${1:-}" in
-    add|activate|repair-exports|del|regen-all)
+    add|activate|repair-exports|sync-dns|del|regen-all)
         lock_wait 60 "изменение клиентов" \
             || die "занято другой операцией (восстановление? обфускация?) — повтори" ;;
     expire-check)
@@ -561,20 +562,21 @@ esac
 
 # A watchdog may be about to restore the previous roster after a crash.
 case "${1:-}" in
-    add|activate|repair-exports|del|regen-all|expire-check)
+    add|activate|repair-exports|sync-dns|del|regen-all|expire-check)
         if [[ -f /var/lib/az-awg2-update/pending.json && ${AWG_RECOVERY_OWNER:-} != az-awg2 ]]; then
             die "Сначала завершите откат обновления AWG (az-awg2-update --recover)"
         fi ;;
 esac
 
 case "${1:-}" in
-    repair-exports|activate)
+    repair-exports|sync-dns|activate)
         [ ! -e "$AWG_DIR/.restore-in-progress" ] && [ ! -e "$AWG_DIR/.migrate-in-progress" ] \
             || die "Сначала завершите восстановление или миграцию" ;;
 esac
 
 case "${1:-}" in
     repair-exports) python3 "$EXPORT" --repair-tree "$CLIENT_DIR" ;;
+    sync-dns) python3 "$EXPORT" --sync-dns "$AWG_DIR/services.env" "$CLIENT_DIR" /root/antizapret /etc/wireguard ;;
     activate)
         [ "$#" = 3 ] || die "awg-client activate NAME SERVICE"
         activate_saved "$2" "$3" ;;

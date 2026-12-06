@@ -78,8 +78,12 @@ def replace(stack, path, data, mode=0o600):
 
 def settings(prefix, iface, port, net, old):
     base = str(net.network_address).rsplit(".", 1)[0]
-    return {prefix+"_IFACE": iface, prefix+"_PORT": port, prefix+"_SUBNET": base,
-            prefix+"_DNS": old[prefix[:-1]+"_DNS"], prefix+"_SPLIT": int(prefix.startswith("AZ"))}
+    source = prefix[:-1] + "_DNS"
+    result = {prefix+"_IFACE": iface, prefix+"_PORT": port, prefix+"_SUBNET": base,
+              prefix+"_DNS": old[source], prefix+"_SPLIT": int(prefix.startswith("AZ"))}
+    if prefix.startswith("VPN") and old.get(source + "_AUTO") == old[source]:
+        result[prefix + "_DNS_AUTO"] = old[source]
+    return result
 
 
 

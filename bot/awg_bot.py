@@ -900,6 +900,38 @@ async def send_awg_files(chat: int, svc: str, name: str):
         await send_snapshot(chat, svc, name, conf, base + ".conf.png", base + ".vpn")
 
 
+def amnezia_qr_parts(uri):
+    """AmneziaVPN qrCodeUtils framing, big-endian QDataStream QByteArray."""
+    import base64
+    import struct
+    if not uri.startswith("vpn://"):
+        return []
+    data = base64.urlsafe_b64decode(uri[6:] + "=" * (-len(uri[6:]) % 4))
+    count = (len(data) + 849) // 850
+    if not 1 <= count <= 10:
+        return []  # Keep the file and URI for very large configurations.
+    parts = []
+    for index in range(count):
+        block = data[index * 850:(index + 1) * 850]
+        header = struct.pack(">hBBI", 1984, count, index, len(block))
+        parts.append(base64.urlsafe_b64encode(header + block).rstrip(b"=").decode())
+    return parts
+
+
+async def send_qr_series(chat, uri):
+    try:
+        import segno
+        parts = amnezia_qr_parts(uri)
+    except (ImportError, ValueError):
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, part in enumerate(parts, 1):
+            image = Path(tmp) / f"amnezia-{i}.png"
+            segno.make(part, error="m", micro=False).save(str(image), scale=7, border=4)
+            await bot.send_photo(chat, FSInputFile(image),
+                                 caption=f"AmneziaVPN · QR {i}/{len(parts)}. Сканируй по порядку в одном сеансе.")
+
+
 async def send_snapshot(chat, svc, name, conf, qr, vpn):
     if os.path.exists(conf):
         with open(conf, encoding="utf-8") as stream:
@@ -912,25 +944,26 @@ async def send_snapshot(chat, svc, name, conf, qr, vpn):
                     + (profile_note(conf) if svc_is_v3(svc) else ""))
     # getsize > 0 — страховка от битого нулевого PNG: send_photo на пустом файле
     # роняет хендлер целиком, и пользователь остаётся с «⏳ Создаю…» навсегда.
-    if os.path.exists(qr) and os.path.getsize(qr) > 0:
+    native_qr = os.path.exists(qr) and os.path.getsize(qr) > 0
+    if native_qr:
         await bot.send_photo(chat, FSInputFile(qr),
                              caption="📱 QR — отсканируй в приложении AmneziaWG")
     else:
         # Молча пропасть QR не должен: экспортёр теперь не падает на слишком
         # длинном конфиге, а просто не делает картинку — объясняем, что дальше.
-        await bot.send_message(
-            chat, "ℹ️ QR недоступен. Проверьте размер конфига и библиотеку QR. "
-                  "Импортируй файл .conf или ссылку vpn:// ниже.")
+        await bot.send_message(chat, "Для AmneziaWG импортируй файл .conf. Одиночный QR создать не удалось.")
     if os.path.exists(vpn):
         with open(vpn, encoding="utf-8") as stream:
             uri = stream.read().strip()
         if len(uri) > 4096:
             await bot.send_document(chat, FSInputFile(vpn, filename=f"{name}-vpn.txt"),
                                     caption="🔗 Скопируй ссылку vpn:// целиком из файла в AmneziaVPN.")
-            return
-        await bot.send_message(chat, "🔗 <b>Ссылка vpn:// для приложения Amnezia</b>:",
-                               parse_mode="HTML")
-        await bot.send_message(chat, f"<code>{html.escape(uri)}</code>", parse_mode="HTML")
+        else:
+            await bot.send_message(chat, "🔗 <b>Ссылка vpn:// для приложения Amnezia</b>:",
+                                   parse_mode="HTML")
+            await bot.send_message(chat, f"<code>{html.escape(uri)}</code>", parse_mode="HTML")
+        if not native_qr and os.path.isfile(conf):
+            await send_qr_series(chat, uri)
 
 
 def ensure_vanilla_client_dirs():

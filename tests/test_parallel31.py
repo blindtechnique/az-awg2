@@ -18,6 +18,15 @@ import parallel31 as p
 
 
 class Independent(unittest.TestCase):
+    def test_follow_inherited_dns_only_while_managed(self):
+        from ipaddress import ip_network
+        old = dict(VPN3_DNS="1.1.1.1,1.0.0.1", VPN3_DNS_AUTO="1.1.1.1,1.0.0.1")
+        def settings():
+            return p.settings("VPN31", "vpn-awg31", 54321, ip_network("10.28.12.0/24"), old)
+        self.assertEqual(settings()["VPN31_DNS_AUTO"], old["VPN3_DNS"])
+        old["VPN3_DNS"] = "9.9.9.9"
+        self.assertNotIn("VPN31_DNS_AUTO", settings())
+
     def test_offline_vless_subnets_remain_reserved(self):
         reservation = self.d / "reserved.json"
         reservation.write_text(json.dumps(["10.29.12.0/24", "10.28.11.0/24"]))
