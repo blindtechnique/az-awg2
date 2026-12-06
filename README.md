@@ -2,10 +2,6 @@
 
 # AZ-AWG2 · AmneziaWG 2.0 и 3.1
 
-**Локальная alpha** · [Опциональный VLESS Reality, схема работы, проверки и ограничения](vless/README.md). Обычная установка AWG его не включает.
-
-Для Android доступен [экспериментальный профиль AntiZapret с локальным FakeDNS](vless/README.md#экспериментальный-antizapret-для-android). Его можно подготовить на компьютере из существующего AZ JSON без обновления сервера.
-
 **Установщик добавляет AmneziaWG 2.0 и 3.1 к работающему AntiZapret. Для каждой версии доступны выборочная маршрутизация AntiZapret и полный VPN.**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
