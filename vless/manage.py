@@ -288,6 +288,58 @@ def counters():
     return {r["name"]: int(r.get("value", 0)) for r in json.loads(raw).get("stat") or []}
 
 
+STATS = Path("/opt/antizapret-awg/awg_stats.py")
+
+
+def traffic_snapshot(c, invocation, raw):
+    # Xray keys its counters by email. Reissuing the same name can reuse
+    # the counter, but must not transfer the previous owner's lifetime total.
+    users = {}
+    for name, user in c["users"].items():
+        identity = hashlib.sha256(encode([user[m] for m in p.MODES])).hexdigest()
+        users[name] = dict(identity=identity, active=p.active(user))
+    traffic = {}
+    for key, value in raw.items():
+        match = re.fullmatch(r"user>>>(" + p.NAME + r"@(az|vpn))>>>traffic>>>(uplink|downlink)", key)
+        if match:
+            traffic.setdefault(match[1], {})[match[3]] = value
+    return dict(invocation=invocation, users=users, traffic=traffic)
+
+
+def record_traffic(c, retiring=False):
+    # Called under the VLESS lock. The writer takes the AWG lock only
+    # non-blockingly. Never reset Xray counters or pass credentials to it.
+    def query(*args):
+        return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL, timeout=3).strip()
+
+    def invocation():
+        return query("systemctl", "show", "--property=InvocationID", "--value", CORE)
+
+    run = invocation()
+    p.require(re.fullmatch("[0-9a-f]{32}", run) and int(run, 16), "Нет запуска Xray")
+    raw = json.loads(query("ip", "netns", "exec", net.NS, XR, "api", "statsquery",
+                           "--server=127.0.0.1:10085"))
+    p.require(invocation() == run, "Xray перезапустился во время опроса")
+    snapshot = traffic_snapshot(c, run, {r["name"]: int(r.get("value", 0)) for r in raw.get("stat") or []})
+    if retiring:
+        for user in snapshot["users"].values():
+            user["active"] = False
+    result = subprocess.run([sys.executable, "-I", STATS, "ingest-vless"], input=encode(snapshot),
+                            capture_output=True, timeout=4)
+    p.require(result.returncode == 0 and result.stdout.strip() == b"saved",
+              "Не удалось сохранить статистику VLESS. Проверьте версию слоя AWG и доступ к базе")
+
+
+def checkpoint_traffic(c, retiring=False):
+    if c is None or not STATS.is_file():
+        return
+    try:
+        record_traffic(c, retiring)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        # Accounting must never prevent expiry, rollback or a service restart.
+        print("Пропущен снимок статистики VLESS", file=sys.stderr)
+
+
 def close_access():
     # Stop listeners first, including active proxy connections. Stopping only
     # the socket would leave existing connections and the old UUIDs alive.
@@ -470,7 +522,11 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
         if periodic and changed:
             check(binary, json.loads(files[SERVER]))
         if recovering or revoking or STATE in changed or SERVER in changed:
+            if SERVER in changed:
+                checkpoint_traffic(old)
             publish_users(c, files, changed, target, pending)
+            if SERVER in changed:
+                checkpoint_traffic(c)
         else:
             # Repair out-of-band membership drift without recycling the listener.
             reconcile(json.loads(files[SERVER]))
@@ -486,6 +542,7 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
     write(pending, encode(c))
     try:
         if not fresh:
+            checkpoint_traffic(old)
             close_access()
             if release:
                 system("stop", NETWORK)
@@ -498,6 +555,7 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
         activate(c, rebuild=bool(release))
         pending.unlink()
         durable(pending)
+        checkpoint_traffic(c)
     except BaseException:
         with contextlib.suppress(Exception):
             close_access()
@@ -537,6 +595,7 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
 
 def remove(c):
     p.require(CTL.is_symlink() and CTL.readlink() == CURRENT / "manage.py", "Чужой az-vless")
+    checkpoint_traffic(c, retiring=True)
     system("disable", "--now", TIMER, ENTRY, SUB, CORE)
     system("stop", PROXY, NETWORK)
     net.down()
@@ -719,7 +778,9 @@ def parser():
     a.add_argument("--require-warp-route", choices=p.MODES,
                    help="Проверить выбор таблицы и NAT для заданной политики. Фактический внешний IP проверяется отдельно")
     a.add_argument("--probe-port", type=int, default=443)
-    for cmd in ("list", "stats", "sync", "remove", "net-up", "net-down", "net-check"):
+    sub.add_parser("stats").add_argument("--record", action="store_true",
+                                         help="Сохранить показания в общей статистике без сброса счётчиков")
+    for cmd in ("list", "sync", "remove", "net-up", "net-down", "net-check"):
         sub.add_parser(cmd)
     return ap
 
@@ -825,7 +886,10 @@ def main(a):
     elif cmd == "list":
         print(json.dumps({n: u["expires"] for n, u in c["users"].items() if p.active(u)}))
     elif cmd == "stats":
-        print(json.dumps(counters()))
+        if a.record:
+            record_traffic(c)
+        else:
+            print(json.dumps(counters()))
     elif cmd == "subscriptions":
         print(json.dumps(subscriptions(c, a.name, a.happ)))
     elif cmd == "export":

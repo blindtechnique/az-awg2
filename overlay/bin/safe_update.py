@@ -307,7 +307,7 @@ def recover(stage, target, entries, before, services, cause):
     print("Файлы возвращены. Повторно проверяю службы и туннели.", flush=True)
     try:
         # Older installed doctors may return 0 on errors or lack --strict.
-        run("bash", BIN / "awg-doctor.sh", "--deep", "--strict")
+        run("bash", BIN / "awg-doctor.sh", "--deep", "--strict", env=dict(os.environ, AWG_DOCTOR_AWG_ONLY="1"))
         verify_profiles(stage)
         expire(stage, services, entries, live=True)
         check_live(services)
@@ -370,7 +370,7 @@ def update(repo, folder):
                   (DEST / (PREFIX + "rev")).read_text().strip() == short
                   and revision == git("rev-parse", "HEAD"), "Не совпадает установленная версия")
             verify_saved(stage, bot_active)
-            run("bash", DEST / "awg-doctor.sh", "--deep", "--strict")
+            run("bash", DEST / "awg-doctor.sh", "--deep", "--strict", env=dict(os.environ, AWG_DOCTOR_AWG_ONLY="1"))
             verify_saved(stage, bot_active)
             expire(stage, services, entries, live=True)
             verify_saved(stage, bot_active)

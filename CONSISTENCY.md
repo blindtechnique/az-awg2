@@ -72,6 +72,8 @@ NAT для подсетей слоя тоже делает ваниль по а�
 | идентичность AWG2 | ключ сервера, пиры/PSK/AllowedIPs и порт в серверном конфиге | живой интерфейс | `check_awg2_profile` | bad |
 | слой включён/выключен | `services.env:LAYER2`, `LAYER3` | серверный конфиг, `<iface>.env`, `<iface>.v3`, каталог клиентов | `check_plan` | bad |
 | незавершённая операция | — | `.restore-in-progress`, `.migrate-in-progress` | `check_marks` | bad |
+| необязательный VLESS | установленный модуль и его состояние | вход, Xray, синхронизация и DNS через `az-vless doctor` | `check_vless` | bad |
+| WARP для VLESS | обнаруженные политики | маршрут и NAT | `check_vless` | warn |
 
 <!-- CONSISTENCY-TABLE-END -->
 

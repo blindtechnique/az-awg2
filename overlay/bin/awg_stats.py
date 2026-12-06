@@ -18,21 +18,26 @@ peer-pubkey с именем клиента (по комментарию '# name'
   awg_stats.py init
   awg_stats.py poll            # один опрос (запускать по таймеру/из бота)
   awg_stats.py overview        # сводка по всем клиентам
-  awg_stats.py client <name>   # детально по клиенту (по дням)
+  awg_stats.py client <name>   # детально по клиенту
+  awg_stats.py client <name> vless  # оба режима одного клиента VLESS
   awg_stats.py prune [days]    # удалить сырые сэмплы старше N дней (default 14)
 
 Онлайн = последний handshake < 180 секунд назад.
 """
 
+import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import time
+from collections import namedtuple
 from datetime import datetime, timezone
 
 DB_PATH = os.environ.get("AWG_STATS_DB", "/opt/antizapret-awg/stats.db")
 AWG_DIR = os.environ.get("AWG_DIR", "/etc/amnezia/amneziawg")
+VLESS = "/usr/local/bin/az-vless"
 
 # ── замок на состояние слоя ──────────────────────────────────────────────────
 # Тот же файл, что берут awg-backup.sh и awg-client.sh: flock(1) и fcntl.flock
@@ -165,6 +170,17 @@ CREATE INDEX IF NOT EXISTS idx_conn_pubkey ON connections(pubkey, ts);
 CREATE TABLE IF NOT EXISTS geoip (
     ip TEXT PRIMARY KEY, city TEXT, country TEXT, isp TEXT, ts INTEGER
 );
+CREATE TABLE IF NOT EXISTS vless_clients (
+    identity TEXT PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL, seen INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vless_cursor (
+    email TEXT PRIMARY KEY, invocation TEXT NOT NULL, identity TEXT NOT NULL,
+    up INTEGER NOT NULL, down INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vless_daily (
+    identity TEXT, mode TEXT, day TEXT, up INTEGER NOT NULL, down INTEGER NOT NULL, activity INTEGER,
+    PRIMARY KEY(identity, mode, day)
+);
 """
 
 
@@ -183,6 +199,94 @@ def init_db():
         cols = [r[1] for r in c.execute("PRAGMA table_info(peers)").fetchall()]
         if "origin" not in cols:
             c.execute("ALTER TABLE peers ADD COLUMN origin TEXT DEFAULT 'awg2'")
+
+
+def ingest_vless(snapshot):
+    """One atomic checkpoint. Xray counters belong to an invocation and email,
+    historical traffic belongs to the credential pair. Never modify AWG rows."""
+    generation = snapshot["invocation"]
+    users, traffic = snapshot["users"], snapshot["traffic"]
+    if not re.fullmatch(r"[0-9a-f]{32}", generation) or not int(generation, 16):
+        raise ValueError("invalid invocation")
+    if not isinstance(users, dict) or not isinstance(traffic, dict):
+        raise ValueError("invalid snapshot")
+    now = int(time.time())
+    day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
+    init_db()
+    with db() as c:
+        c.execute("UPDATE vless_clients SET active=0 WHERE active=1")
+        owners = {}
+        for name, user in users.items():
+            uid = user["identity"]
+            if (not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name)
+                    or not re.fullmatch(r"[0-9a-f]{64}", uid) or type(user["active"]) is not bool):
+                raise ValueError("invalid client")
+            c.execute("""INSERT INTO vless_clients VALUES(?,?,?,?)
+                         ON CONFLICT(identity) DO UPDATE SET name=excluded.name,
+                         active=excluded.active,seen=excluded.seen""", (uid, name, user["active"], now))
+            for mode in ("az", "vpn"):
+                owners[name + "@" + mode] = uid
+        previous = {email: (uid, up, down) for email, uid, up, down in c.execute(
+            "SELECT email,identity,up,down FROM vless_cursor WHERE invocation=?", (generation,))}
+        c.execute("DELETE FROM vless_cursor")
+        for email, values in traffic.items():
+            old_uid, old_up, old_down = previous.get(email, ("", 0, 0))
+            uid = owners.get(email, old_uid)
+            if not uid:  # unknown or unrelated Xray account
+                continue
+            up, down = values.get("uplink", 0), values.get("downlink", 0)
+            if any(type(n) is not int or n < 0 for n in (up, down)):
+                raise ValueError("invalid counter")
+            c.execute("INSERT INTO vless_cursor VALUES(?,?,?,?,?)", (email, generation, uid, up, down))
+            du = up - old_up if up >= old_up else up
+            dd = down - old_down if down >= old_down else down
+            if du or dd:
+                c.execute("""INSERT INTO vless_daily VALUES(?,?,?,?,?,?)
+                             ON CONFLICT(identity,mode,day) DO UPDATE SET
+                             up=up+excluded.up,down=down+excluded.down,activity=excluded.activity""",
+                          (uid, email.rsplit("@", 1)[1], day, du, dd, now))
+
+
+def refresh_vless():
+    if not os.path.isfile(VLESS):
+        return False
+    try:
+        return subprocess.run([VLESS, "stats", "--record"], timeout=10, capture_output=True).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+VlessRow = namedtuple("VlessRow", "name active seen up down today activity")
+
+
+def vless_rows(c, today):
+    rows = c.execute("""SELECT name,active,seen,coalesce(sum(up),0),coalesce(sum(down),0),
+                        coalesce(sum(CASE WHEN day=? THEN up+down END),0),max(activity)
+                        FROM vless_clients LEFT JOIN vless_daily USING(identity)
+                        GROUP BY identity ORDER BY active DESC,seen DESC""", (today,)).fetchall()
+    return [VlessRow(*row) for row in rows]
+
+
+def vless_card(c, name):
+    row = c.execute("""SELECT identity,active,seen FROM vless_clients WHERE name=?
+                       ORDER BY active DESC,seen DESC,rowid DESC LIMIT 1""", (name,)).fetchone()
+    if not row:
+        return f"📊 <b>{name}</b> · VLESS\nПока нет сохранённых показаний."
+    uid, active, seen = row
+    today = datetime.now(timezone.utc).date().isoformat()
+    parts = dict((mode, (up, down, day, ts)) for mode, up, down, day, ts in c.execute(
+        """SELECT mode,sum(up),sum(down),sum(CASE WHEN day=? THEN up+down ELSE 0 END),max(activity)
+           FROM vless_daily WHERE identity=? GROUP BY mode""", (today, uid)))
+    up, down, day = (sum(x[i] for x in parts.values()) for i in range(3))
+    ts = max((x[3] for x in parts.values()), default=0)
+    lines = [f"📊 <b>{name}</b> · VLESS" + ("" if active else " · архив"),
+             f"Всего ↓{human(down)} ↑{human(up)} (Σ {human(up+down)})",
+             f"Сегодня (UTC) {human(day)}", "", "↓ скачано · ↑ отправлено клиентом"]
+    for mode, label in (("az", "AntiZapret"), ("vpn", "VPN (full)")):
+        u, d, _, _ = parts.get(mode, (0, 0, 0, 0))
+        lines.append(f"{label} ↓{human(d)} ↑{human(u)}")
+    lines += ["", "Последний трафик " + dt(ts), "Снимок " + dt(seen)]
+    return "\n".join(lines)
 
 
 # ── маппинг pubkey → имя клиента ─────────────────────────────────────────────
@@ -462,9 +566,10 @@ def overview() -> str:
             SELECT p.name, p.iface, p.origin, t.rx_life, t.tx_life, t.last_handshake, p.pubkey
             FROM peers p LEFT JOIN totals t ON p.pubkey=t.pubkey
             ORDER BY (t.rx_life+t.tx_life) DESC""").fetchall()
-        if not rows:
+        vl = vless_rows(c, today)
+        if not rows and not vl:
             return "Пока нет данных (клиенты не подключались)."
-        out = ["👥 Клиенты (по объёму трафика):", ""]
+        ranked = []
         online = 0
         for name, iface, origin, rxl, txl, hs, pk in rows:
             is_on = hs and (now - hs) < ONLINE_WINDOW
@@ -475,11 +580,24 @@ def overview() -> str:
             drow = c.execute("SELECT rx,tx FROM daily WHERE pubkey=? AND day=?",
                              (pk, today)).fetchone()
             td = human((drow[0] if drow else 0) + (drow[1] if drow else 0))
-            out.append(f"{dot}{tag} {name} [{iface}]  ↓{human(rxl)} ↑{human(txl)} "
-                       f"· сегодня {td} · {ago(hs)}")
+            ranked.append(((rxl or 0)+(txl or 0), f"{dot}{tag} {name} [{iface}]  ↓{human(rxl)} ↑{human(txl)} "
+                           f"· сегодня {td} · {ago(hs)}"))
+        for name, active, seen, up, down, day, ts in vl:
+            label = "VLESS" if active else "VLESS · архив"
+            ranked.append((up+down, f"{name} [{label}] ↓{human(up)} ↑{human(down)} "
+                           f"· сегодня {human(day)} · трафик {ago(ts)}"))
+        out = ["👥 Клиенты (по объёму трафика):", ""]
+        if vl:
+            out.append("На сервере ↓ получено от клиента, ↑ отправлено клиенту")
+        out.extend(line for _, line in sorted(ranked, key=lambda row: -row[0]))
         tot = c.execute("SELECT SUM(rx_life),SUM(tx_life) FROM totals").fetchone()
-        out += ["", f"Онлайн: {online}/{len(rows)} · всего "
-                    f"↓{human(tot[0])} ↑{human(tot[1])}"]
+        # Existing totals use the server perspective (RX from the client).
+        rx = (tot[0] or 0) + sum(r.up for r in vl)
+        tx = (tot[1] or 0) + sum(r.down for r in vl)
+        out += ["", f"Онлайн: {online}/{len(rows)}" + (" (без VLESS)" if vl else "") +
+                f" · всего ↓{human(rx)} ↑{human(tx)}"]
+        if vl:
+            out.append(f"VLESS · клиентов {sum(r.active for r in vl)} · снимок {dt(max(r.seen for r in vl))}")
         return "\n".join(out)
 
 
@@ -513,6 +631,8 @@ def client(name: str, origin: str = None) -> str:
     init_db()
     now = int(time.time())
     with db() as c:
+        if origin == "vless":
+            return vless_card(c, name)
         if origin:
             prows = c.execute("""SELECT pubkey,iface,origin FROM peers
                                  WHERE name=? AND origin=? ORDER BY iface""",
@@ -522,6 +642,8 @@ def client(name: str, origin: str = None) -> str:
                                  WHERE name=? ORDER BY origin, iface""",
                               (name,)).fetchall()
         if not prows:
+            if origin is None and c.execute("SELECT 1 FROM vless_clients WHERE name=?", (name,)).fetchone():
+                return vless_card(c, name)
             # клиент может существовать в серверном конфиге, но ещё ни разу
             # не подключался — тогда его нет в БД статистики
             for pk2, (nm, ifc, org2) in load_names().items():
@@ -595,7 +717,8 @@ def client(name: str, origin: str = None) -> str:
 def _cpu_pct():
     try:
         def snap():
-            f = open("/proc/stat").readline().split()[1:]
+            with open("/proc/stat") as stream:
+                f = stream.readline().split()[1:]
             v = list(map(int, f)); idle = v[3] + v[4]; return sum(v), idle
         t1, i1 = snap(); time.sleep(0.3); t2, i2 = snap()
         dt = t2 - t1; di = i2 - i1
@@ -607,8 +730,9 @@ def _cpu_pct():
 def _mem():
     try:
         m = {}
-        for line in open("/proc/meminfo"):
-            k, v = line.split(":"); m[k] = int(v.split()[0]) * 1024
+        with open("/proc/meminfo") as stream:
+            for line in stream:
+                k, v = line.split(":"); m[k] = int(v.split()[0]) * 1024
         total = m["MemTotal"]; avail = m.get("MemAvailable", m["MemFree"])
         return total, total - avail
     except Exception:  # noqa: BLE001
@@ -617,7 +741,8 @@ def _mem():
 
 def _uptime():
     try:
-        s = int(float(open("/proc/uptime").read().split()[0]))
+        with open("/proc/uptime") as stream:
+            s = int(float(stream.read().split()[0]))
         d, s = divmod(s, 86400); h, s = divmod(s, 3600); m = s // 60
         return f"{d}д {h}ч {m}м"
     except Exception:  # noqa: BLE001
@@ -629,7 +754,8 @@ def server_info() -> str:
     now = int(time.time())
     load = "?"
     try:
-        load = " / ".join(open("/proc/loadavg").read().split()[:3])
+        with open("/proc/loadavg") as stream:
+            load = " / ".join(stream.read().split()[:3])
     except Exception:  # noqa: BLE001
         pass
     cpu = _cpu_pct()
@@ -665,8 +791,21 @@ def server_info() -> str:
         d24 = c.execute("SELECT SUM(rx),SUM(tx) FROM daily WHERE day=?", (day,)).fetchone()
         top = c.execute("""SELECT p.name, (t.rx_life+t.tx_life) tot FROM peers p
                            JOIN totals t ON p.pubkey=t.pubkey ORDER BY tot DESC LIMIT 5""").fetchall()
-    tot_all = human((tot[0] or 0) + (tot[1] or 0))
-    d24_all = human((d24[0] or 0) + (d24[1] or 0)) if d24 else "0B"
+        vl = vless_rows(c, day)
+    active = [r for r in vl if r.active]
+    recent = sum(bool(r.activity and now-r.activity < ONLINE_WINDOW) for r in active)
+    total_clients += len(active)
+    total_configs += 2 * len(active)
+    volume = sum(r.up+r.down for r in vl)
+    vl_today = sum(r.today for r in vl)
+    tot_all = human(sum(n or 0 for n in tot) + volume)
+    d24_all = human(sum(n or 0 for n in d24) + vl_today)
+    top += [(r.name + (" · VLESS" if r.active else " · VLESS, архив"), r.up+r.down)
+            for r in vl if r.up+r.down]
+    top = sorted(top, key=lambda r: -r[1])[:5]
+    count = f"👥 Клиентов: {total_clients}"
+    if total_configs != total_clients:
+        count += f" ({total_configs} конфигов)"
     out = [
         "🖥 <b>Сервер</b>",
         f"CPU {cpu:.1f}% · RAM {100.0*muse/mtot if mtot else 0:.0f}% "
@@ -674,9 +813,13 @@ def server_info() -> str:
         f"Диск {dpct:.0f}% · аптайм {_uptime()}",
         f"Load avg: {load}",
         "",
-        f"👥 Клиентов: {total_clients}"        + (f" ({total_configs} конфигов)" if total_configs != total_clients else "")        + f" · онлайн {online}",
-        f"За 24ч: {d24_all} · всего: {tot_all}",
+        count + f" · онлайн {online}" + (" (без VLESS)" if vl else ""),
+        f"Сегодня (UTC) {d24_all} · всего {tot_all}",
     ]
+    if vl:
+        out += [f"VLESS · клиентов {len(active)} · активны за 3 мин {recent}",
+                f"Сегодня {human(vl_today)} · всего {human(volume)}",
+                f"Последний снимок VLESS {dt(max(r.seen for r in vl))}"]
     if top:
         out.append("\n🔝 Топ-5 по трафику:")
         for nm, tt in top:
@@ -688,6 +831,21 @@ def server_info() -> str:
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "overview"
+    warning = ""
+    needs_vless = cmd in ("poll", "overview", "server") or (
+        cmd == "client" and (len(sys.argv) == 3 or sys.argv[3:4] == ["vless"]))
+    if needs_vless and os.path.isfile(VLESS):
+        if not refresh_vless():
+            warning = "⚠️ Нет свежего снимка VLESS. Показаны сохранённые данные. Проверьте az-vless stats --record."
+    if cmd == "ingest-vless":
+        snapshot = json.load(sys.stdin)
+        fh = state_lock()
+        if fh is None:
+            raise BusyError()
+        with fh:
+            ingest_vless(snapshot)
+        print("saved")
+        return
     if cmd == "init":
         init_db(); print(f"DB готова: {DB_PATH}")
     elif cmd == "poll":
@@ -717,6 +875,8 @@ def main():
         prune(int(sys.argv[2]) if len(sys.argv) > 2 else SAMPLE_RETENTION_DAYS)
     else:
         print(__doc__)
+    if warning:
+        print(warning, file=sys.stderr if cmd == "poll" else sys.stdout)
 
 
 if __name__ == "__main__":

@@ -73,6 +73,7 @@ class Flow(StatesGroup):
     azcfg_input = State()
     vless_name = State()
     vless_setting = State()
+    vless_probe = State()
 
 
 # какой config-файл AntiZapret редактирует админ (chat_id → имя файла)
@@ -748,7 +749,7 @@ def render_doctor(out: str, err: str = "") -> str:
         msg = (err or out or "").strip() or "не удалось получить результат"
         return f"🩺 <b>Диагностика</b>\n\n{html.escape(msg[:1500])}"
 
-    icon = {"OK": "🟢", "FAIL": "🔴", "WARN": "🟡"}
+    icon = {"OK": "🟢", "FAIL": "🔴", "WARN": "🟡", "INFO": "ℹ️"}
     lines, first = [], True
     for ch in data.get("checks", []):
         st, text = ch.get("status", ""), html.escape(ch.get("text", ""))
@@ -759,15 +760,32 @@ def render_doctor(out: str, err: str = "") -> str:
             lines.append(f"{icon.get(st, '•')} {text}")
 
     problems = data.get("problems", 0)
-    total = sum(1 for ch in data.get("checks", []) if ch.get("status") != "SECTION")
+    total = sum(1 for ch in data.get("checks", []) if ch.get("status") in ("OK", "FAIL", "WARN"))
     warns = sum(1 for ch in data.get("checks", []) if ch.get("status") == "WARN")
     if problems:
         tail = f"🔴 <b>Проблем: {problems}</b> из {total} проверок"
     elif warns:
-        tail = f"🟡 <b>Всё работает</b>, замечаний: {warns}"
+        tail = f"🟡 <b>Есть замечания</b> · {warns}"
+    elif not total:
+        tail = "Нет активных проверок."
     else:
-        tail = f"🟢 <b>Всё в порядке</b> — {total} проверок пройдено"
-    return "🩺 <b>Диагностика</b>\n\n" + "\n".join(lines) + "\n\n" + tail
+        tail = f"🟢 <b>Всё в порядке</b> · пройдено проверок {total}"
+    return "🩺 <b>Диагностика</b>\n" + tail + "\n\n" + "\n".join(lines)
+
+
+async def show_doctor(c, body, markup):
+    # Each diagnostic line has balanced HTML. Keep controls on the last page.
+    chunks = [""]
+    for line in body.splitlines(keepends=True):
+        if len(chunks[-1]) + len(line) > 3900 and chunks[-1]:
+            chunks.append("")
+        chunks[-1] += line
+    if len(chunks) == 1:
+        return await show(c, body, markup, stamp=True)
+    await show(c, chunks[0], None)
+    for chunk in chunks[1:-1]:
+        await c.message.answer(chunk, parse_mode="HTML")
+    return await c.message.answer(chunks[-1], parse_mode="HTML", reply_markup=markup)
 
 
 def render_selftest(out: str) -> str:
@@ -1323,6 +1341,20 @@ async def vl_preview(message, *args):
                          reply_markup=kb(rows + [back(VL_BACK)]))
 
 
+@dp.message(Flow.vless_probe, F.text)
+async def vl_probe_input(m: Message, state: FSMContext):
+    if not is_admin(m.chat.id) or m.chat.type != "private" or m.from_user.id != m.chat.id:
+        return
+    domain = m.text.strip().lower()
+    nav = kb([back("vl:doctor")])
+    if len(domain) > 253 or not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z][a-z0-9-]{0,62}", domain):
+        return await m.answer("Введите только домен, например youtube.com", reply_markup=nav)
+    await state.clear()
+    _, out, err = await asyncio.to_thread(run, ["/usr/local/bin/awg-doctor", "--vless-only",
+                                                "--json", "--vless-domain", domain])
+    await m.answer(f"<b>{domain}</b> · TCP 443\n" + render_doctor(out, err), parse_mode="HTML", reply_markup=nav)
+
+
 @dp.message(Flow.vless_setting, F.text)
 async def vl_setting_input(m: Message, state: FSMContext):
     if not is_admin(m.chat.id) or m.chat.type != "private" or m.from_user.id != m.chat.id:
@@ -1414,9 +1446,13 @@ async def vl_menu(c, state, action):
         if op == "add":
             await state.set_state(Flow.vless_name)
             return await show(c, "Введите имя. Для временного клиента добавьте срок в днях, например ivan 7.", nav)
+        if op == "probe":
+            await state.set_state(Flow.vless_probe)
+            return await show(c, "Введите домен из своего списка AntiZapret. Проверим выдачу Fake IP и соединение по TCP 443.",
+                              kb([back("vl:doctor")]))
         if op == "doctor":
-            info = await vl_call("doctor")
-            return await show(c, html.escape(json.dumps(info, indent=2)), nav)
+            _, out, err = await asyncio.to_thread(run, ["/usr/local/bin/awg-doctor", "--vless-only", "--json"])
+            return await show_doctor(c, render_doctor(out, err), kb([[("Проверить Fake IP", "vl:probe")], back("vl:menu")]))
         if op == "confirm":
             await vl_call("confirm", name, str(c.from_user.id))
             return await show(c, "Готово. После замены ссылки скачайте новые данные.", nav)
@@ -1452,11 +1488,7 @@ async def vl_menu(c, state, action):
             label = "Удалить оба профиля" if op == "delete" else "Заменить все ссылки подписок"
             return await show(c, f"{label} для {name}?", kb([
                 [("Подтвердить в течение 2 минут", "vl:confirm:" + nonce)], back("vl:user:" + name)]))
-        stats = await vl_call("stats")
-        lines = [name, "Трафик с запуска Xray, байт"]
-        for mode in ("az", "vpn"):
-            prefix = f"user>>>{name}@{mode}>>>traffic>>>"
-            lines.append(f"{mode.upper()} ↑ {stats.get(prefix+'uplink', 0)} ↓ {stats.get(prefix+'downlink', 0)}")
+        lines = [await asyncio.to_thread(stats, "client", name, "vless")]
         if users[name]:
             lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(users[name])))
         return await show(c, "\n".join(lines), kb([
@@ -1489,7 +1521,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await show(c, menu_header(), main_menu())
 
     if d == "info:server":
-        return await show(c, stats("server"),
+        return await show(c, await asyncio.to_thread(stats, "server"),
                           kb([[("🔄 Обновить", "info:server")], back()]), stamp=True)
 
     if d == "clients:menu":
@@ -1968,7 +2000,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
             await show(c, "🩺 Проверяю связность…" +
                        ("\n<i>глубокая проверка поднимает клиента в namespace, "
                         "это до минуты</i>" if deep else ""), kb([back()]))
-            rc, out, err = run(["/usr/local/bin/awg-doctor", "--json"]
+            rc, out, err = await asyncio.to_thread(run, ["/usr/local/bin/awg-doctor", "--json"]
                                + (["--deep"] if deep else []), timeout=240)
             body = render_doctor(out, err)
         rows = [[("🔄 Ещё раз", d)]]
@@ -1976,8 +2008,10 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
             rows.append([("🔬 Глубокая проверка", "doctor:deep")])
         if d != "doctor:selftest":
             rows.append([("📄 Проверить конфиги клиентов", "doctor:selftest")])
+        if os.path.isfile(VLESS):
+            rows.append([("Проверить Fake IP VLESS", "vl:probe")])
         rows.append(back())
-        return await show(c, body, kb(rows), stamp=True)
+        return await show_doctor(c, body, kb(rows))
 
     if d.startswith("parallel31:"):
         if not has_parallel31():

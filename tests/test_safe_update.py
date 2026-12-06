@@ -118,12 +118,14 @@ class Update(unittest.TestCase):
             admins = "11" if self.fault == "admins" else "11,22"
             (su.DEST / "bot.env").write_text(f"AWG_BOT_TOKEN=fake\nAWG_BOT_ADMINS={admins}\n")
         elif args[1] == su.BIN / "awg-doctor.sh":
+            self.assertEqual(kwargs["env"]["AWG_DOCTOR_AWG_ONLY"], "1")
             self.calls.append("recheck")
             self.assertEqual(args[2:], ("--deep", "--strict"))
             if self.fault == "recheck":
                 raise subprocess.CalledProcessError(1, args)
         else:
             self.assertEqual(args[1:], (su.DEST / "awg-doctor.sh", "--deep", "--strict"))
+            self.assertEqual(kwargs["env"]["AWG_DOCTOR_AWG_ONLY"], "1")
             self.calls.append("doctor")
             if self.fault in ("doctor", "recheck", "restart"):
                 raise subprocess.CalledProcessError(1, args)

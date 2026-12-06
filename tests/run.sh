@@ -185,6 +185,7 @@ run "пояснение про «version 3.1» у слоя 3.0"      "$PY" tests
 
 head_ "Статистика"
 run "карточка клиента суммирует его интерфейсы" "$PY" tests/test_stats_client.py
+run "VLESS: общая история, сбросы счётчиков и диагностика" "$PY" tests/test_vless_stats.py
 run "счётчик считает людей, а не конфиги"       "$PY" tests/test_stats_overview.py
 
 run "Безопасное обновление из меню и Telegram" python3 tests/test_update_ui.py

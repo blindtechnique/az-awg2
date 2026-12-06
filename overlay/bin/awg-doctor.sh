@@ -5,6 +5,8 @@
 #   awg-doctor              # быстрые проверки (секунды)
 #   awg-doctor --deep       # + локальный handshake временного клиента
 #   awg-doctor --json       # машинно-читаемо (для бота)
+#   awg-doctor --vless-only # только необязательный VLESS
+#   awg-doctor --deep --vless-domain example.org  # укажите домен из своего списка Fake IP
 #
 # Зачем: обычная беда — «клиент не подключается», а причина где-то между
 # профилем обфускации, портом, NAT ванили и MTU. Скрипт проходит цепочку
@@ -19,12 +21,15 @@ AWG_DIR=/etc/amnezia/amneziawg
 SERVICES="$AWG_DIR/services.env"
 DEST=/opt/antizapret-awg
 DEEP=0; JSON=0; STRICT=0
+VL_ONLY=0; VL_DOMAIN=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --strict) STRICT=1; shift ;;
         --deep) DEEP=1; shift ;;
         --json) JSON=1; shift ;;
+        --vless-only) VL_ONLY=1; shift ;;
+        --vless-domain) [[ -n ${2:-} ]] || exit 2; VL_DOMAIN=$2; shift 2 ;;
         # Справка — это шапка файла, а не диапазон строк: жёсткие номера не
         # знают, где она кончилась, и ошибаются молча в обе стороны.
         -h|--help) awk 'NR==1||/^# *SPDX-/{next} /^#/{sub(/^# ?/,"");print;next} {exit}' "$0"; exit 0 ;;
@@ -63,6 +68,105 @@ warn() {
 # заголовок секции попадает и в JSON: бот рисует по нему структуру,
 # иначе в чат приезжает плоская простыня без разделов
 head_() { REPORT+=("SECTION|$1"); [ "$JSON" = 1 ] || printf '\n\033[1m%s\033[0m\n' "$1"; }
+
+check_vless() {
+    local ctl=/usr/local/bin/az-vless result status text
+    head_ "VLESS Reality"
+    if [[ ! -x $ctl || ! -f /etc/antizapret-vless/state.json ]]; then
+        if [[ -e $ctl || -L $ctl || -e /opt/antizapret-vless/current || -L /opt/antizapret-vless/current ||
+              -e /etc/systemd/system/az-vless.service || -e /etc/antizapret-vless/pending.json ]]; then
+            bad "Неполная установка VLESS. Проверьте az-vless и state.json"
+        else
+            info "Не установлен, модуль необязателен"
+        fi
+        return
+    fi
+    # Only display known fields. Raw stderr, links and credentials stay local.
+    if ! result=$(python3 -I - "$ctl" "$VL_DOMAIN" 2>/dev/null <<'PY'
+import ipaddress, json, subprocess, sys
+ctl, domain = sys.argv[1:]
+args = [ctl, "doctor"] + (["--domain", domain] if domain else [])
+try:
+    data = json.loads(subprocess.check_output(args, timeout=35, stderr=subprocess.DEVNULL))
+except subprocess.TimeoutExpired:
+    print("FAIL|Нет ответа за 35 секунд. Повторите az-vless doctor")
+except subprocess.CalledProcessError:
+    for unit in ("az-vless-entry.socket", "az-vless.service", "az-vless-sync.timer"):
+        active = subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=3).returncode == 0
+        print(("OK|" if active else "FAIL|") + unit + (" работает" if active else " не активен"))
+    if domain:
+        print("FAIL|Проверка с доменом не пройдена. Проверьте обычную диагностику, выдачу Fake IP и доступность TCP 443")
+    else:
+        print("FAIL|Проверка VLESS не пройдена. Подробности на сервере в az-vless doctor")
+else:
+    print(f"OK|Вход TCP {int(data['port'])} и Xray работают")
+    print("OK|Состав клиентов и синхронизация проверены")
+    az, vpn, fake = (ipaddress.IPv4Network(data[k]) for k in ("az", "vpn", "fake"))
+    print("SECTION|DNS и Fake IP")
+    print("OK|DNS по UDP и TCP" if data.get("dns") == "udp+tcp" else "FAIL|DNS не подтверждён")
+    print(f"INFO|AntiZapret {az} · VPN {vpn}")
+    print(f"INFO|Диапазон Fake IP {fake}")
+    if data.get("mapping") == "tcp-ok":
+        print("OK|TCP через Fake IP проверен")
+    elif domain:
+        print("FAIL|TCP через Fake IP не подтверждён")
+    else:
+        print("INFO|TCP через Fake IP не проверялся. Можно отдельно указать домен")
+    warp = data.get("warp", {})
+    policies = warp.get("policies", [])
+    print("SECTION|WARP")
+    if not policies:
+        print("INFO|Политики WARP не обнаружены")
+    for policy in policies:
+        mode = {"az":"AntiZapret", "vpn":"VPN"}[policy["mode"]]
+        print(("OK|Маршрут и NAT WARP подтверждены" if policy.get("route_and_nat")
+               else "WARN|Проверьте маршрут и NAT WARP") + " · " + mode)
+    if policies:
+        print("INFO|Внешний IP WARP не проверялся")
+PY
+    ); then
+        bad "Не удалось прочитать диагностику VLESS. Выполните az-vless doctor"
+        return
+    fi
+    while IFS='|' read -r status text; do
+        case "$status" in
+            OK) ok "$text" ;;
+            WARN) warn "$text" ;;
+            FAIL) bad "$text" ;;
+            INFO) info "$text" ;;
+            SECTION) head_ "$text" ;;
+            *) bad "Нет результата диагностики VLESS" ;;
+        esac
+    done <<<"$result"
+}
+
+info() { REPORT+=("INFO|$1"); [ "$JSON" = 1 ] || printf '  · %s\n' "$1"; }
+
+finish_report() {
+    # ── вывод ───────────────────────────────────────────────────────────────────
+    if [ "$JSON" = 1 ]; then
+        printf '{"problems": %d, "checks": [' "$PROBLEMS"
+        first=1
+        for r in "${REPORT[@]}"; do
+            st="${r%%|*}"; msg="${r#*|}"
+            [ "$first" = 1 ] || printf ','
+            first=0
+            printf '{"status":"%s","text":"%s"}' "$st" "$(printf '%s' "$msg" | sed 's/"/\\"/g')"
+        done
+        printf ']}\n'
+    else
+        echo
+        if [ "$PROBLEMS" = 0 ]; then
+            printf '\033[1;32mПроверка завершена: проблем не найдено\033[0m\n'
+        else
+            printf '\033[1;31mПроверка завершена: проблем — %d\033[0m\n' "$PROBLEMS"
+        fi
+    fi
+    if [ "$STRICT" = 1 ] && [ "$PROBLEMS" -ne 0 ]; then exit 1; fi
+    exit 0
+}
+
+if [ "$VL_ONLY" = 1 ]; then check_vless; finish_report; fi
 
 # ── оборванные операции ─────────────────────────────────────────────────────
 # Стоит ПЕРЕД требованием services.env: операция, убитая до копирования этого
@@ -946,24 +1050,7 @@ if [ "$DEEP" = 1 ]; then
     fi
 fi
 
-# ── вывод ───────────────────────────────────────────────────────────────────
-if [ "$JSON" = 1 ]; then
-    printf '{"problems": %d, "checks": [' "$PROBLEMS"
-    first=1
-    for r in "${REPORT[@]}"; do
-        st="${r%%|*}"; msg="${r#*|}"
-        [ "$first" = 1 ] || printf ','
-        first=0
-        printf '{"status":"%s","text":"%s"}' "$st" "$(printf '%s' "$msg" | sed 's/"/\\"/g')"
-    done
-    printf ']}\n'
-else
-    echo
-    if [ "$PROBLEMS" = 0 ]; then
-        printf '\033[1;32mПроверка завершена: проблем не найдено\033[0m\n'
-    else
-        printf '\033[1;31mПроверка завершена: проблем — %d\033[0m\n' "$PROBLEMS"
-    fi
+if [ "${AWG_DOCTOR_AWG_ONLY:-0}" != 1 ]; then
+    check_vless
 fi
-if [ "$STRICT" = 1 ] && [ "$PROBLEMS" -ne 0 ]; then exit 1; fi
-exit 0
+finish_report
