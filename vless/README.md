@@ -505,8 +505,6 @@ az-vless restore /root/vless-backup.json --plan --active-only
 
 ## Проверки
 
-Текущие ограничения и результаты проверок собраны в [списке проверок alpha](../docs/vless-checks.md).
-
 ### Сетевой стенд alpha
 
 [Alpha network lab](../.github/workflows/alpha-network.yml) запускается при каждом пуше в `alpha`. Для повторной проверки того же коммита откройте его запуск в Actions и нажмите **Re-run all jobs**. Пока workflow есть только в `alpha`, кнопка первого ручного запуска на GitHub может быть недоступна.
