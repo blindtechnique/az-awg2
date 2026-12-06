@@ -341,8 +341,6 @@ def exercise(tmp, ips, sessions, app_dns):
     login(first["vpn"], True)
     print("Recovered after upstream mapping reload", flush=True)
 
-    vless_warp.exercise(run, fails, ctl, login, first, sessions)
-
     # Interrupt the real writer after only one of the two credentials is removed.
     run(ctl, "add", "control")
     control = json.loads(run(ctl, "export", "control"))["vpn"]
@@ -437,11 +435,20 @@ m.main(m.parser().parse_args(['delete', 'alice']))
                 try:
                     current = json.loads(run(ctl, "export", "alice"))
                     assert current["subscription"].startswith("https://sub.example/az/")
+
+                    def public_login(profile, target=None, source=outgoing):
+                        endpoint = profile["outbounds"][0]["settings"]["vnext"][0]
+                        assert endpoint["address"] == "vpn.example" and endpoint["port"] == 28443
+                        login(profile, True, target, source, public_port=endpoint["port"])
+
                     for mode in ("az", "vpn"):
-                        assert current[mode]["outbounds"][0]["settings"]["vnext"][0]["port"] == 28443
-                        login(current[mode], True, expected_source=outgoing, public_port=28443)
+                        public_login(current[mode])
                     for exchange in sessions:
                         exchange()
+                    vless_warp.exercise(run, fails, ctl, public_login, current, sessions)
+                    assert current == json.loads(run(ctl, "export", "alice"))
+                    for mode in ("az", "vpn"):
+                        public_login(current[mode])
                 finally:
                     run(*nat, "-D", *rule)
             finally:
@@ -490,12 +497,12 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     upgrade = tmp / "upgrade"
     shutil.copytree(root / "vless", upgrade)
     module = upgrade / "network.py"
-    original = module.read_text()
+    source_code = module.read_text()
     marker = 'comment "updated-guard"'
-    module.write_text(original.replace('iifname "{DEV}" drop', 'iifname "{DEV}" drop ' + marker))
+    module.write_text(source_code.replace('iifname "{DEV}" drop', 'iifname "{DEV}" drop ' + marker))
     run("python3", str(upgrade / "manage.py"), "update", *args)
     assert marker in run("nft", "list", "table", "inet", "azvl")
-    module.write_text(original.replace('iifname "{DEV}" drop', 'invalid-test-rule'))
+    module.write_text(source_code.replace('iifname "{DEV}" drop', 'invalid-test-rule'))
     fails("python3", str(upgrade / "manage.py"), "update", *args)
     assert marker in run("nft", "list", "table", "inet", "azvl")
     run(ctl, "doctor")
@@ -508,7 +515,19 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     run(ctl, "doctor")
     run(ctl, "remove")
     assert not Path(ctl).exists() and not any(n.present())
-    if os.getenv("AZ_LEGACY_DIR"):
+    if os.getenv("AZ_LEGACY_DIR") and vless_warp.CUSTOM:
+        # e032ef6 only knew two /15 pools. Check the exact refusal and
+        # continue with the current restore below on the same network.
+        legacy = Path(os.environ["AZ_LEGACY_DIR"])
+        result = subprocess.run(["bash", str(legacy / "install.sh"), "--vless", *opts, *args,
+                                 "--port", "28443", "--plan"],
+                                capture_output=True, text=True)
+        assert result.returncode and "Нужен штатный nft mapping_hook" in result.stderr, result.stderr
+        assert not Path(ctl).exists() and not any(n.present())
+        for exchange in sessions:
+            exchange()
+        print("Legacy installer rejected unsupported custom pool without disturbing AWG", flush=True)
+    elif os.getenv("AZ_LEGACY_DIR"):
         legacy = Path(os.environ["AZ_LEGACY_DIR"])
         old = json.loads(backup.read_text())
         old.pop("transit", None)
@@ -529,12 +548,17 @@ m.main(m.parser().parse_args(['delete', 'alice']))
         print("Pre-transit alpha upgraded without changing credentials", flush=True)
     run(*install, "--restore", backup, *args)
     run(ctl, "doctor")
+    # The live route list gained a /32 after the backup. Compare against
+    # the export with that route, then connect with the older saved profiles.
+    assert original == json.loads(run(ctl, "export", "alice"))
+    for mode in ("az", "vpn"):
+        login(first[mode], True)
     state = Path("/etc/antizapret-vless/state.json")
-    original = state.read_bytes()
+    saved_state = state.read_bytes()
     state.write_text("{")
     fails(ctl, "sync")
     assert not Path("/tmp/vl-units/pid").exists()
-    expired = json.loads(original)
+    expired = json.loads(saved_state)
     expired["users"]["alice"]["expires"] = 1
     state.write_text(json.dumps(expired))
     run(ctl, "sync")

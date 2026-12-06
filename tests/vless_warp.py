@@ -1,7 +1,7 @@
 """Called only by the offline lifecycle lab. Two exits serve the same IPv4.
 Real netfilter marking, policy routing and SNAT. A veth models the WARP link.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 import subprocess
@@ -15,6 +15,24 @@ SOURCE = "10.74.0.0/17" if CUSTOM else "10.28.0.0/15"
 AZ = "10.74.0.0/18" if CUSTOM else "10.29.0.0/16"
 BUSY = "10.74.63.1" if CUSTOM else "10.29.240.1"
 EXPECTED = "10.74.62.0/24" if CUSTOM else "10.29.239.0/24"
+
+# Both exits must serve the same REALITY target when VPN policy also
+# selects the server's own connection to lab.test on TCP 443.
+TLS_SITE = """
+import ssl, socketserver
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain('cert','key')
+ctx.set_alpn_protocols(['h2','http/1.1'])
+class TLS(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            with ctx.wrap_socket(self.request,server_side=True) as s:
+                s.settimeout(3)
+                s.recv(4096)
+        except OSError:
+            pass
+socketserver.ThreadingTCPServer(('0.0.0.0',443),TLS).serve_forever()
+"""
 
 
 def nft(text):
@@ -84,11 +102,11 @@ socketserver.ThreadingTCPServer(('93.184.216.34',8080),Echo).serve_forever()
         assert p["mode"] == "az" and p["default_devices"] == p["snat_devices"] == [dev], p
         assert int(p["mark"], 0) == 2 and p["route_and_nat"], p
         fails(ctl, "doctor", "--require-warp-route", "vpn")
-        login(profiles["az"], True, "warp.test", "172.16.0.2")
+        login(profiles["az"], "warp.test", "172.16.0.2")
         mobile = json.loads(run(ctl, "export", "alice", "--android", "happ"))
-        login(mobile, True, "warp.test", "172.16.0.2")
-        login(profiles["az"], True)
-        login(profiles["vpn"], True)
+        login(mobile, "warp.test", "172.16.0.2")
+        login(profiles["az"])
+        login(profiles["vpn"])
         for exchange in sessions:
             exchange()
         assert Path("/tmp/vl-units/invocation").read_text() == before
@@ -99,6 +117,45 @@ socketserver.ThreadingTCPServer(('93.184.216.34',8080),Echo).serve_forever()
         fails(ctl, "doctor", "--require-warp-route", "az")
         run("ip", "route", "add", *route)
         print(backend, "marked AZ via WARP SNAT, ordinary AZ and VPN via WAN, AWG intact", flush=True)
+
+    def check_vpn_policy():
+        # Model a second independent policy on the same test uplink. Only
+        # packets from the discovered VPN pool to the echo site get mark 4.
+        vpn = json.loads(run(ctl, "doctor"))["pools"]["vpn"]
+        default = ["default", "via", "172.16.0.1", "dev", dev, "table", "13336"]
+        rule = ["from", vpn, "fwmark", "4", "lookup", "13336", "priority", "10001"]
+        mark = ["PREROUTING", "-s", vpn, "-d", real, "-j", "MARK", "--set-mark", "4"]
+        masq = ["POSTROUTING", "-s", vpn, "-o", dev, "-m", "mark", "--mark", "4",
+                "-j", "MASQUERADE"]
+        with ExitStack() as cleanup:
+            for kind, args in (("route", default), ("rule", rule)):
+                run("ip", kind, "add", *args)
+                cleanup.callback(run, "ip", kind, "del", *args)
+            for table, args in ((nat, masq), (mangle, mark)):
+                run(*table, "-A", *args)
+                cleanup.callback(run, *table, "-D", *args)
+            report = json.loads(run(ctl, "doctor", "--require-warp-route", "vpn"))
+            assert {(p["mode"], p["lookup_table"], p["route_and_nat"])
+                    for p in report["warp"]["policies"]} == {
+                        ("az", "13335", True), ("vpn", "13336", True)}
+            # Route and NAT alone cannot prove that REALITY can reach its target.
+            probe = ["ip", "netns", "exec", "az-vless", "python3", "-c",
+                     "import socket; socket.create_connection(('93.184.216.34',443),2).close()"]
+            fails(*probe)
+            tls = cleanup.enter_context(subprocess.Popen(other + ["python3", "-c", TLS_SITE]))
+            cleanup.callback(tls.terminate)
+            for _ in range(60):
+                if ":443 " in run(*other, "ss", "-lnt"):
+                    break
+                time.sleep(.05)
+            run(*probe)
+            login(profiles["vpn"], source="172.16.0.2")
+            login(profiles["az"], "warp.test", "172.16.0.2")
+            login(profiles["az"])
+            for exchange in sessions:
+                exchange()
+        login(profiles["vpn"])
+        print("VPN WARP table 13336, concurrent AZ policy and return to WAN OK", flush=True)
 
     with subprocess.Popen(other + ["python3", "-c", server]) as echo:
         try:
@@ -119,7 +176,7 @@ socketserver.ThreadingTCPServer(('93.184.216.34',8080),Echo).serve_forever()
                         "--to-destination", real)
                 check("iptables-chain", "ANTIZAPRET-WARP")
                 run(*mangle, "-D", *mark)
-                login(profiles["az"], True, "warp.test")
+                login(profiles["az"], "warp.test")
             nft("""
 add element ip antizapret mapping { 198.18.0.10 : 93.184.216.34 }
 add set ip antizapret warp { type ipv4_addr; }
@@ -128,6 +185,7 @@ add chain ip antizapret warp_hook { type filter hook prerouting priority -150; }
 add rule ip antizapret warp_hook ip saddr AZ_POOL ip daddr 198.18.0.0/15 ip daddr @warp meta mark set 0x2
 """.replace("AZ_POOL", AZ))
             check("nft-map", "warp_hook")
+            check_vpn_policy()
             run("nft", "delete", "table", "ip", "antizapret")
             nft(saved)
         finally:

@@ -288,21 +288,8 @@ table ip conflict {
     os.environ["SSL_CERT_FILE"] = str(tmp / "cert")
     if os.getenv("AZ_TEST_QUIC"):
         start(*wan, "python3", str(Path(__file__).resolve().with_name("vless_quic.py")))
-    start(*wan, "python3", "-u", "-c", """
-import ssl, socketserver
-ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ctx.load_cert_chain('cert','key')
-ctx.set_alpn_protocols(['h2','http/1.1'])
-class TLS(socketserver.BaseRequestHandler):
-    def handle(self):
-        try:
-            with ctx.wrap_socket(self.request,server_side=True) as s:
-                s.settimeout(3)
-                s.recv(4096)
-        except OSError:
-            pass
-socketserver.ThreadingTCPServer(('0.0.0.0',443),TLS).serve_forever()
-""")
+    from vless_warp import TLS_SITE
+    start(*wan, "python3", "-u", "-c", TLS_SITE)
     start(*wan, "python3", "-u", "-c", """
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 class Echo(BaseHTTPRequestHandler):
