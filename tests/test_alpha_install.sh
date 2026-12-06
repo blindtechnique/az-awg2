@@ -15,9 +15,7 @@ for cmd in reboot '  /sbin/reboot' 'systemctl reboot' 'shutdown -r now'; do
 done
 # Exercise real installer helpers with mock package metadata, without root.
 eval "$(sed -n '/^record_kmod_version()/,/^}$/p; /^kmod_pkg_rev()/,/^}$/p; /^resolve_host()/,/^}$/p' "$src")"
-SRC=$tmp
 AWG_KMOD_STAMP=$tmp/stamp
-AWG_KMOD_EXPECT=4569c4c
 dpkg-query() {
     case "${!#}" in
         amneziawg-dkms) echo 'installed 1.0.0-0~202611131433+63ed35d~ubuntu24.04.1' ;;
@@ -25,7 +23,7 @@ dpkg-query() {
         *) return 1 ;;
     esac
 }
-record_kmod_version
+SRC="$tmp" AWG_KMOD_EXPECT=4569c4c record_kmod_version
 [[ $(cut -f2 "$AWG_KMOD_STAMP") == 63ed35d ]]
 DEST=$tmp AWG_DIR=$tmp
 printf '#!/bin/sh\ntest "$1" = endpoint-default && echo new.example.org\n' >"$DEST/client-awg.sh"

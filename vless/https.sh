@@ -2,7 +2,7 @@
 # Optional HTTPS endpoint for a fresh server. Existing web servers stay manual.
 set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd)
-domain= port=8443 plan=0
+domain='' port=8443 plan=0
 while (($#)); do
     case "$1" in
         --host) domain=${2:?}; shift 2 ;;
