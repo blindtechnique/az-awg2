@@ -9,6 +9,7 @@
 #
 # Отдельный модуль VLESS:
 #   --vless                     мастер установки в терминале
+#   --vless-tools               статистика, Доктор и бот без обновления AWG
 #   --vless-settings            меню настроек или аргументы az-vless settings
 #   --vless-https               публикация подписок через HTTPS
 #   --vless-update              обновление модуля с --xray и --sha256
@@ -62,6 +63,10 @@ set -euo pipefail
 
 # Dispatch before any AWG setup, downloads, migration or service management.
 case "${1:-}" in
+    --vless-tools)
+        shift
+        exec python3 "$(dirname "${BASH_SOURCE[0]}")/vless/management.py" "$@"
+        ;;
     --vless-https)
         shift
         exec bash "$(dirname "${BASH_SOURCE[0]}")/vless/https.sh" "$@"
@@ -993,6 +998,9 @@ menu_existing() {
     echo "   9) Добавить отдельный профиль 3.1"
     if [[ -f "$REPO_DIR/vless/setup_vless.py" ]]; then
         echo "  10) VLESS Reality · установка и настройки"
+        if [ -x /usr/local/bin/az-vless ]; then
+            echo "  11) Обновить бота, статистику и Доктор для VLESS без обновления AWG"
+        fi
     fi
     echo "   0) Выход"
     local m b
@@ -1035,6 +1043,7 @@ menu_existing() {
         7) python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --ports ;;
         8) python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --mimic31 ;;
         9) exec python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --add31 ;;
+        11) exec bash "$REPO_DIR/install.sh" --vless-tools ;;
         10)
             [[ -f "$REPO_DIR/vless/setup_vless.py" ]] || { err "Нет модуля VLESS"; exit 2; }
             if [[ -x /usr/local/bin/az-vless ]]; then
@@ -1089,9 +1098,10 @@ install_components() {
     echo "  3) AmneziaWG 2.0 и 3.1"
     if [ "$installed" = 1 ]; then
         echo "  4) Настройки установленного VLESS Reality"
+        echo "  5) Бот, статистика и Доктор для VLESS"
         echo "При добавлении AWG существующие настройки VLESS сохранятся."
     else
-        echo "  4) Только VLESS Reality (управление через SSH)"
+        echo "  4) Только VLESS Reality (Доктор, статистика и бот по выбору)"
         echo "К любому варианту AWG можно добавить VLESS, Telegram-бота и общую статистику."
     fi
     echo "  0) Выход"
@@ -1108,7 +1118,11 @@ install_components() {
                 fi
                 exec bash "$REPO_DIR/install.sh" --vless
                 ;;
-            *) echo "Введите номер от 0 до 4." ;;
+            5) if [ "$installed" = 1 ]; then
+                   exec bash "$REPO_DIR/install.sh" --vless-tools
+               fi
+               echo "Сначала установите VLESS." ;;
+            *) echo "Выберите один из показанных пунктов." ;;
         esac
     done
     if [ "$installed" = 0 ] && ask_yn "Добавить VLESS Reality после установки AWG? [y/N]: " n; then
@@ -1119,6 +1133,7 @@ install_components() {
     awg_layer
     if [ "$vless" = 1 ]; then
         log "AWG установлен. Если прервёшь настройку VLESS, продолжи через пункт 10 меню."
+        export AZ_VLESS_TOOLS_INSTALLED=1
         exec bash "$REPO_DIR/install.sh" --vless
     fi
 }

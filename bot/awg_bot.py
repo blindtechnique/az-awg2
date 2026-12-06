@@ -626,7 +626,15 @@ def endpoint_header(l2, l3):
     return "".join(f"\nAWG {label} · <code>{html.escape(host)}</code>" for label, host in hosts)
 
 
+def standalone_vless():
+    root = Path(STATS_PY).parent
+    return ((root / ".vless-tools").is_file() and not (root / ".layer-branch").exists()
+            and not Path(SERVICES_ENV).exists())
+
+
 def menu_header() -> str:
+    if standalone_vless():
+        return "🔐 <b>AntiZapret · VLESS Reality</b>\nВыбери действие:"
     # в шапке показываем, какие слои реально подняты
     _l2, _l3 = layers_available()
     ver = " + ".join(v for v, on in (("2.0", _l2), (primary_version(), _l3)) if on)
@@ -637,6 +645,11 @@ def menu_header() -> str:
 
 
 def main_menu() -> InlineKeyboardMarkup:
+    if standalone_vless():
+        rows = [[("ℹ️ Информация", "info:server"), ("🩺 Диагностика", "doctor:run")]]
+        if os.access(VLESS, os.X_OK):
+            rows.insert(0, [("🔐 VLESS Reality", "vl:menu")])
+        return kb(rows)
     return kb([
         [("👥 Клиенты", "clients:menu")],
         *([[("🔐 VLESS Reality", "vl:menu")]] if os.access(VLESS, os.X_OK) else []),
@@ -1215,15 +1228,15 @@ async def vl_call(*args):
 
 
 async def vl_link(message, field, label, value):
-    # A protected message cannot always be selected on Android. Telegram limits
-    # a copy button to 256 characters. Keep longer links available as QR.
+    # Admins forward credentials to the client. Keep the full URL in the
+    # message even if Telegram drops the keyboard when forwarding.
     markup = None
     if len(value) <= 256:
         markup = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Скопировать ссылку", copy_text={"text": value})
         ]])
     await message.answer(f"{label}\n<code>{html.escape(value)}</code>", parse_mode="HTML",
-                         reply_markup=markup, disable_web_page_preview=True, protect_content=True)
+                         reply_markup=markup, disable_web_page_preview=True, protect_content=False)
     with tempfile.TemporaryDirectory() as td:
         path = Path(td, field + ".png")
         try:
@@ -1232,7 +1245,7 @@ async def vl_link(message, field, label, value):
         except (ImportError, OSError, ValueError):
             await message.answer("QR недоступен. Ссылка отправлена выше.")
         else:
-            await message.answer_photo(FSInputFile(str(path)), caption=label, protect_content=True)
+            await message.answer_photo(FSInputFile(str(path)), caption=label, protect_content=False)
 
 
 async def vl_send(message, name, mode="az"):
@@ -1240,7 +1253,7 @@ async def vl_send(message, name, mode="az"):
     with tempfile.TemporaryDirectory() as td:
         path = Path(td, f"{mode}-{name}.json")
         path.write_text(json.dumps(data[mode], indent=2), encoding="utf-8")
-        await message.answer_document(FSInputFile(str(path)), protect_content=True)
+        await message.answer_document(FSInputFile(str(path)), protect_content=False)
     field, label = ("link", "Полный VLESS") if mode == "vpn" else ("subscription", "Подписка AZ")
     if data[field]:
         await vl_link(message, field, label, data[field])
@@ -1254,6 +1267,11 @@ async def vl_happ(message, name, *, both=False):
     label = "Happ · AntiZapret и полный VPN" if both else "Happ · только AntiZapret"
     await vl_link(message, "happ", label, links["happ"])
     return True
+
+
+async def vl_home(message):
+    # Keep the keyboard separate so the administrator can forward just the credentials.
+    await message.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
 
 
 @dp.message(Flow.vless_name, F.text)
@@ -1278,7 +1296,7 @@ async def vl_name(m: Message, state: FSMContext):
     except (RuntimeError, ValueError, OSError):
         await m.answer("Клиент уже создан. Проверьте выдачу в его карточке.")
     finally:
-        await m.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
+        await vl_home(m)
 
 
 VL_FIELDS = {
@@ -1471,18 +1489,20 @@ async def vl_menu(c, state, action):
         if name not in users:
             return await show(c, "Клиент недоступен.", nav)
         if op in ("send", "sendvpn"):
-            return await vl_send(c.message, name, "vpn" if op == "sendvpn" else "az")
+            await vl_send(c.message, name, "vpn" if op == "sendvpn" else "az")
+            return await vl_home(c.message)
         if op in ("happ", "happfull"):
             if not await vl_happ(c.message, name, both=op == "happfull"):
                 return await show(c, "Подписка недоступна. Проверьте HTTPS-адрес --base и пул FakeDNS.", nav)
-            return
+            return await vl_home(c.message)
         if op in ("v2rayng", "v2rayng-tun"):
             links = await vl_call("subscriptions", name)
             if not links.get(op):
                 return await show(c, "Подписка недоступна. Проверьте HTTPS-адрес --base и пул FakeDNS.", nav)
             label = {"v2rayng": "v2rayNG · AntiZapret",
                      "v2rayng-tun": "v2rayNG · AntiZapret с TUN Xray"}[op]
-            return await vl_link(c.message, op, label, links[op])
+            await vl_link(c.message, op, label, links[op])
+            return await vl_home(c.message)
         if op in ("delete", "rotate"):
             nonce = await vl_call("prepare", op, name, str(c.from_user.id))
             label = "Удалить оба профиля" if op == "delete" else "Заменить все ссылки подписок"
@@ -1515,6 +1535,10 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
 
     if d.startswith("vl:"):
         return await vl_menu(c, state, d[3:])
+
+    if standalone_vless() and d not in ("menu:main", "info:server", "doctor:run"):
+        await state.clear()
+        return await show(c, menu_header(), main_menu())
 
     if d == "menu:main":
         await state.clear()
@@ -1862,6 +1886,11 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if d == "upd:result":
         return await show(c, update_text(read_update()),
                           kb([[("🔄 Обновить статус", "upd:result")], back("upd:menu")]))
+    if (d in ("upd:awg", "updawg:go", "updawg:safe") and INSTALL_SH_URL.startswith(OFFICIAL)
+            and not os.access(UPDATE_CLI, os.X_OK)):
+        return await show(c, "В установленной версии AWG нет команды безопасного обновления. "
+                          "Для обновления самого AWG воспользуйтесь инструкцией в README через SSH.",
+                          kb([back("upd:menu")]))
     if d in ("upd:awg", "updawg:go"):
         return await show(c, "🛡 <b>Безопасное обновление AWG</b>\n\n"
                           "Сначала сохраню и проверю бэкап. После установки проверю настройки, "
@@ -2004,9 +2033,9 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
                                + (["--deep"] if deep else []), timeout=240)
             body = render_doctor(out, err)
         rows = [[("🔄 Ещё раз", d)]]
-        if d != "doctor:deep":
+        if d != "doctor:deep" and not standalone_vless():
             rows.append([("🔬 Глубокая проверка", "doctor:deep")])
-        if d != "doctor:selftest":
+        if d != "doctor:selftest" and not standalone_vless() and Path("/opt/antizapret-awg/awg-selftest.py").is_file():
             rows.append([("📄 Проверить конфиги клиентов", "doctor:selftest")])
         if os.path.isfile(VLESS):
             rows.append([("Проверить Fake IP VLESS", "vl:probe")])

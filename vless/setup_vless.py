@@ -85,7 +85,12 @@ def install():
     subprocess.run(cmd, check=True)
     if https:
         print("VLESS установлен. Если выпуск сертификата прервётся, повторите только", *https)
+        print("Для отдельной настройки бота, статистики и Доктора используйте bash install.sh --vless-tools.")
         subprocess.run(https, check=True)
+    if os.environ.get("AZ_VLESS_TOOLS_INSTALLED") != "1":
+        print("VLESS установлен. Теперь можно добавить общую статистику, Доктор и Telegram-бота.")
+        print("Этот шаг можно повторить отдельно через bash install.sh --vless-tools.")
+        subprocess.run([sys.executable, str(ROOT / "management.py")], check=True)
     subprocess.run(["az-vless", "doctor"], check=True)
     print("Готово. Создайте клиента в боте или командой az-vless add ИМЯ.")
 

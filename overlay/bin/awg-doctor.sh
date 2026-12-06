@@ -200,6 +200,13 @@ check_marks() {
 }
 check_marks
 
+if [[ -f "$DEST/.vless-tools" && ! -e "$SERVICES" && ! -e "$DEST/.layer-branch" &&
+      ! -e "$AWG_DIR/.restore-in-progress" ]]; then
+    VL_ONLY=1
+    check_vless
+    finish_report
+fi
+
 [ -f "$SERVICES" ] || {
     echo "Слой не установлен: нет $SERVICES" >&2
     [ -f "$AWG_DIR/.restore-in-progress" ] && \

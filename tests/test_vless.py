@@ -507,6 +507,18 @@ class Profiles(unittest.TestCase):
             self.assertEqual(args[args.index("--port")+1], "443")
             self.assertEqual(args[args.index("--sni")+1], options.DEFAULT_SNI)
 
+    def test_wizard_offers_tools_once(self):
+        for combined in ("0", "1"):
+            with (patch.dict(os.environ, AZ_VLESS_TOOLS_INSTALLED=combined),
+                  patch("builtins.input", side_effect=["vpn.example", "", "", "да"]),
+                  patch.object(options, "check_sni", return_value="TLSv1.3"),
+                  patch.object(subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO())):
+                setup_vless.install()
+                commands = [call.args[0] for call in run.call_args_list]
+                self.assertEqual(commands[-1], ["az-vless", "doctor"])
+                self.assertEqual(sum(str(setup_vless.ROOT/"management.py") in cmd for cmd in commands),
+                                 int(combined == "0"))
+
     def test_pinned_download_rejects_bad_archive(self):
         with (tempfile.TemporaryDirectory() as d, patch.object(subprocess, "run"),
               patch("platform.system", return_value="Linux"), patch("platform.machine", return_value="x86_64")):
@@ -685,6 +697,24 @@ class Profiles(unittest.TestCase):
                 self.assertEqual(call.await_args.args, ("subscriptions", "alice", "--happ", scope))
                 self.assertEqual(send.await_args.args[-1], scope)
 
+    def test_client_card_returns_home_after_each_delivery(self):
+        for op in ("send", "sendvpn", "happ", "happfull", "v2rayng", "v2rayng-tun"):
+            events = []
+            msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42),
+                                  answer=AsyncMock(side_effect=lambda text, **kw: events.append(text)))
+            cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
+            send = AsyncMock(side_effect=lambda *args: events.append("sent"))
+            with (self.subTest(op=op), patch.object(bot, "vl_send", send),
+                  patch.object(bot, "vl_link", send),
+                  patch.object(bot, "vl_call", AsyncMock(side_effect=[{"alice": 0}, {"happ": "url", op: "url"}])),
+                  patch.object(bot, "menu_header", return_value="home"),
+                  patch.object(bot, "main_menu", return_value="keyboard")):
+                state = AsyncMock()
+                asyncio.run(bot.vl_menu(cb, state, op + ":alice"))
+                state.clear.assert_awaited_once()
+                self.assertEqual(events, ["sent", "home"])
+                msg.answer.assert_awaited_once_with("home", parse_mode="HTML", reply_markup="keyboard")
+
     def test_bot_private_only(self):
         msg = SimpleNamespace(chat=SimpleNamespace(type="group", id=-1), answer=AsyncMock())
         with patch.object(bot, "vl_call", new_callable=AsyncMock) as call:
@@ -725,11 +755,11 @@ class Profiles(unittest.TestCase):
         seen = {}
 
         async def document(path, **kwargs):
-            self.assertTrue(kwargs["protect_content"])
+            self.assertFalse(kwargs["protect_content"])
             seen[path.name] = json.loads(path.read_text())
 
         async def photo(path, **kwargs):
-            self.assertTrue(kwargs["protect_content"])
+            self.assertFalse(kwargs["protect_content"])
             seen[path.name] = subprocess.check_output(
                 ["zbarimg", "-q", "--raw", path], stderr=subprocess.DEVNULL, text=True).strip()
 
@@ -741,20 +771,33 @@ class Profiles(unittest.TestCase):
         self.assertEqual(seen, {"az-alice.json": data["az"], "vpn-alice.json": data["vpn"],
                                 "link.png": data["link"], "subscription.png": data["subscription"]})
 
-    def test_copy_subscription_in_protected_chat(self):
+    def test_forward_and_copy_subscription(self):
         msg = SimpleNamespace(answer=AsyncMock(), answer_photo=AsyncMock())
         for size in (256, 257):
             with patch.object(bot, "FSInputFile", Path):
                 asyncio.run(bot.vl_link(msg, "happ", "Happ", "a" * size))
             self.assertEqual(msg.answer.await_args.args[0], "Happ\n<code>" + "a" * size + "</code>")
             kw = msg.answer.await_args_list[0].kwargs
-            self.assertTrue(kw["protect_content"])
+            self.assertFalse(kw["protect_content"])
+            self.assertTrue(kw["disable_web_page_preview"])
             if size == 256:
                 button = kw["reply_markup"].inline_keyboard[0][0]
                 self.assertEqual(button.copy_text, {"text": "a" * size})
             else:
                 self.assertIsNone(kw["reply_markup"])
             msg.answer.reset_mock()
+
+    def test_standalone_menu_and_later_awg(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+                bot, STATS_PY=str(Path(tmp)/"awg_stats.py"), SERVICES_ENV=str(Path(tmp)/"services.env"),
+                VLESS=sys.executable, kb=lambda rows: rows):
+            (Path(tmp)/".vless-tools").touch()
+            menu = str(bot.main_menu())
+            for action in ("vl:menu", "info:server", "doctor:run"):
+                self.assertIn(action, menu)
+            self.assertNotIn("clients:menu", menu)
+            Path(bot.SERVICES_ENV).touch()
+            self.assertIn("clients:menu", str(bot.main_menu()))
 
     def test_bot_hidden_when_disabled(self):
         with patch.object(bot, "kb", side_effect=lambda rows: rows), patch.object(bot, "layers_available", return_value=(True, False)):
