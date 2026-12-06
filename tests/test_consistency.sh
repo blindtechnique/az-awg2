@@ -151,7 +151,7 @@ peers_of "$D"
 mkdir -p "$WORK/empty"
 # До проверки command -v нужны только встроенные команды Bash.
 # Установленный на стенде awg не должен попасть в этот сценарий.
-out="$( PATH="$WORK/empty"
+out="$( export PATH="$WORK/empty"
         ok() { printf 'OK %s\n' "$*"; }; bad() { printf 'BAD %s\n' "$*"; }
         warn() { printf 'WARN %s\n' "$*"; }
         eval "$FN"; check_peers "$D/etc/antizapret-awg.conf" "$D/clients" antizapret-awg )"
