@@ -54,8 +54,9 @@ def download(c, u, nets):
         worker.join()
     assert u["az"].encode() in body and u["vpn"].encode() not in body and c["private"].encode() not in body
     cfg = json.loads(body)
-    assert cfg["outbounds"][0]["tls"]["utls"]["fingerprint"] == "safari"
-    assert cfg["route"]["rules"][0]["tls_record_fragment"]
+    fp, split = p.transports(u)["singbox"]
+    assert cfg["outbounds"][0]["tls"]["utls"]["fingerprint"] == fp
+    assert bool(cfg["route"]["rules"][0].get("tls_record_fragment")) == split
     Path("remote.json").write_bytes(body)
 
 
@@ -145,9 +146,14 @@ def exercise(binary, c, u, nets):
                      "--address=/fallback.test/93.184.216.35"), \
              service("systemd-socket-activate", "-l", "192.0.2.1:443",
                      "/usr/lib/systemd/systemd-socket-proxyd", "127.0.0.1:443"):
-            for phase in ("initial", "reconnect", "offline", "silent"):
+            for phase in ("initial", "reconnect", "offline", "silent", "custom"):
                 if phase == "initial":
                     download(c, u, nets)
+                    run(binary, "check", "-c", "remote.json")
+                if phase == "custom":
+                    user = dict(u, transport={"singbox": ["firefox", False]})
+                    changed = dict(c, users={n: user if v["az"] == u["az"] else v for n, v in c["users"].items()})
+                    download(changed, user, nets)
                     run(binary, "check", "-c", "remote.json")
                 if phase == "reconnect":
                     # Remove the literal route. The blocked name still uses

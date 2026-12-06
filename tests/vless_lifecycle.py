@@ -228,6 +228,8 @@ def exercise(tmp, ips, sessions, app_dns):
     assert [az["remarks"], vpn["remarks"]] == ["AntiZapret", "VPN (full)"]
     run(ctl, "settings", "--happ-az-flag", "EE", "--happ-vpn-flag", "RU")
     flagged = json.loads(get(full_key).split(b"\r\n\r\n", 1)[1])
+    assert unquote(urlsplit(vpn_uri(only)).fragment) == "🇷🇺 VPN (full)"
+    assert parse_qs(urlsplit(vpn_uri(only)).query)["fp"] == ["firefox"]
     assert flagged == [dict(az, remarks="🇪🇪 AntiZapret"), dict(vpn, remarks="🇷🇺 VPN (full)")]
     assert json.loads(get(keys["happ"]).split(b"\r\n\r\n", 1)[1]) == flagged[:1]
     assert json.loads(run(ctl, "export", "alice", "--android", "happ"))["remarks"] == "🇪🇪 AntiZapret"
@@ -263,6 +265,16 @@ def exercise(tmp, ips, sessions, app_dns):
             run(ctl, "export", "alice", "--android", target))
     login(az, True)
     login(vpn, True)
+    for target, key in (("happ", full_key), ("v2rayng", keys["v2rayng"])):
+        run(ctl, "transport", "alice", target + ":safari:on")
+        profiles = json.loads(get(key).split(b"\r\n\r\n", 1)[1])
+        for profile in profiles if isinstance(profiles, list) else [profiles]:
+            stream = profile["outbounds"][0]["streamSettings"]
+            assert stream["realitySettings"]["fingerprint"] == "safari"
+            assert stream["sockopt"]["dialerProxy"] == "client-hello"
+            login(profile, True)
+        run(ctl, "transport", "alice", target + ":default")
+    assert get(full_key).split(b"\r\n\r\n", 1)[1] == combined.split(b"\r\n\r\n", 1)[1]
     # One SOCKS CONNECT and repeated HTTP requests on that exact socket.
     # No HTTP client retries or reopening a connection after EOF.
     def continuity(profile):
@@ -307,6 +319,25 @@ def exercise(tmp, ips, sessions, app_dns):
                     other = json.loads(run(ctl, "export", "Bob"))
                     login(other["az"], True)
                     login(other["vpn"], True)
+                    old_url = urlsplit(other["subscription"]).path.split("/")[-1]
+                    run(ctl, "quota", "Bob", "1B")
+                    assert b"total=1" in get(old_url, "HEAD")
+                    login(other["vpn"], True)
+                    run(ctl, "sync")
+                    info = json.loads(run(ctl, "list", "--all"))["Bob"]
+                    assert info["exhausted"] and info["up"] + info["down"] > 0
+                    assert b"404" in get(old_url)
+                    login(other["vpn"], False)
+                    login(other["az"], False)
+                    exchange()
+                    run(ctl, "renew", "Bob", "7")
+                    assert b"404" in get(old_url)
+                    ticket = json.loads(run(ctl, "prepare", "reset-quota", "Bob", "42"))
+                    run(ctl, "confirm", ticket, "42")
+                    assert b"200 OK" in get(old_url)
+                    run(ctl, "quota", "Bob", "0")
+                    login(other["az"], True)
+                    exchange()
                     run(ctl, "rotate", "Bob")
                     exchange()
                     run(ctl, "sync")
@@ -316,12 +347,20 @@ def exercise(tmp, ips, sessions, app_dns):
                     login(other["az"], False)
                     assert first == json.loads(run(ctl, "export", "alice"))
                     run(ctl, "add", "temporary")
+                    temp = json.loads(run(ctl, "export", "temporary"))
                     state = Path("/etc/antizapret-vless/state.json")
                     expired = json.loads(state.read_bytes())
                     expired["users"]["temporary"]["expires"] = 1
                     state.write_text(json.dumps(expired))
                     run(ctl, "sync")
                     assert "temporary" not in json.loads(run(ctl, "list"))
+                    assert json.loads(run(ctl, "list", "--all"))["temporary"]["expired"]
+                    login(temp["az"], False)
+                    ticket = json.loads(run(ctl, "prepare", "renew", "temporary", "42", "7"))
+                    run(ctl, "confirm", ticket, "42")
+                    assert json.loads(run(ctl, "export", "temporary")) == temp
+                    login(temp["az"], True)
+                    run(ctl, "delete", "temporary")
                     run(ctl, "doctor")
                     exchange()
             finally:
@@ -420,7 +459,8 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     assert original == json.loads(run(ctl, "export", "alice"))
     run(ctl, "add", "custom")
     custom = json.loads(run(ctl, "export", "custom"))
-    assert "fp=firefox" in custom["link"]
+    assert "fp=chrome" in custom["link"]
+    assert custom["az"]["outbounds"][0]["streamSettings"]["realitySettings"]["fingerprint"] == "firefox"
     for mode in ("az", "vpn"):
         assert custom[mode]["inbounds"][0]["sniffing"] == {"enabled": False}
     for setting in ("off", "route", "on", "auto"):
@@ -580,7 +620,10 @@ m.main(m.parser().parse_args(['delete', 'alice']))
             run("bash", str(root / "install.sh"), "--vless-update", *args)
             run(ctl, "doctor")
             current = json.loads(run(ctl, "export", "alice"))
-            # Only the client DNS deadline changes during this migration.
+            # The standalone URI now follows the Happ fingerprint. Stored
+            # JSON profiles, credentials and endpoints remain compatible.
+            assert "fp=chrome" in previous["link"] and "fp=firefox" in current["link"]
+            current["link"] = current["link"].replace("fp=firefox", "fp=chrome")
             server = current["az"]["dns"]["servers"][0]
             assert server["timeoutMs"] == 10000
             current["az"]["dns"]["servers"] = [server["address"]]

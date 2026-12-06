@@ -43,7 +43,6 @@ def mobile_handshake(cfg):
     """Split only the outer REALITY ClientHello on mobile networks."""
     proxy = cfg["outbounds"][0]
     host, port = proxy["server"], proxy["server_port"]
-    proxy["tls"]["utls"]["fingerprint"] = "safari"
     # In 1.14 the REALITY handshake bypasses the ordinary TLS wrapper.
     # Apply record splitting on a loopback hop pinned to the actual entry.
     proxy.update(server="127.0.0.1", server_port=37861)
@@ -57,10 +56,12 @@ def mobile_handshake(cfg):
                                          tls_record_fragment=True))
 
 
-def config(az, pool):
+def config(az, pool, fingerprint="safari", split=True):
     """One complete remote profile for SFA and SFI 1.14."""
     cfg = base(az, pool=pool, tag="AntiZapret")
-    mobile_handshake(cfg)
+    cfg["outbounds"][0]["tls"]["utls"]["fingerprint"] = fingerprint
+    if split:
+        mobile_handshake(cfg)
     # Only the server hostname uses the platform resolver. Application names
     # are recovered from FakeIP and resolved through the AZ tunnel.
     cfg["dns"]["timeout"] = "10s"

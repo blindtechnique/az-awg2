@@ -18,6 +18,7 @@ import time
 from urllib.parse import quote
 
 import android_profile
+import feed as delivery
 import options
 import network as net
 import upstream
@@ -164,7 +165,7 @@ def happ_az_path(c, user):
 
 def subscriptions(c, name, happ="az", *, vpn_only=False):
     user = c["users"][name]
-    p.require(p.active(user), "Срок истёк")
+    p.require(p.active(user), "Срок истёк или исчерпан лимит трафика")
     if not c["base"]:
         return {}
     published = json.loads(FEED.read_bytes())
@@ -206,6 +207,9 @@ def mobile_feed(c, classic, feed):
         for target in SUBSCRIPTIONS:
             item = dict(target=target, expires=user["expires"], uid=user["az"])
             item.update(profile_options(user))
+            key = "v2rayng" if target == "v2rayng-tun" else target
+            if key in user.get("transport", {}):
+                item["transport"] = user["transport"][key]
             if target == "happ":
                 feed[happ_az_path(c, user)] = dict(item, happ_fingerprint=user.get("happ_fingerprint", "firefox"))
                 item["vpn"] = user["vpn"]
@@ -239,12 +243,22 @@ def build(c, nets, binary, verify=True):
             if p.active(u):
                 feed["/" + u["token"]] = dict(expires=u["expires"], uid=u["az"], **profile_options(u))
                 # Independent of FakeDNS pool availability and all AZ URLs.
-                feed[mobile_path(c, u, "vpn")] = dict(target="vpn", expires=u["expires"], uri=p.link(c, u))
+                item = dict(target="vpn", expires=u["expires"], uri=p.link(c, u))
+                if "quota" in u:
+                    item["usage"] = usage(u["quota"])
+                feed[mobile_path(c, u, "vpn")] = item
         if feed:
             feed["titles"] = dict(p.titles(c), update_hours=c.get("update_hours", 6))
             # Store one route list regardless of the number of subscribers.
             feed["template"] = p.client(c, {"az": ""}, "az", nets)
             mobile_feed(c, feed["template"], feed)
+            quotas = {u["az"]: u["quota"] for u in c["users"].values() if "quota" in u}
+            for path, item in feed.items():
+                if not path.startswith("/"):
+                    continue
+                q = quotas.get(item.get("uid"))
+                if q:
+                    item["usage"] = usage(q)
     return {SERVER: encode(server), FEED: encode(feed), STATE: encode(c),
             ETC / "resolv.conf": b"nameserver 1.1.1.1\nnameserver 9.9.9.9\n"}
 
@@ -305,6 +319,95 @@ def reconcile(server):
 def counters():
     raw = api("statsquery")
     return {r["name"]: int(r.get("value", 0)) for r in json.loads(raw).get("stat") or []}
+
+
+def usage(q):
+    return {k: q[k] for k in ("up", "down", "limit")}
+
+
+def quota_sample():
+    def invocation():
+        return system("show", "--property=InvocationID", "--value", CORE).strip()
+    run = invocation()
+    raw = counters()
+    p.require(re.fullmatch("[0-9a-f]{32}", run) and int(run, 16) and invocation() == run,
+              "Не удалось подтвердить запуск Xray для учёта лимитов")
+    return run, raw
+
+
+def meter(name, limit, sample, previous=None):
+    # Xray counters are shared with statistics. Never read with reset=true.
+    run, raw = sample
+    values = [raw.get(f"user>>>{name}@{mode}>>>traffic>>>{direction}", 0)
+              for mode in p.MODES for direction in ("uplink", "downlink")]
+    p.require(all(type(v) is int and v >= 0 for v in values), "Некорректные счётчики Xray")
+    up = down = 0
+    if previous:
+        old = previous["raw"] if previous["run"] == run else [0] * 4
+        delta = [v - b if v >= b else v for v, b in zip(values, old)]
+        up = previous["up"] + sum(delta[::2])
+        down = previous["down"] + sum(delta[1::2])
+    return dict(limit=limit, run=run, raw=values, up=up, down=down)
+
+
+def collect_quotas(c):
+    limited = [(name, u) for name, u in c["users"].items() if "quota" in u]
+    if limited:
+        sample = quota_sample()
+        for name, u in limited:
+            u["quota"] = meter(name, u["quota"]["limit"], sample, u["quota"])
+
+
+def access_policy(u):
+    # Ignore moving cursors when comparing an archive or confirming a change.
+    return dict(u, quota=u.get("quota", {}).get("limit"), active=p.active(u))
+
+
+def parse_limit(text):
+    # Bare numbers in the bot and CLI are GiB. Support smaller units for testing.
+    match = re.fullmatch(r"([0-9]{1,10})(?:[.,]([0-9]{1,3}))?\s*(B|KB|MB|GB|TB)?", text.strip().upper())
+    p.require(match, "Укажите объём в ГБ или 0 для снятия лимита")
+    whole, fraction, unit = match.groups()
+    size = 1024 ** ("B", "KB", "MB", "GB", "TB").index(unit or "GB")
+    milli = int(whole)*1000 + int((fraction or "").ljust(3, "0"))
+    value, rest = divmod(milli * size, 1000)
+    value += bool(rest)
+    p.require(value < 2**63, "Слишком большой лимит")
+    return value
+
+
+def change_access(c, name, action, value, now):
+    user = c["users"][name]
+    if action == "transport":
+        key, choice = value.split(":", 1)
+        p.require(key in p.transports(user), "Неизвестный формат")
+        overrides = dict(user.get("transport", {}))
+        if choice == "default":
+            overrides.pop(key, None)
+        else:
+            fp, split = choice.split(":")
+            p.require(split in ("on", "off"), "Укажите on или off")
+            overrides[key] = [fp, split == "on"]
+        p.transports(dict(user, transport=overrides))
+        if overrides:
+            user["transport"] = overrides
+        else:
+            user.pop("transport", None)
+    elif action == "renew":
+        days = int(value)
+        p.require(0 <= days <= 36500, "Срок от 0 до 36500 дней")
+        user["expires"] = max(now, user["expires"]) + days * 86400 if days else 0
+    elif action in ("quota", "reset-quota"):
+        old = user.get("quota")
+        reset = action == "reset-quota"
+        p.require(not reset or old, "Лимит не установлен")
+        limit = old["limit"] if reset else parse_limit(value)
+        if limit:
+            user["quota"] = meter(name, limit, quota_sample(), None if reset else old)
+        else:
+            user.pop("quota", None)
+    else:
+        raise ValueError("Неизвестное изменение доступа")
 
 
 STATS = Path("/opt/antizapret-awg/awg_stats.py")
@@ -492,15 +595,35 @@ def release_reservation():
 def withdrawn(old, new):
     # Replacing a token also withdraws access, even when the UUIDs stay unchanged.
     return sorted(name for name, user in old.get("users", {}).items()
-                  if not p.active(user) or any(new["users"].get(name, {}).get(k) != user[k]
-                                              for k in ("az", "vpn", "token", "expires")))
+                  if any(new["users"].get(name, {}).get(k) != user[k] for k in ("az", "vpn", "token"))
+                  or (p.active(user) and not p.active(new["users"][name]))
+                  or (new["users"][name]["expires"] and
+                      (not user["expires"] or new["users"][name]["expires"] < user["expires"])))
 
 
 def apply(c, release=None, fresh=False, recovering=False, periodic=False):
     old = None if fresh or recovering else read()
+    if not fresh and not recovering:
+        # Also checkpoint before a planned Xray restart. A missed sample must
+        # not prevent revocation or recovery of other accounts.
+        try:
+            collect_quotas(c)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            print("Пропущен опрос лимитов VLESS. Повтор при следующей синхронизации.", file=sys.stderr)
+    if any("quota" in u for u in c["users"].values()):
+        # Keep confirmation tickets valid across counter-only writes.
+        if (not periodic and c != old) or "policy_revision" not in c:
+            c["policy_revision"] = secrets.token_hex(16)
+    else:
+        c.pop("policy_revision", None)
     p.validate(c)
     pending = ETC / "pending.json"
     revoking = bool(old and withdrawn(old, c))
+    if old and SERVER.exists() and any(not p.active(u) for u in c["users"].values()):
+        # Expiry is time-based, so even the old state now evaluates inactive.
+        live_emails = accounts(json.loads(SERVER.read_bytes()))
+        revoking |= any(not p.active(u) and any(name+"@"+mode in live_emails for mode in p.MODES)
+                        for name, u in c["users"].items())
     if revoking or recovering:
         # A failed DNS/NAT preflight must not silently keep withdrawn credentials
         # live. Persist the new ACL before doing any fallible network work.
@@ -538,7 +661,7 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
         if not reservation.exists() or reservation.read_bytes() != encode([c["az"], c["vpn"]]):
             reserve(c)
         path_check(c, checked=True)
-        if periodic and changed:
+        if periodic and SERVER in changed:
             check(binary, json.loads(files[SERVER]))
         if recovering or revoking or STATE in changed or SERVER in changed:
             if SERVER in changed:
@@ -637,7 +760,7 @@ def remove(c):
 
 def export(c, name):
     u = c["users"][name]
-    p.require(p.active(u), "Срок истёк")
+    p.require(p.active(u), "Срок истёк или исчерпан лимит трафика")
     nets = net.discover(c)
     return dict(az=p.client(c, u, "az", nets), vpn=p.client(c, u, "vpn", nets),
                 link=p.link(c, u, name), subscription=c["base"] + "/" + u["token"] if c["base"] else "")
@@ -648,9 +771,8 @@ def sync():
         pending = ETC / "pending.json"
         c = json.loads(pending.read_bytes()) if pending.exists() else read()
         p.validate(c)
-        expired = [n for n, u in c["users"].items() if not p.active(u)]
-        for name in expired:
-            del c["users"][name]
+        # Retain credentials for renewal. The generated ACL and feeds exclude
+        # suspended users.
         if c.get("sid_due") and c["sid_due"] <= time.time():
             options.rotate(c, int(time.time()))
         apply(c, recovering=pending.exists(), periodic=True)
@@ -664,14 +786,12 @@ def sync():
         apply(c)
 
 
-def ticket(c, action, name, admin):
-    user = c["users"][name]
-    p.require(p.active(user), "Срок истёк")
-    # Atomic replacement invalidates even a delete followed by an identical restore.
-    stat = STATE.stat() if STATE.exists() else None
-    generation_id = [stat.st_ino, stat.st_ctime_ns] if stat else None
-    return dict(action=action, name=name, admin=admin, state=generation_id,
-                revision=hashlib.sha256(encode(user)).hexdigest())
+def ticket(c, action, name, admin, value=None):
+    p.require(name in c["users"], "Клиент не найден")
+    if action in ("renew", "quota", "reset-quota", "transport"):
+        p.require(action == "reset-quota" or value, "Укажите значение")
+        change_access({"users": {name: dict(c["users"][name])}}, name, action, value, int(time.time()))
+    return dict(action=action, name=name, admin=admin, value=value, revision=revision(c))
 
 
 def confirmation(c, a):
@@ -683,21 +803,26 @@ def confirmation(c, a):
             path.unlink(missing_ok=True)
     if a.cmd == "prepare":
         nonce = secrets.token_hex(16)
-        write(directory / (nonce + ".json"), encode(dict(ticket(c, a.action, a.name, a.admin), until=now+120)))
+        write(directory / (nonce + ".json"), encode(dict(
+            ticket(c, a.action, a.name, a.admin, getattr(a, "value", None)), until=now+120)))
         print(json.dumps(nonce))
         return
     p.require(re.fullmatch("[0-9a-f]{32}", a.nonce), "Неверное подтверждение")
     path = directory / (a.nonce + ".json")
     saved = json.loads(path.read_bytes())
     path.unlink()
-    p.require(saved.pop("until") >= now and saved == ticket(c, saved["action"], saved["name"], a.admin),
+    p.require(saved.pop("until") >= now and saved == ticket(c, saved["action"], saved["name"], a.admin, saved.get("value")),
               "Подтверждение устарело")
     a.cmd, a.name = saved["action"], saved["name"]
+    a.value = saved["value"]
 
 
 def revision(c):
-    stat = STATE.stat()
-    return [stat.st_ino, stat.st_ctime_ns, hashlib.sha256(encode(c)).hexdigest()]
+    if "policy_revision" in c:
+        users = {n: access_policy(u) for n, u in c["users"].items()}
+        return hashlib.sha256(encode(dict(c, users=users))).hexdigest()
+    stat = STATE.stat() if STATE.exists() else None
+    return [stat.st_ino if stat else None, stat.st_ctime_ns if stat else None, hashlib.sha256(encode(c)).hexdigest()]
 
 
 def settings(c, a):
@@ -768,11 +893,16 @@ def parser():
         if cmd == "install":
             a.add_argument("--restore", type=Path)
             a.add_argument("--download", action="store_true", help="Скачать проверенный Xray для Linux amd64")
-    for cmd in ("add", "delete", "export", "subscriptions", "rotate"):
+    for cmd in ("add", "delete", "export", "subscriptions", "rotate", "renew", "quota", "reset-quota", "transport"):
         a = sub.add_parser(cmd)
         a.add_argument("name")
         if cmd == "add":
             a.add_argument("--days", type=int, default=0)
+            a.add_argument("--quota", help="Общий лимит обоих режимов в ГБ, например 10 или 500MB")
+        if cmd in ("renew", "quota"):
+            a.add_argument("value", help="Дни" if cmd == "renew" else "Объём в ГБ. 0 снимает лимит")
+        if cmd == "transport":
+            a.add_argument("value", help="Формат:uTLS:on|off или формат:default. Форматы happ, v2rayng, singbox, vpn")
         if cmd == "subscriptions":
             scope = a.add_mutually_exclusive_group()
             scope.add_argument("--happ", choices=("az", "both"), default="az",
@@ -788,9 +918,10 @@ def parser():
             a.add_argument("--plan", action="store_true")
             a.add_argument("--active-only", action="store_true")
     a = sub.add_parser("prepare")
-    a.add_argument("action", choices=("delete", "rotate"))
+    a.add_argument("action", choices=("delete", "rotate", "renew", "quota", "reset-quota", "transport"))
     a.add_argument("name")
     a.add_argument("admin", type=int)
+    a.add_argument("value", nargs="?")
     a = sub.add_parser("confirm")
     a.add_argument("nonce")
     a.add_argument("admin", type=int)
@@ -801,7 +932,8 @@ def parser():
     a.add_argument("--probe-port", type=int, default=443)
     sub.add_parser("stats").add_argument("--record", action="store_true",
                                          help="Сохранить показания в общей статистике без сброса счётчиков")
-    for cmd in ("list", "sync", "remove", "net-up", "net-down", "net-check"):
+    sub.add_parser("list").add_argument("--all", action="store_true", help="Включить отключённых, показать сроки и лимиты")
+    for cmd in ("sync", "remove", "net-up", "net-down", "net-check"):
         sub.add_parser(cmd)
     return ap
 
@@ -884,8 +1016,13 @@ def main(a):
         p.require(c["transit"] == restored["transit"], "Несовместимая транзитная сеть архива")
         if a.active_only:
             restored["users"] = {k: u for k, u in restored["users"].items()
-                                 if c["users"].get(k) == u and p.active(u)}
-        restored["users"] = {k: u for k, u in restored["users"].items() if p.active(u)}
+                                 if k in c["users"] and p.active(u)
+                                 and access_policy(c["users"][k]) == access_policy(u)}
+        # Do not roll back usage when restoring an older snapshot of the same account.
+        for name, user in restored["users"].items():
+            current = c["users"].get(name, {})
+            if "quota" in current and all(current[k] == user[k] for k in p.MODES):
+                user["quota"] = current["quota"]
         summary = dict(withdraw=withdrawn(c, restored), grant_or_restore=withdrawn(restored, c))
         print(json.dumps(summary), file=sys.stderr)
         nets = net.discover(restored, check_port=set(p.listeners(restored)) - set(p.listeners(c)))
@@ -905,7 +1042,9 @@ def main(a):
             p.require(path.read_bytes() == data, "Устарел " + path.name)
         print(json.dumps(dict(checks, **report, **{k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})))
     elif cmd == "list":
-        print(json.dumps({n: u["expires"] for n, u in c["users"].items() if p.active(u)}))
+        print(json.dumps({n: dict(p.status(u), transport=p.transports(u), custom=list(u.get("transport", {})))
+                          if a.all else u["expires"] for n, u in c["users"].items()
+                          if a.all or p.active(u)}))
     elif cmd == "stats":
         if a.record:
             record_traffic(c)
@@ -917,12 +1056,18 @@ def main(a):
         data = export(c, a.name)
         if a.android:
             data = android_profile.android(data["az"], a.android, options.flags(c)["az"])
+            key = "happ" if a.android == "happ" else "v2rayng"
+            delivery.transport(data, c["users"][a.name].get("transport", {}).get(key))
             check(XR, data)
         print(json.dumps(data))
     else:
         if cmd == "add":
             p.require(all(a.name.lower() != n.lower() for n in c["users"]), "Имя уже занято")
             c["users"][a.name] = dict(p.new_user(a.days), **options.defaults(c))
+            if a.quota:
+                change_access(c, a.name, "quota", a.quota, int(time.time()))
+        elif cmd in ("renew", "quota", "reset-quota", "transport"):
+            change_access(c, a.name, cmd, getattr(a, "value", None), int(time.time()))
         elif cmd == "delete":
             del c["users"][a.name]
         elif cmd == "rotate":

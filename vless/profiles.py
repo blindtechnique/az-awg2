@@ -47,6 +47,19 @@ def happ_name(name, flag=""):
     return (happ_flag(flag) + " " + name).strip()
 
 
+def transports(u):
+    defaults = dict(happ=[u.get("happ_fingerprint", "firefox"), False],
+                    v2rayng=[u.get("fingerprint", "chrome"), False],
+                    singbox=["safari", True], vpn=[u.get("happ_fingerprint", "firefox"), False])
+    overrides = u.get("transport", {})
+    require(isinstance(overrides, dict), "Некорректные настройки подключения")
+    for key, pair in overrides.items():
+        require(key in defaults and isinstance(pair, list) and len(pair) == 2 and pair[0] in FINGERPRINTS
+                and type(pair[1]) is bool and not (key == "vpn" and pair[1]), "Неверные uTLS или разбиение TLS")
+        defaults[key] = pair
+    return defaults
+
+
 def titles(c):
     name = c.get("title") or urlsplit(c.get("base", "")).hostname or c["host"]
 
@@ -129,6 +142,13 @@ def validate(c):
                 and re.fullmatch("[a-f0-9]{64}", user["token"]), "Некорректный клиент")
         require(user["token"] not in tokens, "Повтор токена")
         tokens.add(user["token"])
+        transports(user)
+        if "quota" in user:
+            q = user["quota"]
+            require(isinstance(q, dict) and type(q.get("limit")) is int and q["limit"] > 0
+                    and isinstance(q.get("raw"), list) and len(q["raw"]) == 4
+                    and all(type(v) is int and v >= 0 for v in [q.get("up"), q.get("down"), *q["raw"]])
+                    and re.fullmatch("[0-9a-f]{32}", q.get("run", "")), "Повреждён счётчик лимита VLESS")
         # Older key rotations saved a NekoBox digest. Accept it on disk only.
         for target, digest in user.get("legacy_links", {}).items():
             require(target in ("happ", "happ-az", "v2rayng", "v2rayng-tun", "nekobox", "singbox", "vpn")
@@ -148,8 +168,16 @@ def new_user(days=0):
                 expires=int(time.time()) + days * 86400 if days else 0)
 
 
+def status(u):
+    q = u.get("quota", {})
+    up, down, limit = (q.get(k, 0) for k in ("up", "down", "limit"))
+    return dict(expires=u["expires"], expired=bool(u["expires"] and u["expires"] <= time.time()),
+                limit=limit, up=up, down=down, exhausted=bool(limit and up + down >= limit))
+
+
 def active(u):
-    return not u["expires"] or u["expires"] > time.time()
+    info = status(u)
+    return not (info["expired"] or info["exhausted"])
 
 
 def routes(text, fake):
@@ -237,7 +265,7 @@ def client(c, u, mode, nets):
 
 
 def link(c, u, name=None):
-    q = urlencode(dict(type="tcp", security="reality", flow=FLOW, fp=u.get("fingerprint", "chrome"),
+    q = urlencode(dict(type="tcp", security="reality", flow=FLOW, fp=transports(u)["vpn"][0],
                        pbk=c["public"], sni=c["sni"], sid=c["sid"], encryption="none"))
-    label = "VPN (full)" if name is None else "VPN-" + name
+    label = happ_name("VPN (full)" if name is None else "VPN-" + name, c.get("happ_vpn_flag", ""))
     return f"vless://{u['vpn']}@{c['host']}:{c['port']}?{q}#" + quote(label, safe="")

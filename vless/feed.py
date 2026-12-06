@@ -34,6 +34,18 @@ def reality(profile):
     return profile["outbounds"][0]["streamSettings"]["realitySettings"]
 
 
+def transport(profile, pair):
+    if pair:
+        fingerprint, split = pair
+        reality(profile)["fingerprint"] = fingerprint
+        if split:
+            stream = profile["outbounds"][0]["streamSettings"]
+            stream.setdefault("sockopt", {})["dialerProxy"] = "client-hello"
+            profile["outbounds"].append(dict(tag="client-hello", protocol="freedom",
+                settings=dict(fragment=dict(packets="tlshello", length="400-600", interval="10-20"))))
+    return profile
+
+
 def tls_trials(az, vpn, mode="on"):
     """Compare bundled TLS implementations without changing the two originals."""
     result = []
@@ -108,14 +120,14 @@ def render(data, item):
     if target == "singbox":
         import singbox
         pool = templates["v2rayng"]["fakedns"][0]["ipPool"]
-        return singbox.config(with_id(data["template"], item["uid"], item), pool)
+        return singbox.config(with_id(data["template"], item["uid"], item), pool, *item.get("transport", []))
     az = with_id(templates[target], item["uid"], item)
     if target == "happ":
         # No full credential in this entry. Even experimental switches must
         # never turn an already shared AZ link into a two-profile subscription.
         if "vpn" not in item:
             reality(az)["fingerprint"] = item["happ_fingerprint"]
-            return [az]
+            return [transport(az, item.get("transport"))]
         vpn = with_id(templates["vpn"], item["vpn"], item)
         result = [az, vpn]
         if "happ_fingerprint" in item:
@@ -125,8 +137,10 @@ def render(data, item):
             result.extend(experiments(az, vpn))
         if item.get("tls_trial"):
             result.extend(tls_trials(az, vpn, item["tls_trial"]))
+        for profile in result[:2]:
+            transport(profile, item.get("transport"))
         return result
-    return az
+    return transport(az, item.get("transport"))
 
 
 class Response(BaseHTTPRequestHandler):
@@ -136,7 +150,7 @@ class Response(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
-    def send_profile(self, profile, target, expires, titles=None):
+    def send_profile(self, profile, target, expires, titles=None, usage=None):
         plain = target == "vpn"
         body = base64.b64encode(profile.encode()) if plain else json.dumps(profile).encode()
         self.send_response(200)
@@ -151,9 +165,13 @@ class Response(BaseHTTPRequestHandler):
                 title = "base64:" + base64.b64encode(title.encode()).decode("ascii")
             self.send_header("Profile-Title", title)
             self.send_header("Profile-Update-Interval", str((titles or {}).get("update_hours", 6)))
-        if target:
-            if expires:
-                self.send_header("Subscription-Userinfo", f"expire={expires}")
+        fields = []
+        if usage:
+            fields.extend([f"upload={usage['up']}", f"download={usage['down']}", f"total={usage['limit']}"])
+        if expires and (target or usage):
+            fields.append(f"expire={expires}")
+        if fields:
+            self.send_header("Subscription-Userinfo", "; ".join(fields))
         if target == "happ":
             self.send_header("Content-Disposition", 'attachment; filename="antizapret.json"')
             self.send_header("dns-from-json-enable", "true")
@@ -169,7 +187,8 @@ class Feed(Response):
                 or (item["expires"] and item["expires"] <= time.time())):
             self.send_error(404)
             return
-        self.send_profile(render(self.server, item), item.get("target"), item["expires"], self.server.get("titles"))
+        self.send_profile(render(self.server, item), item.get("target"), item["expires"],
+                          self.server.get("titles"), item.get("usage"))
 
 
 def preview(path):

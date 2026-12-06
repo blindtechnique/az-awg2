@@ -415,6 +415,104 @@ class Profiles(unittest.TestCase):
             m.FEED.write_text(json.dumps(data))
             self.assertEqual(m.subscriptions(c, "alice", vpn_only=True), {})
 
+    def test_quota_baseline_restart_and_renewal(self):
+        c, u = self.c, self.u
+        self.assertEqual(m.parse_limit("0,5"), 512 * 1024**2)
+        self.assertEqual(m.parse_limit("10MB"), 10 * 1024**2)
+        for value in ("-1", "nan", "1e5", "1 2", "1%"):
+            with self.assertRaises(ValueError):
+                m.parse_limit(value)
+        a = "user>>>alice@az>>>traffic>>>uplink"
+        b = "user>>>alice@vpn>>>traffic>>>downlink"
+        with patch.object(m, "quota_sample", return_value=("a"*32, {a: 100, b: 500})) as sample:
+            m.change_access(c, "alice", "quota", "10B", 100)
+            self.assertTrue(p.active(u))
+            sample.return_value = ("a"*32, {a: 102, b: 504})
+            m.collect_quotas(c)
+            m.collect_quotas(c)
+            self.assertEqual(m.usage(u["quota"]), dict(up=2, down=4, limit=10))
+            sample.return_value = ("b"*32, {a: 3, b: 1})
+            m.collect_quotas(c)
+            self.assertFalse(p.active(u))
+            m.change_access(c, "alice", "renew", "0", 100)
+            self.assertFalse(p.active(u))
+            m.change_access(c, "alice", "quota", "11B", 100)
+            self.assertTrue(p.active(u))
+            self.assertEqual(u["quota"]["down"], 5)
+            m.change_access(c, "alice", "reset-quota", None, 100)
+            self.assertEqual(m.usage(u["quota"]), dict(up=0, down=0, limit=11))
+            m.change_access(c, "alice", "quota", "0", 100)
+            self.assertNotIn("quota", u)
+        u["expires"] = 50
+        m.change_access(c, "alice", "renew", "2", 100)
+        m.change_access(c, "alice", "renew", "3", 200)
+        self.assertEqual(u["expires"], 100 + 5 * 86400)
+
+    def test_per_client_transport(self):
+        c, u = self.c, self.u
+        c["users"]["bob"] = p.new_user()
+        def rendered():
+            data = json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+            return {k: feed.render(data, v) for k, v in data.items() if k.startswith("/")}
+        before = rendered()
+        for key, value in (("happ", "safari:on"), ("v2rayng", "firefox:on"),
+                           ("singbox", "chrome:off"), ("vpn", "edge:off")):
+            m.change_access(c, "alice", "transport", key+":"+value, 0)
+        with self.assertRaises(ValueError):
+            m.change_access(c, "alice", "transport", "vpn:safari:on", 0)
+        after = rendered()
+        changed = {m.mobile_path(c, u, k) for k in (*m.SUBSCRIPTIONS, "vpn", "happ-az")}
+        self.assertEqual({k for k in before if before[k] != after[k]}, changed)
+        sb = after[m.mobile_path(c, u, "singbox")]
+        self.assertEqual(sb["outbounds"][0]["tls"]["utls"]["fingerprint"], "chrome")
+        self.assertNotIn("tls_record_fragment", str(sb))
+        self.assertIn("fp=edge", after[m.mobile_path(c, u, "vpn")])
+        for key in list(u["transport"]):
+            m.change_access(c, "alice", "transport", key+":default", 0)
+        self.assertEqual(rendered(), before)
+
+    def test_vless_pages_and_telegram_limits(self):
+        users = {f"user{i:02}": dict(expires=0, expired=i == 20) for i in range(21)}
+        text, keyboard = bot.vl_page(users, 0)
+        self.assertIn("активны 20", text)
+        self.assertEqual([b.callback_data for b in keyboard.inline_keyboard[-2]],
+                         ["vl:page:2", "vl:page:0", "vl:page:1"])
+        text, keyboard = bot.vl_page(users, 99)
+        self.assertIn("21–21", text)
+        self.assertIn("срок истёк", keyboard.inline_keyboard[-3][0].text)
+        self.assertEqual(keyboard.inline_keyboard[-2][-1].callback_data, "vl:page:0")
+        for key in bot.VL_FORMATS:
+            _, keyboard = bot.vl_transport_menu("x"*32, dict(transport=p.transports(self.u), custom=[]), key)
+            for row in keyboard.inline_keyboard:
+                for button in row:
+                    self.assertLessEqual(len(button.callback_data.encode()), 64)
+
+    def test_disabled_card_and_transport_confirmation(self):
+        chat = SimpleNamespace(type="private", id=42)
+        cb = SimpleNamespace(message=SimpleNamespace(chat=chat), from_user=chat)
+        user = dict(p.status(self.u), expired=True, transport=p.transports(self.u), custom=[])
+        with (patch.object(bot, "vl_call", AsyncMock(side_effect=[{"alice": user}, {"alice": user}, "b"*32])) as call,
+              patch.object(bot, "stats", return_value="traffic"), patch.object(bot, "show", AsyncMock()) as show):
+            asyncio.run(bot.vl_menu(cb, AsyncMock(), "user:alice"))
+            self.assertIn("срок истёк", show.await_args.args[1])
+            actions = [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+            self.assertIn("vl:renew:alice", actions)
+            self.assertIn("vl:quota:alice", actions)
+            self.assertIn("vl:tls:alice", actions)
+            self.assertNotIn("vl:download:alice", actions)
+            asyncio.run(bot.vl_menu(cb, AsyncMock(), "settls:alice:happ:safari:on"))
+            call.assert_awaited_with("prepare", "transport", "alice", "42", "happ:safari:on")
+            self.assertEqual(show.await_args.args[2].inline_keyboard[0][0].callback_data, "vl:confirm:" + "b"*32)
+
+    def test_meter_does_not_invalidate_ticket_until_access_changes(self):
+        self.c["policy_revision"] = "a"*32
+        q = self.u["quota"] = m.meter("alice", 10, ("b"*32, {}))
+        before = m.revision(self.c)
+        q["up"] = 1
+        self.assertEqual(before, m.revision(self.c))
+        q["down"] = 9
+        self.assertNotEqual(before, m.revision(self.c))
+
     def test_happ_default_never_grants_full(self):
         c, user = self.c, self.u
         data = json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
@@ -491,6 +589,9 @@ class Profiles(unittest.TestCase):
             return {k: feed.render(data, v) for k, v in data.items() if k.startswith("/")}
         original, flagged = rendered(self.c), rendered(c)
         for key, value in flagged.items():
+            if isinstance(value, str):
+                self.assertTrue(value.endswith("#%F0%9F%87%A8%F0%9F%87%BF%20VPN%20%28full%29"))
+                flagged[key] = value.replace("#%F0%9F%87%A8%F0%9F%87%BF%20", "#")
             if isinstance(value, list):
                 for profile in value:
                     self.assertIn(profile["remarks"], ("🇨🇿 AntiZapret", "🇨🇿 VPN (full)"))
@@ -641,7 +742,7 @@ class Profiles(unittest.TestCase):
             classic = feed.render(data, data["/" + u["token"]])
             self.assertEqual(feed.reality(classic)["fingerprint"], "safari")
             self.assertEqual(classic["inbounds"][0].get("sniffing"), p.sniff(mode))
-            self.assertIn("fp=safari", p.link(updated, user, "alice"))
+            self.assertIn("fp=chrome", p.link(updated, user, "alice"))
             pair = feed.render(data, data[m.mobile_path(c, u, "happ")])
             self.assertEqual(feed.render(data, data[m.happ_az_path(c, u)]), pair[:1])
             for profile in pair:
@@ -805,7 +906,7 @@ class Profiles(unittest.TestCase):
             self.assertEqual(buttons("download"), ["vl:" + op + ":alice" for op in
                              ("happ", "happfull", "v2rayng", "v2rayng-tun", "singbox", "send",
                               "vpnsub", "vpnlink", "sendvpn", "user")])
-            self.assertEqual([a.args for a in call.await_args_list], [("list",)] * 2)
+            self.assertEqual([a.args for a in call.await_args_list], [("list", "--all")] * 2)
 
     def test_client_card_returns_home_after_each_delivery(self):
         for op in ("send", "sendvpn", "happ", "happfull", "v2rayng", "v2rayng-tun", "singbox", "vpnsub", "vpnlink"):

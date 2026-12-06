@@ -73,6 +73,7 @@ class Flow(StatesGroup):
     name = State()
     azcfg_input = State()
     vless_name = State()
+    vless_access = State()
     vless_setting = State()
     vless_probe = State()
 
@@ -1300,7 +1301,7 @@ async def vl_name(m: Message, state: FSMContext):
 
 VL_FIELDS = {
     "happ-az-flag": "Значок AntiZapret в Happ. Отправьте код страны (EE), флаг (🇪🇪) или минус для отключения",
-    "happ-vpn-flag": "Значок VPN (full) в Happ. Отправьте код страны (RU), флаг (🇷🇺) или минус для отключения",
+    "happ-vpn-flag": "Значок полного VPN в Happ, подписке и ссылке vless://. Отправьте код страны (RU), флаг (🇷🇺) или минус для отключения",
     "key-days": "Смена ключей REALITY в днях от 1 до 3650, либо 0 для отключения",
     "update-hours": "Интервал обновления подписок в целых часах от 1 до 8760",
     "title": "Название подписки до 25 символов. Для возврата к домену отправьте один знак минус",
@@ -1451,6 +1452,89 @@ async def vl_settings(c, state, op, value):
     return await show(c, "Откройте настройки заново.", nav)
 
 
+def vl_status(info):
+    reasons = []
+    if info.get("expired"):
+        reasons.append("срок истёк")
+    if info.get("exhausted"):
+        reasons.append("лимит исчерпан")
+    return ", ".join(reasons)
+
+
+VL_FORMATS = {"happ": "Happ · JSON", "v2rayng": "v2rayNG · оба режима", "singbox": "sing-box",
+              "vpn": "Полный VPN · vless:// и подписка"}
+
+
+def vl_transport_menu(name, info, key):
+    if not key:
+        rows = [[(label, f"vl:tls:{name}:{k}")] for k, label in VL_FORMATS.items()]
+        return (f"Подключение · {name}\nВыберите формат. Изменения коснутся только этого клиента. "
+                "После изменения обновите подписку или получите новую разовую ссылку.",
+                kb(rows + [back("vl:user:" + name)]))
+    fp, split = info["transport"][key]
+    mode = "личные настройки" if key in info["custom"] else "по умолчанию"
+    text = f"{VL_FORMATS[key]} · {name}\nuTLS · {fp} · {mode}"
+    prefix = f"vl:settls:{name}:{key}:"
+    choices = [("✓ " + f if f == fp else f, prefix + f + (":on" if split else ":off"))
+               for f in ("chrome", "firefox", "safari", "ios", "android", "edge")]
+    rows = [choices[i:i+2] for i in range(0, len(choices), 2)]
+    if key == "vpn":
+        text += "\nСсылка vless:// не передаёт разбиение TLS."
+    else:
+        text += "\n" + ("Разбиение записи TLS" if key == "singbox" else "Фрагментация ClientHello в Xray")
+        text += " · " + ("вкл." if split else "выкл.")
+        rows.append([("Выключить разбиение" if split else "Включить разбиение",
+                      prefix + fp + (":off" if split else ":on"))])
+    rows.extend([[("Вернуть настройки по умолчанию", prefix + "default")], back("vl:tls:" + name)])
+    return text, kb(rows)
+
+
+def vl_page(users, page):
+    names = sorted(users, key=str.casefold)
+    pages = max(1, (len(names) + CLIENTS_PER_PAGE - 1) // CLIENTS_PER_PAGE)
+    page = min(max(0, page), pages - 1)
+    start = page * CLIENTS_PER_PAGE
+    chunk = names[start:start + CLIENTS_PER_PAGE]
+    rows = [[("➕ Создать", "vl:add"), ("🩺 Диагностика", "vl:doctor")],
+            [("⚙️ Настройки VLESS", VL_BACK)]]
+    for name in chunk:
+        info = users[name]
+        reason = vl_status(info)
+        suffix = " · " + reason if reason else (" ⏳" if info["expires"] else "")
+        rows.append([(name + suffix, "vl:user:" + name)])
+    active = sum(not vl_status(info) for info in users.values())
+    text = f"VLESS Reality\nКлиентов {len(names)}, активны {active}."
+    if pages > 1:
+        rows.append([("⬅️", f"vl:page:{(page-1) % pages}"),
+                     (f"стр. {page+1}/{pages}", f"vl:page:{page}"),
+                     ("➡️", f"vl:page:{(page+1) % pages}")])
+        text += f" Показаны {start+1}–{start+len(chunk)}."
+    return text, kb(rows + [back()])
+
+
+@dp.message(Flow.vless_access, F.text)
+async def vl_access_input(m: Message, state: FSMContext):
+    if not is_admin(m.chat.id) or m.chat.type != "private" or m.from_user.id != m.chat.id:
+        return
+    data = await state.get_data()
+    name, op = data["client"], data["operation"]
+    value = m.text.strip()
+    nav = back("vl:user:" + name)
+    if op == "renew" and re.fullmatch(r"[0-9]{1,5}", value) and int(value) <= 36500:
+        label = f"Продлить на {int(value)} дн." if int(value) else "Снять ограничение срока"
+    elif op == "quota" and re.fullmatch(r"[0-9]{1,10}([.,][0-9]{1,3})?", value):
+        label = f"Установить общий лимит {value} ГБ" if float(value.replace(",", ".")) else "Снять лимит трафика"
+    else:
+        return await m.answer("Проверьте число и повторите ввод.", reply_markup=kb([nav]))
+    try:
+        nonce = await vl_call("prepare", op, name, str(m.from_user.id), value)
+    except (RuntimeError, ValueError, OSError):
+        return await m.answer("Проверьте значение и доступность клиента.", reply_markup=kb([nav]))
+    await state.clear()
+    await m.answer(f"{label} для {name}?", reply_markup=kb([
+        [("Подтвердить в течение 2 минут", "vl:confirm:" + nonce)], nav]))
+
+
 async def vl_menu(c, state, action):
     if c.message.chat.type != "private" or c.from_user.id != c.message.chat.id:
         return await c.message.answer("VLESS доступен администратору в личном чате.")
@@ -1472,21 +1556,49 @@ async def vl_menu(c, state, action):
             return await show_doctor(c, render_doctor(out, err), kb([[("Проверить Fake IP", "vl:probe")], back("vl:menu")]))
         if op == "confirm":
             await vl_call("confirm", name, str(c.from_user.id))
-            return await show(c, "Готово. После замены ссылки скачайте новые данные.", nav)
-        users = await vl_call("list")
+            return await show(c, "Готово. Изменения сохранены.", nav)
+        try:
+            users = await vl_call("list", "--all")
+        except RuntimeError:
+            # A tools-only upgrade can leave the previous VLESS CLI installed.
+            users = await vl_call("list")
+        modern = all(isinstance(v, dict) for v in users.values())
+        if not modern:
+            users = {n: dict(expires=v) for n, v in users.items()}
         if op in ("menu", "page"):
-            page = int(name) if name.isdigit() else 0
-            start = page * 10
-            rows = [[("➕ Создать", "vl:add"), ("🩺 Диагностика", "vl:doctor")],
-                    [("⚙️ Настройки VLESS", VL_BACK)]]
-            rows.extend([((n + (" ⏳" if users[n] else "")), "vl:user:" + n)] for n in sorted(users)[start:start+10])
-            if page:
-                rows.append([("←", f"vl:page:{page-1}")])
-            if start + 10 < len(users):
-                rows.append([("→", f"vl:page:{page+1}")])
-            return await show(c, "VLESS Reality", kb(rows + [back()]))
+            return await show(c, *vl_page(users, int(name) if name.isdigit() else 0))
+        if op in ("tls", "settls"):
+            name, _, value = name.partition(":")
+            if name not in users or not modern:
+                return await show(c, "Клиент недоступен.", nav)
+            if op == "tls":
+                return await show(c, *vl_transport_menu(name, users[name], value))
+            key, _, choice = value.partition(":")
+            nonce = await vl_call("prepare", "transport", name, str(c.from_user.id), value)
+            desc = "вернуть настройки по умолчанию"
+            if choice != "default":
+                fp, split = choice.split(":")
+                desc = "uTLS " + fp
+                if key != "vpn":
+                    desc += ", разбиение " + ("включено" if split == "on" else "выключено")
+            return await show(c, f"{name} · {VL_FORMATS[key]}\n{desc}\nПосле применения обновите подписку "
+                              "или получите новую ссылку.", kb([
+                                  [("Применить в течение 2 минут", "vl:confirm:" + nonce)],
+                                  back(f"vl:tls:{name}:{key}")]))
         if name not in users:
             return await show(c, "Клиент недоступен.", nav)
+        info = users[name]
+        if op in ("renew", "quota"):
+            await state.set_state(Flow.vless_access)
+            await state.update_data(client=name, operation=op)
+            prompt = ("Введите число дней. Срок продлевается от даты окончания, а для истёкшего или бессрочного "
+                      "клиента отсчитывается от сегодняшнего дня. 0 снимает ограничение. Расход сохраняется."
+                      if op == "renew" else
+                      "Введите общий лимит в ГБ для обоих режимов, например 10 или 0,5. "
+                      "Учитываются оба направления с момента включения лимита. Изменение объёма сохраняет расход. "
+                      "0 снимает лимит. Проверка примерно каждые 15 секунд. При исчерпании блокируются новые "
+                      "подключения. Открытые потоки могут продолжать передачу.")
+            return await show(c, prompt, kb([back("vl:user:" + name)]))
         if op == "download":
             return await show(c, f"Скачать конфиг · {name}\nПодписку можно обновлять в приложении. Ссылка vless:// добавляет один профиль.", kb([
                 [("Happ · AntiZapret", "vl:happ:" + name)],
@@ -1525,18 +1637,31 @@ async def vl_menu(c, state, action):
                      "v2rayng-tun": "v2rayNG · AntiZapret с TUN Xray"}[op]
             await vl_link(c.message, op, label, links[op])
             return await vl_home(c.message)
-        if op in ("delete", "rotate"):
+        if op in ("delete", "rotate", "reset-quota"):
             nonce = await vl_call("prepare", op, name, str(c.from_user.id))
-            label = "Удалить оба профиля" if op == "delete" else "Заменить все ссылки подписок"
+            label = {"delete": "Удалить оба профиля", "rotate": "Заменить все ссылки подписок",
+                     "reset-quota": "Обнулить расход лимита, сохранив общую статистику"}[op]
             return await show(c, f"{label} для {name}?", kb([
                 [("Подтвердить в течение 2 минут", "vl:confirm:" + nonce)], back("vl:user:" + name)]))
         lines = [await asyncio.to_thread(stats, "client", name, "vless")]
-        if users[name]:
-            lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(users[name])))
-        return await show(c, "\n".join(lines), kb([
-            [("📥 Скачать конфиг", "vl:download:" + name)],
-            [("Заменить все ссылки подписок", "vl:rotate:" + name)],
-            [("Удалить", "vl:delete:" + name)], back("vl:menu")]))
+        reason = vl_status(info)
+        lines.append("\n⏸ Доступ приостановлен · " + reason if reason else "\n🟢 Доступ открыт")
+        lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(info["expires"]))
+                     if info["expires"] else "Без ограничения срока")
+        rows = [] if reason else [[("📥 Скачать конфиг", "vl:download:" + name)]]
+        if modern:
+            rows.append([("⚙️ Настройки подключения", "vl:tls:" + name)])
+            rows.append([("📅 Срок и продление", "vl:renew:" + name), ("📊 Лимит", "vl:quota:" + name)])
+            if info.get("limit"):
+                used = info["up"] + info["down"]
+                lines.append(f"Расход лимита · {_human_bytes(used)} из {_human_bytes(info['limit'])}")
+                rows.append([("Обнулить расход лимита", "vl:reset-quota:" + name)])
+            else:
+                lines.append("Без лимита трафика")
+        page = sorted(users, key=str.casefold).index(name) // CLIENTS_PER_PAGE
+        rows.extend([[("Заменить все ссылки подписок", "vl:rotate:" + name)],
+                     [("Удалить", "vl:delete:" + name)], back(f"vl:page:{page}" if page else "vl:menu")])
+        return await show(c, "\n".join(lines), kb(rows))
     except (RuntimeError, ValueError, OSError):
         return await show(c, "Операция VLESS не подтверждена. Проверьте список и az-vless doctor.", kb([back()]))
 
