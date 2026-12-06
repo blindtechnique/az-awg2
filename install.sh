@@ -4,7 +4,8 @@
 # Выполняйте команды от root из полной копии выбранной ветки проекта.
 # На чистом VPS начните с bash install.sh --install-base, проверьте SSH
 # и перезагрузите VPS вручную. Если AntiZapret уже работает, пропустите этот шаг.
-# bash install.sh запускает установку AWG или меню действующего сервера.
+# bash install.sh позволяет выбрать AWG 2.0, AWG 3.1 и VLESS Reality
+# в любом сочетании. На действующем сервере открывается меню управления.
 #
 # Отдельный модуль VLESS:
 #   --vless                     мастер установки в терминале
@@ -146,6 +147,8 @@ for arg in "$@"; do
 done
 
 CLI_TRAILERS=""; CLI_COOKIES=""
+SETUP_MENU=0
+if [ "$#" = 0 ]; then SETUP_MENU=1; fi
 while [ $# -gt 0 ]; do
     case "$1" in
         --install-base) INSTALL_BASE=1; shift ;;
@@ -271,7 +274,7 @@ install_base() {
         systemctl start "$ssh_unit" || { log "Проверь SSH в консоли хостера"; return 1; }
     fi
     (( result == 0 )) || return "$result"
-    log "Проверь SSH, затем перезагрузи VPS вручную. После загрузки проверь OpenVPN и запусти установку AWG."
+    log "Проверь SSH, затем перезагрузи VPS вручную. После загрузки проверь AntiZapret и запусти bash install.sh для выбора AWG и VLESS Reality."
 }
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -500,14 +503,16 @@ collect_choices() {
         _v="$(state_val AWG_HOST)";      HOST="${_v:-$HOST}"
     else
         echo "═══════════════════════════════════════════════════════════════"
-        echo "  Обфускация AmneziaWG 2.0 — интенсивность"
-        echo "   1) router  2) low  3) medium [по умолч.]  4) high  5) paranoid"
-        echo "   4) high — если провайдер режет WireGuard; 5) paranoid — жёсткие блокировки РФ"
-        read -rp "Выбор [3]: " x; case "${x:-3}" in 1) PRESET=router;;2) PRESET=low;;4) PRESET=high;;5) PRESET=paranoid;;*) PRESET=medium;; esac
+        # Preserve the answer order for older scripted installations.
+        if [ "${1:-}" != first-menu ] || [ "$AWG_VER" != 3 ]; then
+            echo "  Обфускация AmneziaWG 2.0 — интенсивность"
+            echo "   1) router  2) low  3) medium [по умолч.]  4) high  5) paranoid"
+            read -rp "Выбор [3]: " x; case "${x:-3}" in 1) PRESET=router;;2) PRESET=low;;4) PRESET=high;;5) PRESET=paranoid;;*) PRESET=medium;; esac
+        fi
         # У слоя 3.1 свой профиль.
         if [ "$AWG_VER" != 2 ]; then
             echo
-            echo "  Обфускация AmneziaWG 3.1 — отдельно от слоя 2.0"
+            echo "  Обфускация AmneziaWG 3.1 — интенсивность"
             echo "   1) router  2) low  3) medium [по умолч.]  4) high  5) paranoid"
             echo "   ⚠️ router и low — БЕЗ header protection, паддинга и таймингов:"
             echo "      Для полного набора функций 3.1 выберите medium или выше."
@@ -564,7 +569,7 @@ collect_choices() {
     fi
     if [ "$NO_BOT" = 0 ]; then
         echo
-        if ask_yn "Установить Telegram-бот (клиенты OpenVPN+AmneziaWG, статистика, бэкап)? [y/N]: " n; then
+        if ask_yn "Установить Telegram-бот для управления клиентами, статистикой и резервными копиями? [y/N]: " n; then
             # проверяем формат: опечатка оборачивается ботом, который молча
             # не отвечает, и причину приходится искать в журнале
             if ask_valid BOT_TOKEN "  Токен бота (@BotFather): " '^[0-9]+:[A-Za-z0-9_-]+$' \
@@ -1070,6 +1075,54 @@ plan_entry() {
 }
 
 # ════════════════════════════════════════════════════════════════════════════
+# Only the first interactive installation offers a combined setup. Keep the
+# choice out of install-state.env so updates never replay the VLESS wizard.
+install_components() {
+    local choice default=3 vless=0 installed=0
+    if [ -x /usr/local/bin/az-vless ]; then
+        installed=1
+        default=4
+    fi
+    echo "Какие компоненты установить поверх AntiZapret?"
+    echo "  1) AmneziaWG 2.0"
+    echo "  2) AmneziaWG 3.1"
+    echo "  3) AmneziaWG 2.0 и 3.1"
+    if [ "$installed" = 1 ]; then
+        echo "  4) Настройки установленного VLESS Reality"
+        echo "При добавлении AWG существующие настройки VLESS сохранятся."
+    else
+        echo "  4) Только VLESS Reality (управление через SSH)"
+        echo "К любому варианту AWG можно добавить VLESS, Telegram-бота и общую статистику."
+    fi
+    echo "  0) Выход"
+    while :; do
+        read -rp "Выбор [$default]: " choice || return 1
+        case "${choice:-$default}" in
+            0) return 0 ;;
+            1) CLI_AWG_VER=2; break ;;
+            2) CLI_AWG_VER=3; break ;;
+            3) CLI_AWG_VER=both; break ;;
+            4)
+                if [ "$installed" = 1 ]; then
+                    exec bash "$REPO_DIR/install.sh" --vless-settings
+                fi
+                exec bash "$REPO_DIR/install.sh" --vless
+                ;;
+            *) echo "Введите номер от 0 до 4." ;;
+        esac
+    done
+    if [ "$installed" = 0 ] && ask_yn "Добавить VLESS Reality после установки AWG? [y/N]: " n; then
+        vless=1
+        log "Сначала настроим AWG. Затем откроется мастер VLESS с отдельным подтверждением."
+    fi
+    collect_choices first-menu
+    awg_layer
+    if [ "$vless" = 1 ]; then
+        log "AWG установлен. Если прервёшь настройку VLESS, продолжи через пункт 10 меню."
+        exec bash "$REPO_DIR/install.sh" --vless
+    fi
+}
+
 main() {
     if [ -n "$CLI_TRAILERS$CLI_COOKIES" ]; then
         if [ "$UPDATE$MIGRATE$INSTALL_BASE$UNINSTALL$INSTALL_BOT$REMOVE_BOT" != 000000 ] ||
@@ -1135,11 +1188,11 @@ main() {
     if ! base_installed; then
         echo
         log "AntiZapret не обнаружен (нет /root/antizapret/client.sh и up.sh)."
-        log "Это слой AmneziaWG — он ставится ПАРАЛЛЕЛЬНО AntiZapret."
+        log "Для установки AmneziaWG и VLESS Reality нужна работающая база AntiZapret."
         log ""
         log "На чистой машине запусти bash install.sh --install-base и проверь SSH."
         log "затем, после перезагрузки:"
-        log "    bash install.sh                     # поставит слой AmneziaWG"
+        log "    bash install.sh                     # выбор AWG и VLESS Reality"
         exit 1
     fi
     log "AntiZapret обнаружен"
@@ -1149,6 +1202,10 @@ main() {
     # они идут по старому пути без меню.
     if layer_installed && [ "$RECONFIGURE" = 0 ] && [ -z "$CLI_PRESET" ]; then
         menu_existing   # выполняет выбранное действие и завершает скрипт
+    fi
+    if [ "$SETUP_MENU" = 1 ] && [ -t 0 ] && ! layer_installed && [ ! -f "$STATE" ]; then
+        install_components
+        return
     fi
     log "Ставлю AmneziaWG параллельно штатным сервисам (без перезагрузки)"
     collect_choices
