@@ -68,7 +68,7 @@ jobs:
 
       - name: Проверить QUIC Initial старого и новых TestA
         run: |
-          sudo apt-get install -y python3-cryptography python3-venv python3-segno zbar-tools
+          sudo apt-get install -y python3-cryptography python3-venv python3-segno python3-qrcode python3-pil zbar-tools
           python3 -m venv "$RUNNER_TEMP/testa"
           "$RUNNER_TEMP/testa/bin/pip" install 'aioquic==1.9.2'
           "$RUNNER_TEMP/testa/bin/python" tests/testa_quic.py

@@ -911,8 +911,22 @@ async def send_snapshot(chat, svc, name, conf, qr, vpn):
     # getsize > 0 — страховка от битого нулевого PNG: send_photo на пустом файле
     # роняет хендлер целиком, и пользователь остаётся с «⏳ Создаю…» навсегда.
     if os.path.exists(qr) and os.path.getsize(qr) > 0:
-        await bot.send_photo(chat, FSInputFile(qr),
-                             caption="📱 QR — отсканируй в приложении AmneziaWG")
+        # Telegram may rescale a photo. Keep the original module grid available
+        # for dense profiles and fall back to a document if the photo is refused.
+        original = os.path.getsize(conf) > 2953
+        try:
+            await bot.send_photo(chat, FSInputFile(qr),
+                                 caption="📱 QR — отсканируй в приложении AmneziaWG")
+        except TelegramBadRequest:
+            original = True
+        if original:
+            try:
+                await bot.send_document(
+                    chat, FSInputFile(qr, filename=f"{name}-QR.png"),
+                    caption="QR без сжатия. Если фото не читается, откройте этот PNG в полном размере. "
+                            "Он содержит приватный ключ, как и файл .conf.")
+            except TelegramBadRequest:
+                await bot.send_message(chat, "Telegram отклонил PNG. Используйте файл .conf или ссылку.")
     else:
         # Молча пропасть QR не должен: экспортёр теперь не падает на слишком
         # длинном конфиге, а просто не делает картинку — объясняем, что дальше.

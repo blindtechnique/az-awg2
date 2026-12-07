@@ -2,8 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 awg-export.py — из клиентского AmneziaWG .conf делает:
-  1. QR-код (PNG) с сырым текстом .conf  → импорт в приложение AmneziaWG
-     (Android/iOS/Windows) и в Amnezia VPN «Сканировать QR». УНИВЕРСАЛЬНО.
+  1. QR-код (PNG) для импорта .conf. В длинном I1 регистр hex может отличаться.
   2. vpn:// URI (формат Qt qCompress + base64url)  → «вставить из буфера»
      в основном приложении Amnezia VPN (Android — в один тап).
   3. .conf в нативном формате (как есть) — для «Import tunnel from file».
@@ -12,7 +11,7 @@ awg-export.py — из клиентского AmneziaWG .conf делает:
     payload = qCompress(json)              # 4 байта BE длины + zlib
     uri     = "vpn://" + base64url(payload).rstrip("=")
 
-QR сырого .conf — гарантированно рабочий путь для нативного AmneziaWG-клиента;
+Для нативного клиента AmneziaWG доступны QR и файл .conf.
 vpn:// — «best-effort» для основного приложения (JSON-схема немного меняется
 между версиями клиента, поэтому первый импорт стоит проверить вручную).
 
@@ -80,6 +79,17 @@ class QrUnavailable(RuntimeError):
     """Нет ни segno, ни qrcode — ошибка окружения, а не переполнение QR."""
 
 
+def qr_segments(payload):
+    """Use QR alphanumeric mode for long hex, keeping every packet byte."""
+    if len(payload.encode("utf-8")) <= 2953:
+        return None  # Keep the original text for every profile that already fits.
+    match = re.search(r"(?m)^[ \t]*I1[ \t]*=[ \t]*<b 0x([0-9a-fA-F]{2400})>[ \t]*\r?$", payload)
+    if not match:
+        return None
+    # Do not uppercase the 0x prefix, keys, host, or any other config value.
+    return payload[:match.start(1)], match[1].upper(), payload[match.end(1):]
+
+
 def write_qr(payload: str, path: str, scale: int = 6) -> bool:
     """Записать QR-код PNG. Предпочитаем segno (без Pillow).
 
@@ -90,6 +100,7 @@ def write_qr(payload: str, path: str, scale: int = 6) -> bool:
     QrUnavailable — библиотек QR нет вообще. Показывать это пользователю как
             «конфиг слишком большой» нельзя: причина другая и лечится иначе.
     """
+    segments = qr_segments(payload)
     tmp = path + ".tmp"
 
     def _cleanup():
@@ -126,8 +137,9 @@ def write_qr(payload: str, path: str, scale: int = 6) -> bool:
                 # kind обязателен: формат segno берёт из расширения, а у времен-
                 # ного файла оно «.tmp» — без явного указания падает на любом,
                 # даже совсем коротком конфиге.
-                segno.make(payload, error=ecc).save(tmp, kind="png",
-                                                    scale=scale, border=2)
+                # Each item is a separate segment. Segno chooses its mode.
+                segno.make(segments or payload, error=ecc).save(
+                    tmp, kind="png", scale=scale, border=4 if segments else 2)
             except segno.DataOverflowError:
                 continue
             os.replace(tmp, path)
@@ -146,7 +158,11 @@ def write_qr(payload: str, path: str, scale: int = 6) -> bool:
         qr = qrcode.QRCode(version=None, error_correction=level,
                            box_size=10, border=4)
         try:
-            qr.add_data(payload)
+            if segments:
+                for part in segments:
+                    qr.add_data(part, optimize=0)
+            else:
+                qr.add_data(payload)
             qr.make(fit=True)
         # Переполнение qrcode сообщает двумя способами: DataOverflowError и —
         # начиная с подбора версии в make(fit=True) — голым ValueError
@@ -359,6 +375,15 @@ def put_file(path, data):
             tmp.unlink(missing_ok=True)
 
 
+def qr_bytes(payload, directory):
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        image = Path(tmp) / "qr.png"
+        try:
+            return image.read_bytes() if write_qr(payload, str(image)) else None
+        except QrUnavailable:
+            return None
+
+
 def publish(conf, raw, undo):
     if not raw or b"[Interface]" not in raw or b"[Peer]" not in raw:
         raise ValueError(f"{conf.name}: неполный конфиг")
@@ -368,14 +393,8 @@ def publish(conf, raw, undo):
     uri = build_vpn_uri(parse_conf(text), name)
     verify_uri(uri, text, conf.name)
     changes = {conf.with_name(name + ".vpn"): (uri + "\n").encode()}
-    with tempfile.TemporaryDirectory(dir=conf.parent) as tmp:
-        for suffix, payload in ((".conf.png", text), (".vpn.png", uri)):
-            image = Path(tmp) / "qr.png"
-            try:
-                data = image.read_bytes() if write_qr(payload, str(image)) else None
-            except QrUnavailable:
-                data = None
-            changes[conf.with_name(name + suffix)] = data
+    for suffix, payload in ((".conf.png", text), (".vpn.png", uri)):
+        changes[conf.with_name(name + suffix)] = qr_bytes(payload, conf.parent)
     changes[conf] = raw
     for path, data in changes.items():
         if path.is_symlink():
@@ -411,6 +430,15 @@ def tree(root, mode):
                         rebuild = True
                 if rebuild:
                     publish(conf, raw, undo)
+                else:
+                    # Backfill previously oversized QR without rewriting a valid
+                    # legacy URI or touching the authoritative configuration.
+                    image = conf.with_name(name + ".conf.png")
+                    if not image.exists() and not image.is_symlink() and qr_segments(text):
+                        data = qr_bytes(text, conf.parent)
+                        if data is not None:
+                            undo.callback(put_file, image, None)
+                            put_file(image, data)
                 obsolete.update(conf.with_name(name + ext) for ext in (".png", "-vpn.png"))
                 current.update(conf.with_name(name + ext) for ext in (".conf.png", ".vpn.png"))
             elif link.exists():

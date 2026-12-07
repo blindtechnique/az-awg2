@@ -147,6 +147,77 @@ class ClientPresets(unittest.TestCase):
             if shutil.which("zbarimg") and importlib.util.find_spec("segno"):
                 self.assertEqual(photos, [raw.rstrip()])
 
+    def test_long_testa_qr(self):
+        import importlib.util
+        import runpy
+        import shutil
+        import subprocess
+        from contextlib import ExitStack
+
+        if not shutil.which("zbarimg") or not importlib.util.find_spec("segno"):
+            self.skipTest("QR round trip requires segno and zbarimg")
+        exporter = Path(client_testa.__file__).with_name("awg-export.py")
+        api = runpy.run_path(str(exporter))
+        def scan(path):
+            return subprocess.check_output(["zbarimg", "--quiet", "--raw", str(path)],
+                                           stderr=subprocess.DEVNULL).removesuffix(b"\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "antizapret3"
+            directory.mkdir()
+            conf = directory / "antizapret3-phone-am.conf"
+            image = directory / "antizapret3-phone.conf.png"
+            link = directory / "antizapret3-phone.vpn"
+            for packet in (testa_original.INITIAL, client_testa.new_initial()):
+                raw = ("[Interface]\n# awg-client-preset = testa\nPrivateKey = " + "aB+" * 14 + "c=\n"
+                       "Address = 10.29.10.2/32\nDNS = 10.29.8.1, 10.29.8.1\nMTU = 1280\n"
+                       "Jc = 0\nJmin = 16\nJmax = 120\nH1 = 123456-654321\nS1 = 11\nS2 = 12\n"
+                       "S3 = 13\nS4 = 14\nRandomTrailers = on\nDisableCookies = on\n"
+                       "HeaderProtectionKey = " + "cD/" * 14 + "a=\n"
+                       "I1 = <b 0x" + packet.hex() + ">\n\n[Peer]\nPublicKey = " + "dE+" * 14 + "f=\n"
+                       "PresharedKey = " + "fg/" * 14 + "h=\nEndpoint = Vpn.example.org:785\n"
+                       "AllowedIPs = 10.29.10.0/24, 10.29.8.1/32, 192.0.2.0/24\n"
+                       "PersistentKeepalive = 15\n").encode()
+                expected = raw.replace(packet.hex().encode(), packet.hex().upper().encode())
+                self.assertGreater(len(raw), 2953)
+                with ExitStack() as undo:
+                    api["publish"](conf, raw, undo)
+                    undo.pop_all()
+                uri = link.read_bytes()
+                self.assertEqual(scan(image), expected)
+                image.unlink()
+                api["tree"](Path(tmp), "--migrate-tree")
+                self.assertEqual(scan(image), expected)
+                self.assertEqual(conf.read_bytes(), raw)
+                self.assertEqual(link.read_bytes(), uri)
+                api["verify_uri"](uri.decode().strip(), raw.decode(), "phone")
+                if importlib.util.find_spec("qrcode"):
+                    with patch.dict(sys.modules, segno=None):
+                        self.assertTrue(api["write_qr"](raw.decode(), str(image)))
+                        self.assertEqual(scan(image), expected)
+                sent, originals = [], []
+                async def document(chat, path, **kwargs):
+                    if str(path).endswith(".conf"):
+                        self.assertEqual(Path(path).read_bytes(), raw)
+                    elif str(path).endswith(".png"):
+                        originals.append(scan(path))
+                async def photo(chat, path, **kwargs):
+                    sent.append(scan(path))
+                with patch.object(bot, "CLIENT_DIR", tmp), patch.object(bot, "EXPORT_PY", str(exporter)), \
+                        patch.object(bot, "FSInputFile", side_effect=lambda p, **kw: p), \
+                        patch.object(bot.bot, "send_document", document), \
+                        patch.object(bot.bot, "send_photo", photo, create=True), \
+                        patch.object(bot.bot, "send_message", new_callable=AsyncMock):
+                    asyncio.run(bot.send_awg_files(42, "antizapret3", "phone"))
+                    with patch.object(bot.bot, "send_photo", side_effect=bot.TelegramBadRequest("photo")):
+                        asyncio.run(bot.send_awg_files(42, "antizapret3", "phone"))
+                self.assertEqual(sent, [expected])
+                self.assertEqual(originals, [expected, expected])
+                # If routes alone exceed capacity, never leave a stale QR.
+                self.assertFalse(api["write_qr"](raw.decode() + "10.0.0.1/32, " * 400, str(image)))
+                self.assertFalse(image.exists())
+                self.assertIsNone(api["qr_segments"]("I1 = <b 0x" + packet.hex() + ">\n"))
+
     def test_large_uri(self):
         with tempfile.TemporaryDirectory() as root, patch.object(bot, "CLIENT_DIR", root), \
                 patch.object(bot.bot, "send_document", new_callable=AsyncMock) as send, \
