@@ -33,7 +33,7 @@ def download(tmp, url, digest):
     return path
 
 
-def build(tmp, case):
+def build(tmp, case, *, xhttp=False):
     context = tmp / "image"
     context.mkdir()
     for name in ("Dockerfile", "requirements.txt"):
@@ -41,6 +41,16 @@ def build(tmp, case):
     # Never send the checkout, .git, private conf/ or local backups to Docker.
     run("git", "archive", "-o", context / "source.tar", "HEAD", "--",
         "install.sh", "vless", "tests", "overlay", "bot", "patches", "update.sh")
+    if xhttp:
+        # Test local generator changes without copying secrets or unrelated files.
+        with (context / "Dockerfile").open("a", encoding="utf-8") as dockerfile:
+            for directory, names in {
+                "tests": ("vless_lab.py", "vless_xhttp.py"),
+                "vless": ("profiles.py", "manage.py", "options.py", "feed.py", "network.py", "units.py"),
+            }.items():
+                for name in names:
+                    shutil.copyfile(ROOT / directory / name, context / name)
+                dockerfile.write(f"\nCOPY {' '.join(names)} /src/{directory}/\n")
     run("git", "archive", "-o", context / "legacy.tar", LEGACY, "--", "install.sh", "vless")
     url = "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
     with zipfile.ZipFile(download(tmp, url, XRAY)) as archive:
@@ -65,19 +75,26 @@ def build(tmp, case):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=SING)
-    case = parser.parse_args().case
+    parser.add_argument("--xhttp", action="store_true", help="Run only the experimental XHTTP coexistence scenario")
+    args = parser.parse_args()
+    case = args.case
     with tempfile.TemporaryDirectory(prefix="az-lab-") as tmp:
-        image = build(Path(tmp), case)
+        image = build(Path(tmp), case, xhttp=args.xhttp)
     # No host mounts, Docker socket, published ports, credentials or external network.
     # Do not inherit the runner's unreachable DNS in the offline namespaces.
     docker = ["docker", "run", "--rm", "--network=none", "--dns=127.0.0.1", "--dns-search=.", "--cap-add=NET_ADMIN",
               "--cap-add=SYS_ADMIN", "--security-opt=apparmor=unconfined", "--device=/dev/net/tun",
               "--sysctl=net.ipv4.conf.default.route_localnet=1"]
-    if case == "standard":
+    if args.xhttp:
+        docker.extend(["-e", "AZ_TEST_XHTTP=1"])
+    if case == "standard" and not args.xhttp:
         run(*docker, image, "python3", "-B", "tests/vless_forward.py")
-    else:
+    if case != "standard":
         docker.extend(["-e", "AZ_TEST_CUSTOM_POOLS=1"])
     run(*docker, image, "python3", "-B", "tests/vless_lab.py")
+    if not args.xhttp:
+        # Reuse the pinned image, with a clean namespace for the parallel listeners.
+        run(*docker, "-e", "AZ_TEST_XHTTP=1", image, "python3", "-B", "tests/vless_lab.py")
 
 
 if __name__ == "__main__":

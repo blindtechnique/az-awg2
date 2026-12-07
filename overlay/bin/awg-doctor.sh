@@ -74,7 +74,8 @@ check_vless() {
     head_ "VLESS Reality"
     if [[ ! -x $ctl || ! -f /etc/antizapret-vless/state.json ]]; then
         if [[ -e $ctl || -L $ctl || -e /opt/antizapret-vless/current || -L /opt/antizapret-vless/current ||
-              -e /etc/systemd/system/az-vless.service || -e /etc/antizapret-vless/pending.json ]]; then
+              -e /etc/systemd/system/az-vless.service || -e /etc/systemd/system/az-vless-xhttp.socket ||
+              -e /etc/antizapret-vless/pending.json ]]; then
             bad "Неполная установка VLESS. Проверьте az-vless и state.json"
         else
             info "Не установлен, модуль необязателен"
@@ -91,7 +92,16 @@ try:
 except subprocess.TimeoutExpired:
     print("FAIL|Нет ответа за 35 секунд. Повторите az-vless doctor")
 except subprocess.CalledProcessError:
-    for unit in ("az-vless-entry.socket", "az-vless.service", "az-vless-sync.timer"):
+    units = ["az-vless-entry.socket", "az-vless.service", "az-vless-sync.timer"]
+    try:
+        with open("/etc/antizapret-vless/state.json") as state:
+            port = int(json.load(state).get("xhttp_port", 0))
+        if 1 <= port <= 65535:
+            print(f"INFO|XHTTP настроен на TCP {port}")
+            units.append("az-vless-xhttp.socket")
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        pass
+    for unit in units:
         active = subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=3).returncode == 0
         print(("OK|" if active else "FAIL|") + unit + (" работает" if active else " не активен"))
     if domain:
@@ -100,6 +110,9 @@ except subprocess.CalledProcessError:
         print("FAIL|Проверка VLESS не пройдена. Подробности на сервере в az-vless doctor")
 else:
     print(f"OK|Вход TCP {int(data['port'])} и Xray работают")
+    if "xhttp_port" in data:
+        port = int(data["xhttp_port"])
+        print(f"OK|XHTTP · TCP {port} · локальный вход работает" if port else "INFO|XHTTP выключен")
     print("OK|Состав клиентов и синхронизация проверены")
     az, vpn, fake = (ipaddress.IPv4Network(data[k]) for k in ("az", "vpn", "fake"))
     print("SECTION|DNS и Fake IP")

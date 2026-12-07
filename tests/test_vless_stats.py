@@ -162,7 +162,7 @@ class Doctor(unittest.TestCase):
             script = root/"doctor"
             source = (ROOT/"overlay/bin/awg-doctor.sh").read_text()
             for path in ("/usr/local/bin/az-vless","/etc/antizapret-vless/","/opt/antizapret-vless/",
-                         "/etc/systemd/system/az-vless.service"):
+                         "/etc/systemd/system/az-vless.service", "/etc/systemd/system/az-vless-xhttp.socket"):
                 source = source.replace(path, td+"/"+path.split("/")[-1])
             script.write_text(source)
             def check(code=0, extra=()):
@@ -180,6 +180,10 @@ class Doctor(unittest.TestCase):
             (root/"state.json").touch()
             (root/"systemctl").symlink_to("/bin/false")
             self.assertIn("не активен",check(1))
+            (root/"state.json").write_text(json.dumps(dict(xhttp_port=24443, private="PRIVATE")))
+            failure = check(1)
+            self.assertIn("XHTTP настроен на TCP 24443", failure)
+            self.assertIn("az-vless-xhttp.socket не активен", failure)
             data = dict(port=443,az="10.74.1.0/24",vpn="10.74.2.0/24",fake="10.80.0.0/15",
                         dns="udp+tcp",mapping="tcp-ok",secret="PRIVATE",
                         warp=dict(policies=[dict(mode="az",route_and_nat=True)]))
@@ -187,6 +191,10 @@ class Doctor(unittest.TestCase):
             report = check(extra=("--vless-domain","blocked.test"))
             for text in ("10.74.1.0/24","TCP через Fake IP проверен","NAT WARP","не проверялся"):
                 self.assertIn(text,report)
+            self.assertNotIn("XHTTP", report)
+            for port, expected in ((0, "XHTTP выключен"), (24443, "XHTTP · TCP 24443")):
+                ctl.write_text("#!/bin/sh\necho '" + json.dumps(dict(data, xhttp_port=port)) + "'\n")
+                self.assertIn(expected, check())
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ SRC = Path(__file__).resolve().parent
 FILES = ("manage.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py", "upstream.py",
          "android_profile.py", "singbox.py", "options.py", "setup_vless.py")
 SUBSCRIPTIONS = (*android_profile.TARGETS, "singbox")
+LINK_KEYS = (*SUBSCRIPTIONS, "happ-az", "vpn", *("xhttp-" + t for t in p.XHTTP_TARGETS))
 CORE = "az-vless.service"
 NETWORK = "az-vless-net.service"
 ENTRY = "az-vless-entry.socket"
@@ -137,7 +138,7 @@ def mobile_path(c, user, target):
         secret = c.get("subscription_key", c["private"])
         key = hmac.digest(secret.encode(), message.encode(), "sha256").hex()
     # Existing nginx accepts bare 64-hex paths. The HMAC still binds the format.
-    if target in ("singbox", "vpn"):
+    if target in ("singbox", "vpn") or target.startswith("xhttp-"):
         return "/" + key
     prefix = "happ" if target == "happ-az" else target
     return "/" + prefix + "-" + key
@@ -149,7 +150,7 @@ def rotate_keys(c, now):
     if "subscription_key" not in c:
         for user in c["users"].values():
             user["legacy_links"] = {t: mobile_path(c, user, t).lstrip("/").rsplit("-", 1)[-1]
-                                    for t in (*SUBSCRIPTIONS, "happ-az", "vpn")}
+                                    for t in LINK_KEYS}
         c["subscription_key"] = secrets.token_hex(32)
     c.update(keypair(XR))
     if c.get("key_days"):
@@ -163,7 +164,9 @@ def happ_az_path(c, user):
     return mobile_path(c, user, "happ-az")
 
 
-def subscriptions(c, name, happ="az", *, vpn_only=False):
+def subscriptions(c, name, happ="az", *, vpn_only=False, xhttp=False):
+    if xhttp:
+        p.require(c.get("xhttp_port") and not vpn_only, "Нужен включённый XHTTP и подписка Happ или v2rayNG")
     user = c["users"][name]
     p.require(p.active(user), "Срок истёк или исчерпан лимит трафика")
     if not c["base"]:
@@ -179,12 +182,17 @@ def subscriptions(c, name, happ="az", *, vpn_only=False):
         path = mobile_path(c, user, target)
         if target == "happ" and happ == "az":
             path = happ_az_path(c, user)
+        if xhttp:
+            if target not in p.XHTTP_TARGETS:
+                continue
+            scope = "happ-az" if target == "happ" and happ == "az" else target
+            path = mobile_path(c, user, "xhttp-" + scope)
         if path in published:
             links[target] = c["base"] + path
             # v2rayNG 2.4.5 initializes the local group from URI.fragment.
             # HTTP never sends this suffix, so existing URLs stay valid.
             if target in ("v2rayng", "v2rayng-tun"):
-                links[target] += "#" + quote(p.titles(c)["az"], safe="")
+                links[target] += "#" + quote(p.titles(c, xhttp=xhttp)["az"], safe="")
             elif target == "singbox":
                 links[target] = ("sing-box://import-remote-profile?url=" + quote(links[target], safe="")
                                  + "#" + quote(p.titles(c)["az"], safe=""))
@@ -217,6 +225,10 @@ def mobile_feed(c, classic, feed):
                 if "happ_fingerprint" in user:
                     item["happ_fingerprint"] = user["happ_fingerprint"]
             feed[mobile_path(c, user, target)] = item
+        if c.get("xhttp_port"):
+            for target in p.XHTTP_TARGETS:
+                original = feed[mobile_path(c, user, target)]
+                feed[mobile_path(c, user, "xhttp-" + target)] = dict(original, xhttp_port=c["xhttp_port"])
 
 
 def profile_options(user):
@@ -238,6 +250,8 @@ def build(c, nets, binary, verify=True):
     if verify:
         for mode in p.MODES:
             check(binary, p.client(c, sample, mode, nets))
+            if c.get("xhttp_port"):
+                check(binary, p.xhttp_profile(p.client(c, sample, mode, nets), c["xhttp_port"]))
     if c["base"]:
         for u in c["users"].values():
             if p.active(u):
@@ -249,6 +263,8 @@ def build(c, nets, binary, verify=True):
                 feed[mobile_path(c, u, "vpn")] = item
         if feed:
             feed["titles"] = dict(p.titles(c), update_hours=c.get("update_hours", 6))
+            if c.get("xhttp_port"):
+                feed["xhttp_titles"] = dict(p.titles(c, xhttp=True), update_hours=c.get("update_hours", 6))
             # Store one route list regardless of the number of subscribers.
             feed["template"] = p.client(c, {"az": ""}, "az", nets)
             mobile_feed(c, feed["template"], feed)
@@ -279,41 +295,45 @@ def api(command, *args, data=None):
                    "--server=127.0.0.1:10085", *args, data=data)
 
 
-def accounts(server):
-    return {u["email"]: (u["id"], u["flow"])
-            for u in server["inbounds"][0]["settings"]["clients"]}
+def accounts(server, tag=p.INBOUND):
+    inbound, = [i for i in server["inbounds"] if i["tag"] == tag]
+    return {u["email"]: (u["id"], u.get("flow") or None) for u in inbound["settings"]["clients"]}
 
 
-def running_accounts():
+def running_accounts(tag=p.INBOUND):
     # Never log API output. It contains credentials for both profiles.
-    rows = json.loads(api("inbounduser", "-tag=" + p.INBOUND)).get("users") or []
-    result = {u["email"]: (u["account"]["id"], u["account"].get("flow")) for u in rows}
+    rows = json.loads(api("inbounduser", "-tag=" + tag)).get("users") or []
+    result = {u["email"]: (u["account"]["id"], u["account"].get("flow") or None) for u in rows}
     p.require(len(result) == len(rows), "Повтор учётной записи Xray")
     return result
 
 
 def verify_accounts():
-    p.require(running_accounts() == accounts(json.loads(SERVER.read_bytes())),
-              "Список клиентов Xray расходится с server.json")
+    server = json.loads(SERVER.read_bytes())
+    for inbound in server["inbounds"]:
+        tag = inbound["tag"]
+        p.require(running_accounts(tag) == accounts(server, tag),
+                  f"Список клиентов Xray на входе {tag} расходится с server.json")
 
 
 def reconcile(server):
-    wanted = accounts(server)
-    current = running_accounts()
-    remove = [name for name in current if current[name] != wanted.get(name)]
-    add = [dict(email=name, id=uid, flow=flow) for name, (uid, flow) in wanted.items()
-           if current.get(name) != (uid, flow)]
-    # Remove first, including replacements under the same name. Bound argv
-    # and terminate option parsing for valid names starting with a dash.
-    for i in range(0, len(remove), 100):
-        api("rmu", "-tag=" + p.INBOUND, "--", *remove[i:i + 100])
-    if add:
-        inbound = dict(tag=p.INBOUND, protocol="vless", port=14443,
-                       settings=dict(decryption="none", clients=add))
-        api("adu", "stdin:", data=json.dumps(dict(inbounds=[inbound])))
-    # CLI success alone does not guarantee every operation in a batch worked.
-    if remove or add:
-        p.require(running_accounts() == wanted, "Xray не подтвердил состав клиентов")
+    changed = []
+    # Withdraw on every transport before granting on any of them.
+    for inbound in server["inbounds"]:
+        tag = inbound["tag"]
+        wanted, current = accounts(server, tag), running_accounts(tag)
+        if current == wanted:
+            continue
+        remove = [name for name in current if current[name] != wanted.get(name)]
+        add = [u for u in inbound["settings"]["clients"] if current.get(u["email"]) != wanted[u["email"]]]
+        for i in range(0, len(remove), 100):
+            api("rmu", "-tag=" + tag, "--", *remove[i:i + 100])
+        changed.append((tag, inbound["port"], wanted, add))
+    for tag, port, wanted, add in changed:
+        if add:
+            inbound = dict(tag=tag, protocol="vless", port=port, settings=dict(decryption="none", clients=add))
+            api("adu", "stdin:", data=json.dumps(dict(inbounds=[inbound])))
+        p.require(running_accounts(tag) == wanted, f"Xray не подтвердил состав клиентов на входе {tag}")
 
 
 def counters():
@@ -462,10 +482,16 @@ def checkpoint_traffic(c, retiring=False):
         print("Пропущен снимок статистики VLESS", file=sys.stderr)
 
 
+def optional_units():
+    return [name for name in (units.XSOCKET, units.XPROXY)
+            if (UNIT / name).is_file() and not (UNIT / name).is_symlink()
+            and (UNIT / name).read_bytes().startswith(units.OWNED.encode())]
+
+
 def close_access():
     # Stop listeners first, including active proxy connections. Stopping only
     # the socket would leave existing connections and the old UUIDs alive.
-    system("stop", ENTRY, SUB, PROXY, CORE)
+    system("stop", ENTRY, SUB, PROXY, *optional_units(), CORE)
 
 
 def generation():
@@ -479,13 +505,15 @@ def config_generation(data, invocation, release):
     static = json.loads(data)
     # Preserve the old marker format when rolling back the first upgrade.
     if "HandlerService" in static.get("api", {}).get("services", []):
-        static["inbounds"][0]["settings"]["clients"] = []
+        for inbound in static["inbounds"]:
+            inbound["settings"]["clients"] = []
         marker["static"] = hashlib.sha256(encode(static)).hexdigest()
     return marker
 
 
 def serving(c):
-    return live(CORE) and live(ENTRY) and live(TIMER) and live(SUB) == bool(c["base"])
+    return (live(CORE) and live(ENTRY) and live(TIMER) and live(SUB) == bool(c["base"])
+            and (not c.get("xhttp_port") or live(units.XSOCKET)))
 
 
 def applied(c):
@@ -530,9 +558,10 @@ def publish_users(c, files, changed, target, pending):
 def path_check(c, domain="", port=443, checked=False):
     p.require(checked or net.healthy(c), "Нарушены адреса, маршрут или изоляция VLESS")
     try:
-        with socket.create_connection((p.addr(c, "transit"), 14443), timeout=2,
-                                      source_address=(p.addr(c, "transit", 1), 0)):
-            pass
+        for backend in p.backends(c).values():
+            with socket.create_connection((p.addr(c, "transit"), backend), timeout=2,
+                                          source_address=(p.addr(c, "transit", 1), 0)):
+                pass
     except OSError as exc:
         raise ValueError("Хост не может подключиться к входу Xray") from exc
     if domain:
@@ -569,6 +598,8 @@ def activate(c, rebuild=False):
         verify_accounts()
     write(ETC / "active.json", encode(marker))
     system("start", ENTRY)
+    if c.get("xhttp_port"):
+        system("start", units.XSOCKET)
     if c["base"]:
         system("start", SUB)
     p.require(applied(c), "Не подтверждён запуск VLESS")
@@ -613,7 +644,7 @@ def restores_client(current, restored, name, user):
         return False
     return current["base"] != restored["base"] or any(
         mobile_path(restored, user, t) != mobile_path(current, old, t)
-        for t in (*SUBSCRIPTIONS, "happ-az", "vpn"))
+        for t in LINK_KEYS if restored.get("xhttp_port") or not t.startswith("xhttp-"))
 
 
 def restore_report(current, restored):
@@ -624,8 +655,10 @@ def restore_report(current, restored):
             shared.append("ключ REALITY")
         if set(p.short_ids(restored)) - set(p.short_ids(current)):
             shared.append("Short ID")
-        if set(p.listeners(restored)) - set(p.listeners(current)):
+        if set(p.public_ports(restored)) - set(p.public_ports(current)):
             shared.append("порты")
+        if restored.get("xhttp_port") and restored.get("xhttp_port") != current.get("xhttp_port"):
+            shared.append("вход XHTTP")
         if {restored["sni"], *restored.get("old_sni", [])} - {current["sni"], *current.get("old_sni", [])}:
             shared.append("SNI")
     elif restored["users"]:
@@ -687,10 +720,17 @@ def apply(c, release=None, fresh=False, recovering=False, periodic=False):
 
 
 def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
-    nets = net.discover(c, check_port=fresh or (not recovering and set(p.listeners(c)) - set(p.listeners(old))))
+    nets = net.discover(c, check_port=fresh or (not recovering and set(p.public_ports(c)) - set(p.public_ports(old))))
     binary = (release or CURRENT) / "xray"
     files = build(c, nets, binary, verify=not periodic)
     files.update({UNIT / name: content.encode() for name, content in units.units(c).items()})
+    owned = optional_units()
+    for name in (units.XSOCKET, units.XPROXY):
+        path = UNIT / name
+        if name in owned:
+            files.setdefault(path, None)  # disabling XHTTP, also covered by rollback
+        elif path in files:
+            p.require(not path.exists() and not path.is_symlink(), "Чужой файл службы " + name)
     before = {path: path.read_bytes() if path.exists() else None for path in files}
     changed = [path for path in files if files[path] != before[path]]
     previous = CURRENT.readlink() if CURRENT.is_symlink() else None
@@ -741,7 +781,10 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
         if fresh:
             point(CTL, CURRENT / "manage.py")
         for path in changed:
-            write(path, files[path], file_mode(path))
+            if files[path] is None:
+                path.unlink()
+            else:
+                write(path, files[path], file_mode(path))
         activate(c, rebuild=bool(release))
         pending.unlink()
         durable(pending)
@@ -787,7 +830,7 @@ def remove(c):
     p.require(CTL.is_symlink() and CTL.readlink() == CURRENT / "manage.py", "Чужой az-vless")
     checkpoint_traffic(c, retiring=True)
     system("disable", "--now", TIMER, ENTRY, SUB, CORE)
-    system("stop", PROXY, NETWORK)
+    system("stop", PROXY, *optional_units(), NETWORK)
     net.down()
     # Retained state must never resurrect an interrupted withdrawal on reinstall.
     pending = ETC / "pending.json"
@@ -795,7 +838,7 @@ def remove(c):
         desired = json.loads(pending.read_bytes())
         p.validate(desired)
         write(STATE, encode(desired))
-    for name in units.units(c):
+    for name in set(units.units(dict(c, xhttp_port=0))) | set(optional_units()):
         (UNIT / name).unlink(missing_ok=True)
     CTL.unlink()
     point(CURRENT, None)
@@ -895,7 +938,7 @@ def settings(c, a):
     elif target != c or a.rotate_keys:
         if target["sni"] != c["sni"]:
             report["target_check"] = options.check_sni(target["sni"], target.get("old_sni", []))
-        nets = net.discover(target, check_port=set(p.listeners(target)) - set(p.listeners(c)))
+        nets = net.discover(target, check_port=set(p.public_ports(target)) - set(p.public_ports(c)))
         build(target, nets, XR)
         report.update(options.impact(c, target, a))
         report["notes"].extend(report.get("target_check", {}).get("warnings", []))
@@ -953,6 +996,8 @@ def parser():
             a.add_argument("value", help="Дни" if cmd == "renew" else "Объём в ГБ. 0 снимает лимит")
         if cmd == "transport":
             a.add_argument("value", help="Формат:uTLS:on|off или формат:default. Форматы happ, v2rayng, singbox, vpn")
+        if cmd in ("subscriptions", "export"):
+            a.add_argument("--xhttp", action="store_true", help="Отдельные профили XHTTP Reality")
         if cmd == "subscriptions":
             scope = a.add_mutually_exclusive_group()
             scope.add_argument("--happ", choices=("az", "both"), default="az",
@@ -994,6 +1039,7 @@ def main(a):
     if cmd == "install":
         p.require(not CURRENT.exists() and (not STATE.exists() or a.restore), "Уже есть состояние VLESS")
         if a.restore:
+            p.require(a.xhttp_port is None, "При восстановлении порт XHTTP берётся из архива")
             c = json.loads(a.restore.read_bytes())
             p.validate(c)
         else:
@@ -1002,6 +1048,8 @@ def main(a):
             a.port = (443 if a.download else 8443) if a.port is None else a.port
             a.base = a.base or ""
             c = dict(host=a.host, sni=a.sni, port=a.port, title=(a.title or "").strip())
+            if a.xhttp_port:
+                c["xhttp_port"] = a.xhttp_port
             options.set_flags(c, a)
             p.require(len(c["title"]) <= 25 and (not c["title"] or c["title"].isprintable()), "Проверьте название подписки")
             p.hostname(a.host)
@@ -1025,6 +1073,7 @@ def main(a):
         else:
             report["target_check"] = options.check_sni(c["sni"])
         if a.plan:
+            report["xhttp_port"] = c.get("xhttp_port", 0)
             report.update({k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})
             report.update(options.defaults(c), happ_flags=options.flags(c), update_hours=c.get("update_hours", 6), titles=p.titles(dict(c, base=c.get("base", a.base))), sid_days=c.get("sid_days", 0), key_days=c.get("key_days", 0), download=a.download)
             print(json.dumps(report))
@@ -1084,7 +1133,7 @@ def main(a):
             if "quota" in current and all(current[k] == user[k] for k in p.MODES):
                 user["quota"] = current["quota"]
         review_restore(c, restored, a)
-        nets = net.discover(restored, check_port=set(p.listeners(restored)) - set(p.listeners(c)))
+        nets = net.discover(restored, check_port=set(p.public_ports(restored)) - set(p.public_ports(c)))
         build(restored, nets, XR)
         if a.plan:
             return
@@ -1099,7 +1148,8 @@ def main(a):
         upstream.check_routes(net.run, c, net.DEV, report["warp"], a.require_warp_route)
         for path, data in build(c, nets, XR).items():
             p.require(path.read_bytes() == data, "Устарел " + path.name)
-        print(json.dumps(dict(checks, **report, **{k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})))
+        print(json.dumps(dict(checks, **report, xhttp_port=c.get("xhttp_port", 0),
+                              **{k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})))
     elif cmd == "list":
         print(json.dumps({n: dict(p.status(u), transport=p.transports(u), custom=list(u.get("transport", {})))
                           if a.all else u["expires"] for n, u in c["users"].items()
@@ -1110,14 +1160,25 @@ def main(a):
         else:
             print(json.dumps(counters()))
     elif cmd == "subscriptions":
-        print(json.dumps(subscriptions(c, a.name, a.happ, vpn_only=a.vpn_only)))
+        print(json.dumps(subscriptions(c, a.name, a.happ, vpn_only=a.vpn_only, xhttp=a.xhttp)))
     elif cmd == "export":
         data = export(c, a.name)
+        if a.xhttp:
+            p.require(c.get("xhttp_port"), "XHTTP выключен")
+            data = {mode: data[mode] for mode in p.MODES}
         if a.android:
             data = android_profile.android(data["az"], a.android, options.flags(c)["az"])
             key = "happ" if a.android == "happ" else "v2rayng"
             delivery.transport(data, c["users"][a.name].get("transport", {}).get(key))
+            if a.xhttp:
+                delivery.as_xhttp(data, c["xhttp_port"], c["users"][a.name].get("transport", {}).get(key))
             check(XR, data)
+        elif a.xhttp:
+            for mode, profile in data.items():
+                key = "vpn" if mode == "vpn" else "v2rayng"
+                pair = c["users"][a.name].get("transport", {}).get(key)
+                delivery.as_xhttp(delivery.transport(profile, pair), c["xhttp_port"], pair)
+                check(XR, profile)
         print(json.dumps(data))
     else:
         if cmd == "add":

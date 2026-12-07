@@ -19,6 +19,7 @@ def arguments(a, install=False):
     for key in ("host", "sni", "base"):
         a.add_argument("--" + key)
     a.add_argument("--port", type=int)
+    a.add_argument("--xhttp-port", type=int, help="Отдельный TCP-порт XHTTP Reality. По умолчанию выключен, 0 отключает")
     a.add_argument("--update-hours", type=int, help="Интервал обновления подписок в часах, по умолчанию 6")
     a.add_argument("--happ-flag", help="Один значок для обеих строк Happ, например CZ. Минус убирает флаг")
     a.add_argument("--happ-az-flag", help="Значок AntiZapret в Happ, например EE или 🇪🇪")
@@ -87,6 +88,11 @@ def key_schedule(c, days, now):
 
 def change(old, a, now):
     c = copy.deepcopy(old)
+    if getattr(a, "xhttp_port", None) is not None:
+        if a.xhttp_port:
+            c["xhttp_port"] = a.xhttp_port
+        else:
+            c.pop("xhttp_port", None)
     for key in ("host", "port", "sni", "base"):
         value = getattr(a, key)
         if value is None:
@@ -123,7 +129,7 @@ def summary(c):
     due = c.get("sid_due", 0)
     return dict(**{k: c[k] for k in ("host", "port", "sni", "base", "az", "vpn", "transit", "fake")},
                 **defaults(c), titles=p.titles(c), automatic_title=not c.get("title"),
-                happ_flags=flags(c),
+                happ_flags=flags(c), xhttp_port=c.get("xhttp_port", 0),
                 old_ports=c.get("old_ports", []), old_sni=c.get("old_sni", []),
                 sid_label=hashlib.sha256(c["sid"].encode()).hexdigest()[:8],
                 old_ids=len(c.get("old_ids", [])), reserve=len(c.get("next_ids", [])),
@@ -136,10 +142,18 @@ def summary(c):
 
 def impact(old, c, a):
     notes = []
-    restart = (a.rotate_keys or p.listeners(old) != p.listeners(c) or p.server(old) != p.server(c)
+    restart = (a.rotate_keys or p.public_ports(old) != p.public_ports(c) or p.server(old) != p.server(c)
                or bool(old["base"]) != bool(c["base"]))
     if restart:
         notes.append("VLESS переподключится. Службы AWG не перезапускаются.")
+    if old.get("xhttp_port") != c.get("xhttp_port"):
+        if old.get("xhttp_port"):
+            notes.append("Прежний порт XHTTP закроется. Обновите профили XHTTP.")
+        if c.get("xhttp_port"):
+            notes.append("Проверьте доступность отдельного TCP-порта XHTTP. На нём действуют те же UUID и общий лимит. "
+                         "Прежние подписки остаются на TCP Reality.")
+        else:
+            notes.append("Ссылки XHTTP перестанут работать до повторного включения входа.")
     if old["port"] != c["port"]:
         notes.append("Проверьте внешний firewall нового TCP-порта. Старый порт сохраняется до удаления.")
     if old["sni"] != c["sni"]:

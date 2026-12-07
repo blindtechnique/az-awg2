@@ -30,6 +30,7 @@ stop() {
     rm -f "$dir/$1"
 }
 start() {
+    if [[ $1 == az-vless-xhttp.socket && -f $dir/fail-xhttp ]]; then return 1; fi
     if [[ $1 == az-vless-net.service && ! -f $dir/$1 ]]; then "$ctl" net-up; fi
     if [[ $1 == az-vless.service && ! -f $dir/$1 ]]; then
         start az-vless-net.service
@@ -100,7 +101,8 @@ def exercise(tmp, ips, sessions, app_dns):
             assert endpoint["address"] == "vpn.example"
             endpoint["port"] = public_port
         else:
-            endpoint.update(address=backend, port=14443)
+            xhttp = cfg["outbounds"][0]["streamSettings"]["network"] == "xhttp"
+            endpoint.update(address=backend, port=14444 if xhttp else 14443)
         mode = "az" if "routing" in cfg else "vpn"
         target = target or ("blocked.test" if mode == "az" else "93.184.216.34")
         expected_source = expected_source or str(ipaddress.ip_network(settings[mode])[2])
@@ -147,7 +149,12 @@ def exercise(tmp, ips, sessions, app_dns):
         plan = json.loads(run(*install, *opts, "--plan"))
         assert plan["target_check"]["alpn"] == "h2"
         assert plan["backend"] == "iptables-chain" and not Path(ctl).exists()
-        run(*install, *opts, *args)
+        fresh_xhttp = ["--xhttp-port", "25443"] if os.getenv("AZ_TEST_CUSTOM_POOLS") else []
+        run(*install, *opts, *fresh_xhttp, *args)
+        if fresh_xhttp:
+            assert json.loads(run(ctl, "doctor"))["xhttp_port"] == 25443
+            run(ctl, "settings", "--xhttp-port", "0", "--yes")
+            print("Fresh installation with optional XHTTP OK", flush=True)
         assert json.loads(run(ctl, "doctor"))["backend"] == "iptables-chain"
         # The earlier Reality listener still owns TCP 443. A failed move
         # must leave this installation serving on the original port.
@@ -190,6 +197,74 @@ def exercise(tmp, ips, sessions, app_dns):
                            stdin=a, stdout=a, check=True, timeout=5)
             return b.recv(65536)
     assert json.loads(get().split(b"\r\n\r\n", 1)[1]) == first["az"]
+    # Enable the optional listener on a populated installation. Existing links
+    # and JSON must survive both transitions byte for byte.
+    original = get().split(b"\r\n\r\n", 1)[1]
+    switch = [ctl, "settings", "--xhttp-port"]
+    fails(*switch, str(plan["port"]), "--plan")
+    fails(*switch, "443", "--plan")
+    fails(ctl, "subscriptions", "alice", "--xhttp")
+    assert json.loads(run(*switch, "24443", "--plan"))["restart"]
+    failure = invocation.parent / "fail-xhttp"
+    failure.touch()
+    fails(*switch, "24443", "--yes")
+    failure.unlink()
+    assert json.loads(run(ctl, "doctor"))["xhttp_port"] == 0
+    assert not list(Path("/etc/systemd/system").glob("az-vless-xhttp.*"))
+    login(first["vpn"], True)
+    print("Failed XHTTP socket activation rolled back to working TCP Reality", flush=True)
+    run(*switch, "24443", "--yes")
+    assert json.loads(run(ctl, "doctor"))["xhttp_port"] == 24443
+    run("systemd-analyze", "verify", *map(str, Path("/etc/systemd/system").glob("az-vless-*")))
+    assert get().split(b"\r\n\r\n", 1)[1] == original
+    before_export = invocation.read_text()
+    run(ctl, "add", "dual", "--days", "1", "--quota", "0.001")
+    plain = json.loads(run(ctl, "export", "dual"))
+    dual = json.loads(run(ctl, "export", "dual", "--xhttp"))
+    urls = json.loads(run(ctl, "subscriptions", "dual", "--xhttp"))
+    assert set(urls) == {"happ", "v2rayng", "v2rayng-tun"}
+    def key_for(url):
+        return urlsplit(url).path.rsplit("/", 1)[1]
+    key = key_for(urls["happ"])
+    pair = key_for(json.loads(run(ctl, "subscriptions", "dual", "--xhttp", "--happ", "both"))["happ"])
+    mobile, = json.loads(get(key).split(b"\r\n\r\n", 1)[1])
+    assert mobile == json.loads(run(ctl, "export", "dual", "--android", "happ", "--xhttp"))
+    assert len(json.loads(get(pair).split(b"\r\n\r\n", 1)[1])) == 2
+    login(mobile, True)
+    login(plain["az"], True, download=True)
+    run(ctl, "sync")
+    login(dual["vpn"], True, download=True)
+    run(ctl, "sync")
+    assert b"404" in get(key) and b"404" in get(pair)
+    login(plain["az"], False)
+    login(dual["vpn"], False)
+    run(ctl, "reset-quota", "dual")
+    login(dual["vpn"], True)
+    state_file = Path("/etc/antizapret-vless/state.json")
+    expired = json.loads(state_file.read_text())
+    expired["users"]["dual"]["expires"] = 1
+    state_file.write_text(json.dumps(expired))
+    run(ctl, "sync")
+    assert b"404" in get(key)
+    login(dual["vpn"], False)
+    login(plain["az"], False)
+    run(ctl, "renew", "dual", "7")
+    assert b"200 OK" in get(key)
+    login(dual["vpn"], True)
+    login(plain["az"], True)
+    run(ctl, "delete", "dual")
+    login(plain["vpn"], False)
+    login(dual["az"], False)
+    assert b"404" in get(key) and invocation.read_text() == before_export
+    login(first["az"], True)
+    for exchange in sessions:
+        exchange()
+    run(*switch, "0", "--yes")
+    assert not list(Path("/etc/systemd/system").glob("az-vless-xhttp.*"))
+    assert get().split(b"\r\n\r\n", 1)[1] == original
+    run(ctl, "doctor")
+    before_export = invocation.read_text()
+    print("XHTTP opt-in, shared TCP/XHTTP quota, renewal, removal and return to TCP only OK", flush=True)
     links = json.loads(run(ctl, "subscriptions", "alice"))
     def paths(links, title):
         links = links.copy()

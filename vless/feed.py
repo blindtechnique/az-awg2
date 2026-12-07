@@ -69,7 +69,7 @@ def select_experiments(data, folder):
     # Empty markers contain no subscription URLs. Rotation changes the path.
     enabled = {p.name for p in folder.glob("*") if p.is_file()}
     for path, item in data.items():
-        if item.get("target") == "happ" and "vpn" in item:
+        if item.get("target") == "happ" and "vpn" in item and not item.get("xhttp_port"):
             key = selector(path)
             item["experiments"] = key in enabled
             item["tls_trial"] = "firefox" if key + ".firefox" in enabled else key + ".tls" in enabled
@@ -110,7 +110,21 @@ def with_id(template, uid, item):
     return profile
 
 
+def as_xhttp(profile, port, pair):
+    import profiles
+    reality(profile)["fingerprint"] = pair[0] if pair else "firefox"
+    return profiles.xhttp_profile(profile, port)
+
+
 def render(data, item):
+    result = render_base(data, item)
+    if item.get("xhttp_port"):
+        for profile in result if isinstance(result, list) else [result]:
+            as_xhttp(profile, item["xhttp_port"], item.get("transport"))
+    return result
+
+
+def render_base(data, item):
     target = item.get("target")
     if not target:
         return with_id(data["template"], item["uid"], item)
@@ -187,8 +201,8 @@ class Feed(Response):
                 or (item["expires"] and item["expires"] <= time.time())):
             self.send_error(404)
             return
-        self.send_profile(render(self.server, item), item.get("target"), item["expires"],
-                          self.server.get("titles"), item.get("usage"))
+        titles = self.server.get("xhttp_titles" if item.get("xhttp_port") else "titles")
+        self.send_profile(render(self.server, item), item.get("target"), item["expires"], titles, item.get("usage"))
 
 
 def preview(path):

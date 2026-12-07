@@ -16,6 +16,8 @@ FINGERPRINTS = ("chrome", "firefox", "safari", "ios", "android", "edge")
 SNIFFING = ("auto", "on", "route", "off")
 DEFAULTS = dict(fingerprint="chrome", happ_fingerprint="firefox", sniffing="auto")
 INBOUND = "clients"
+XHTTP = "clients-xhttp"
+XHTTP_TARGETS = ("happ", "happ-az", "v2rayng", "v2rayng-tun")
 MODES = ("az", "vpn")
 NAME = r"[A-Za-z0-9_-]{1,32}"
 
@@ -60,18 +62,30 @@ def transports(u):
     return defaults
 
 
-def titles(c):
+def titles(c, *, xhttp=False):
     name = c.get("title") or urlsplit(c.get("base", "")).hostname or c["host"]
 
     def fit(suffix):
         limit = 25 - len(suffix)
         return (name if len(name) <= limit else name[:limit-1].rstrip() + "…") + suffix
 
-    return dict(az=fit(""), both=fit(" + VPN"), vpn=fit(" · VPN"))
+    suffix = " · XHTTP" if xhttp else ""
+    return dict(az=fit(suffix), both=fit(" + VPN" + suffix), vpn=fit(" · VPN" + suffix))
 
 
 def listeners(c):
     return [c["port"], *c.get("old_ports", [])]
+
+
+def public_ports(c):
+    port = c.get("xhttp_port", 0)
+    require(type(port) is int and 0 <= port <= 65535 and port != 18089
+            and port not in listeners(c), "Для XHTTP нужен отдельный свободный TCP-порт, 0 отключает")
+    return listeners(c) + ([port] if port else [])
+
+
+def backends(c):
+    return {INBOUND: 14443, **({XHTTP: 14444} if c.get("xhttp_port") else {})}
 
 
 def short_ids(c):
@@ -108,7 +122,7 @@ def validate(c):
         hostname(u.hostname)
     for k in ("private", "public"):
         require(re.fullmatch(r"[\w-]{43}", c[k], re.ASCII), "Некорректный ключ Reality")
-    ports = listeners(c)
+    ports = public_ports(c)
     require(all(type(n) is int and 1 <= n <= 65535 for n in ports) and len(set(ports)) == len(ports),
             "Некорректные порты VLESS")
     names = [c["sni"], *c.get("old_sni", [])]
@@ -151,7 +165,8 @@ def validate(c):
                     and re.fullmatch("[0-9a-f]{32}", q.get("run", "")), "Повреждён счётчик лимита VLESS")
         # Older key rotations saved a NekoBox digest. Accept it on disk only.
         for target, digest in user.get("legacy_links", {}).items():
-            require(target in ("happ", "happ-az", "v2rayng", "v2rayng-tun", "nekobox", "singbox", "vpn")
+            require(target in ("happ", "happ-az", "v2rayng", "v2rayng-tun", "nekobox", "singbox", "vpn",
+                               *("xhttp-" + t for t in XHTTP_TARGETS))
                     and re.fullmatch("[a-f0-9]{64}", digest) and digest not in saved_links,
                     "Некорректный сохранённый адрес подписки")
             saved_links.add(digest)
@@ -211,6 +226,25 @@ def az_dns(address):
     return dict(servers=[dict(address=address, timeoutMs=10000)], tag="resolver", queryStrategy="UseIPv4")
 
 
+def xhttp_stream(stream, *, client=False):
+    settings = dict(path="/az-stream/", mode="stream-up")
+    if client:
+        settings["extra"] = dict(xmux=dict(maxConnections="1-2"))
+    stream.update(network="xhttp", xhttpSettings=settings)
+    return stream
+
+
+def xhttp_profile(profile, port):
+    """Convert a newly built client only. Never modify the shared TCP template."""
+    require(port, "XHTTP выключен")
+    proxy = profile["outbounds"][0]
+    endpoint, = proxy["settings"]["vnext"]
+    endpoint["port"] = port
+    endpoint["users"][0].pop("flow", None)
+    xhttp_stream(proxy["streamSettings"], client=True)
+    return profile
+
+
 def server(c):
     clients, rules = [], [rule("az-dns", inboundTag=["resolver"])]
     # Xray 26 blocks private and benchmarking destinations by default for
@@ -219,10 +253,19 @@ def server(c):
     for mode in MODES:
         # The authenticated email is assigned by the server. Keep routing
         # independent of membership, including when the last user leaves.
-        rules.append(rule(mode, inboundTag=[INBOUND], user=["regexp:^" + NAME + "@" + mode + "$"]))
+        rules.append(rule(mode, inboundTag=list(backends(c)), user=["regexp:^" + NAME + "@" + mode + "$"]))
         for name, u in c["users"].items():
             if active(u):
                 clients.append(dict(id=u[mode], email=name + "@" + mode, flow=FLOW))
+    inbounds = []
+    for tag, port in backends(c).items():
+        stream = reality(c, True)
+        users = clients
+        if tag == XHTTP:
+            xhttp_stream(stream)
+            users = [dict(id=u["id"], email=u["email"]) for u in clients]
+        inbounds.append(dict(tag=tag, listen=addr(c, "transit"), port=port, protocol="vless",
+                             settings=dict(clients=users, decryption="none"), streamSettings=stream))
     # The DNS outbound must not recursively invoke the built-in resolver.
     # Access records include the client identity and destination. The stats API
     # uses independent counters and does not need a request log.
@@ -230,8 +273,7 @@ def server(c):
                 policy=dict(levels={"0": dict(statsUserUplink=True, statsUserDownlink=True)}),
                 api=dict(tag="api", listen="127.0.0.1:10085", services=["StatsService", "HandlerService"]),
                 dns=az_dns(addr(c, "az", 1)),
-                inbounds=[dict(tag=INBOUND, listen=addr(c, "transit"), port=14443, protocol="vless",
-                               settings=dict(clients=clients, decryption="none"), streamSettings=reality(c, True))],
+                inbounds=inbounds,
                 outbounds=[dict(protocol="blackhole", tag="deny"),
                            dict(protocol="freedom", tag="az-dns", sendThrough=addr(c, "az"),
                                 settings=dict(finalRules=[allow_dns])),

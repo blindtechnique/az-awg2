@@ -334,14 +334,18 @@ class Echo(BaseHTTPRequestHandler):
         self.wfile.write(body)
 ThreadingHTTPServer(('0.0.0.0',8080),Echo).serve_forever()
 """)
-    start(*wan, "python3", "-u", "-c", """
-import socket
+    # The full XHTTP test queries both WAN addresses. Reply from the queried
+    # address so connected UDP sockets accept replies from the second site.
+    xhttp = os.getenv("AZ_TEST_XHTTP") == "1"
+    for bind in ((real, "93.184.216.35") if xhttp else ("0.0.0.0",)):
+        start(*wan, "python3", "-u", "-c", """
+import socket, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.bind(('0.0.0.0', 9443))
+s.bind((sys.argv[1], 9443))
 while True:
     data, peer = s.recvfrom(2048)
     s.sendto(peer[0].encode(), peer)
-""")
+""", bind)
     # A cold tunnel can consume the default four-second DNS budget. Exercise
     # the same deadline deterministically with uncached delayed A answers, offline.
     start("python3", "-u", "-c", """
@@ -369,9 +373,21 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     sessions = [awg_session(os.environ["AWG_PEER"], v) for v in (True, False)] if os.getenv("AWG_PEER") else []
     for exchange in sessions:
         exchange()
+    if xhttp:
+        c["xhttp_port"] = 24443
     n.up(c)
     cfg = p.server(c)
-    cfg["inbounds"][0]["streamSettings"]["realitySettings"]["target"] = real + ":443"
+    for inbound in cfg["inbounds"]:
+        inbound["streamSettings"]["realitySettings"]["target"] = real + ":443"
+    if xhttp:
+        from vless_xhttp import exercise
+        exercise(c, u, nets, cfg, tmp, start, sessions, fetch, app_dns, udp_echo)
+        n.down()
+        assert not any(n.present())
+        assert before == run("nft", "list", "table", "ip", "antizapret")
+        for exchange in sessions:
+            exchange()
+        return
     (tmp / "srv.json").write_text(json.dumps(cfg))
     tmp.chmod(0o755)
     start(*ns, "setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups",

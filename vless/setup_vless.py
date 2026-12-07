@@ -44,6 +44,7 @@ def yes(label):
 def install():
     host = p.hostname(ask("Публичный домен или IPv4 сервера")).lower()
     port, sni, extra = "443", options.DEFAULT_SNI, []
+    xhttp = 0
     if yes("Расширенные настройки?"):
         extra.extend(["--update-hours", ask("Интервал обновления подписки в часах", "6")])
         az_flag = ask("Значок AntiZapret в Happ, например CZ или 🇨🇿, Enter без флага")
@@ -51,6 +52,9 @@ def install():
                       ask("Значок VPN (full) в Happ, минус без флага", az_flag)])
         extra.extend(["--title", ask("Название подписки до 25 символов, Enter для домена")])
         port = ask("TCP-порт REALITY", port)
+        xhttp = int(ask("Дополнительный TCP-порт XHTTP Reality (экспериментально, 0 выключает)", "0"))
+        if xhttp:
+            extra.extend(["--xhttp-port", str(xhttp)])
         sni = ask("SNI", sni)
         for key, label in (("fingerprint", "uTLS обычных профилей"), ("happ_fingerprint", "uTLS Happ"),
                            ("sniffing", "Анализ трафика")):
@@ -70,7 +74,7 @@ def install():
     if yes("Настроить HTTPS-подписку с автопродлением на сервере без nginx?"):
         name = ask("Домен подписки", domain).lower()
         tls = ask("TCP-порт подписки", "8443")
-        p.require(int(port) not in (80, int(tls)), "Для ACME, подписки и REALITY нужны разные TCP-порты")
+        p.require(not {int(port), xhttp}.intersection({80, int(tls)}), "Для ACME, подписки и входов REALITY нужны разные TCP-порты")
         https = ["bash", str(ROOT / "https.sh"), "--host", name, "--port", tls]
         subprocess.run([*https, "--plan"], check=True, stdout=subprocess.DEVNULL)
         p.require(not Path("/etc/nginx").exists(), "Для существующего nginx используйте --vless-https --plan")
@@ -108,7 +112,8 @@ def configure():
                ("Отключить прежние значения ports/sni/ids", "retire"),
                ("Создать новую пару ключей REALITY", "rotate-keys"),
                ("Смена ключей REALITY в днях, 0 выключает", "key-days"),
-               ("Проверить HTTPS подписки", "certificate")]
+               ("Проверить HTTPS подписки", "certificate"),
+               ("TCP-порт XHTTP Reality (экспериментально, 0 выключает)", "xhttp-port")]
     for i, (label, _) in enumerate(choices, 1):
         print(i, label)
     number = int(ask("Выберите пункт, 0 для выхода", "0"))

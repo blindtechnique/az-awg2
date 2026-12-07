@@ -906,6 +906,97 @@ class Profiles(unittest.TestCase):
             call.assert_awaited_once_with("settings", "--happ-az-flag=🇨🇿", "--prepare", "42")
             self.assertIn("🇨🇿", msg.answer.await_args.args[0])
 
+    def test_xhttp_is_opt_in_and_preserves_tcp(self):
+        base = self.c
+        dual = dict(base, xhttp_port=24443)
+        p.validate(dual)
+        for port in (-1, 65536, True, "443", 18089, base["port"], 38444):
+            with self.subTest(port=port), self.assertRaises(ValueError):
+                p.validate(dict(dual, old_ports=[38444], xhttp_port=port))
+        self.assertEqual(p.public_ports(dual), [base["port"], 24443])
+        original, extra = units.units(base), units.units(dual)
+        self.assertEqual({k: extra[k] for k in original}, original)
+        self.assertIn(":24443", extra[units.XSOCKET])
+        self.assertIn(":14444", extra[units.XPROXY])
+        server = p.server(dual)
+        self.assertEqual(server["inbounds"][0], p.server(base)["inbounds"][0])
+        self.assertTrue(all(flow is None for _, flow in m.accounts(server, p.XHTTP).values()))
+        self.assertEqual(m.restore_report(base, dual)["grant_or_restore"], ["alice"])
+        def marker(state):
+            return m.config_generation(m.encode(p.server(state)), "run", "release")["static"]
+        self.assertNotEqual(marker(base), marker(dual))
+        self.assertEqual(marker(dual), marker(dict(dual, users={})))
+
+    def test_xhttp_separate_links_and_rotation(self):
+        c = dict(self.c, xhttp_port=24443)
+        def build(state):
+            return json.loads(m.build(state, [state["fake"]], None, verify=False)[m.FEED])
+        old, data = build(self.c), build(c)
+        for path, item in old.items():
+            if path.startswith("/"):
+                self.assertEqual(feed.render(data, data[path]), feed.render(old, item))
+        keys = {t: m.mobile_path(c, self.u, "xhttp-" + t) for t in p.XHTTP_TARGETS}
+        for path in keys.values():
+            self.assertRegex(path, "^/[a-f0-9]{64}$")
+            self.assertNotIn(path, old)
+        only = feed.render(data, data[keys["happ-az"]])
+        pair = feed.render(data, data[keys["happ"]])
+        self.assertEqual(only, pair[:1])
+        self.assertNotIn(self.u["vpn"], json.dumps(only))
+        for profile in [*pair, feed.render(data, data[keys["v2rayng"]])]:
+            proxy = profile["outbounds"][0]
+            self.assertEqual(proxy["streamSettings"]["network"], "xhttp")
+            self.assertEqual(proxy["streamSettings"]["realitySettings"]["fingerprint"], "firefox")
+            self.assertEqual(proxy["settings"]["vnext"][0]["port"], 24443)
+            self.assertNotIn("flow", proxy["settings"]["vnext"][0]["users"][0])
+        self.assertNotIn(c["private"], json.dumps(data))
+        custom = copy.deepcopy(c)
+        custom["title"] = "a" * 25
+        custom["users"]["alice"]["transport"] = {"happ": ["safari", True]}
+        changed = build(custom)
+        self.assertLessEqual(len(changed["xhttp_titles"]["both"]), 25)
+        self.assertTrue(changed["xhttp_titles"]["both"].endswith(" + VPN · XHTTP"))
+        for profile in feed.render(changed, changed[keys["happ"]]):
+            stream = profile["outbounds"][0]["streamSettings"]
+            self.assertEqual(stream["realitySettings"]["fingerprint"], "safari")
+            self.assertEqual(stream["sockopt"]["dialerProxy"], "client-hello")
+            self.assertEqual(stream["network"], "xhttp")
+        with tempfile.TemporaryDirectory() as td, patch.object(m, "FEED", Path(td) / "feed.json"):
+            m.FEED.write_bytes(m.encode(data))
+            links = m.subscriptions(c, "alice", xhttp=True)
+            self.assertEqual(urlsplit(links["happ"]).path, "/az" + keys["happ-az"])
+            self.assertNotIn("singbox", links)
+            with self.assertRaises(ValueError):
+                m.subscriptions(c, "alice", vpn_only=True, xhttp=True)
+        with patch.object(m, "keypair", return_value=dict(private=c["private"], public=c["public"])):
+            m.rotate_keys(c, 100)
+        self.assertTrue(set(keys.values()) <= build(c).keys())
+        self.u["expires"] = 1
+        self.assertFalse(set(keys.values()) & build(c).keys())
+        self.assertTrue(all(not i["settings"]["clients"] for i in p.server(c)["inbounds"]))
+
+    def test_close_access_stops_owned_xhttp_only(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(m, "UNIT", Path(td)), patch.object(m, "system") as ctl:
+            (m.UNIT / units.XSOCKET).write_text("foreign service")
+            m.close_access()
+            self.assertNotIn(units.XSOCKET, ctl.call_args.args)
+            files = units.units(dict(self.c, xhttp_port=24443))
+            for name in (units.XSOCKET, units.XPROXY):
+                (m.UNIT / name).write_text(files[name])
+            m.close_access()
+            self.assertTrue({m.CORE, m.ENTRY, m.PROXY, units.XSOCKET, units.XPROXY} <= set(ctl.call_args.args))
+
+    def test_dual_reconcile_withdraws_first_and_verifies_both(self):
+        server = p.server(dict(self.c, xhttp_port=24443))
+        tcp, xhttp = (m.accounts(server, i["tag"]) for i in server["inbounds"])
+        stale = {"obsolete@az": ("old", None)}
+        with (patch.object(m, "running_accounts", side_effect=[stale, stale, tcp, {}]),
+              patch.object(m, "api") as api, self.assertRaisesRegex(ValueError, p.XHTTP)):
+            m.reconcile(server)
+        self.assertEqual([call.args[0] for call in api.call_args_list], ["rmu", "rmu", "adu", "adu"])
+        self.assertEqual(api.call_args_list[1].args[1], "-tag=" + p.XHTTP)
+        self.assertEqual(m.accounts(json.loads(api.call_args.kwargs["data"]), p.XHTTP), xhttp)
+
     def test_live_acl(self):
         server = p.server(self.c)
         empty = p.server(dict(self.c, users={}))
@@ -955,6 +1046,75 @@ class Profiles(unittest.TestCase):
                 asyncio.run(bot.vl_menu(cb, AsyncMock(), op + ":alice"))
                 self.assertEqual(call.await_args.args, ("subscriptions", "alice", "--happ", scope))
                 self.assertEqual(send.await_args.args[-1], scope)
+
+    def test_xhttp_bot_navigation_and_settings(self):
+        chat = SimpleNamespace(type="private", id=42)
+        msg = SimpleNamespace(chat=chat, from_user=chat, answer=AsyncMock(), text="24443")
+        cb = SimpleNamespace(message=msg, from_user=chat)
+        state = AsyncMock()
+        info = options.summary(dict(self.c, xhttp_port=24443))
+        def cli(*args):
+            return {"alice": dict(expires=0)} if args[0] == "list" else info
+        with (patch.object(bot, "vl_call", AsyncMock(side_effect=cli)) as call,
+              patch.object(bot, "show", AsyncMock()) as show, patch.object(bot, "kb", lambda rows: rows)):
+            def menu(action):
+                asyncio.run(bot.vl_menu(cb, state, action))
+                return [value for row in show.await_args.args[2] for _, value in row]
+            self.assertIn("vl:field:xhttp-port", menu("settings"))
+            self.assertIn("XHTTP · TCP 24443", show.await_args.args[1])
+            menu("field:xhttp-port")
+            state.update_data.assert_awaited_with(field="xhttp-port")
+            state.get_data.return_value = dict(field="xhttp-port")
+            with patch.object(bot, "is_admin", return_value=True):
+                for port in ("24443", "0"):
+                    msg.text = port
+                    asyncio.run(bot.vl_setting_input(msg, state))
+                    call.assert_awaited_with("settings", "--xhttp-port=" + port, "--prepare", "42")
+            self.assertEqual(menu("download:alice"), ["vl:tcp:alice", "vl:xhttp:alice", "vl:user:alice"])
+            self.assertEqual(menu("tcp:alice")[-1], "vl:download:alice")
+            actions = menu("xhttp:alice")
+            self.assertIn("vl:xhapp:alice", actions)
+            self.assertIn("vl:xboth:alice", actions)
+            self.assertNotIn("vl:singbox:alice", actions)
+            info["base"] = ""
+            self.assertEqual(menu("xhttp:alice"), ["vl:xfileh:alice", "vl:xfileng:alice",
+                                                   "vl:xfilevpn:alice", "vl:download:alice"])
+            info["xhttp_port"] = 0
+            self.assertIn("vl:happ:alice", menu("download:alice"))
+            self.assertIn("vl:field:xhttp-port", menu("settings"))
+            self.assertEqual(menu("xboth:alice"), ["vl:download:alice"])
+            msg.answer.reset_mock()
+            del info["xhttp_port"]
+            self.assertNotIn("vl:field:xhttp-port", menu("settings"))
+            self.assertNotIn("vl:xhttp:alice", menu("download:alice"))
+            chat.type = "group"
+            call.reset_mock()
+            asyncio.run(bot.vl_menu(cb, state, "xhapp:alice"))
+            call.assert_not_awaited()
+
+    def test_xhttp_delivery_scope_and_home(self):
+        chat = SimpleNamespace(type="private", id=42)
+        msg = SimpleNamespace(chat=chat)
+        cb = SimpleNamespace(message=msg, from_user=chat)
+        for op, target, scope in (("xhapp", "happ", "az"), ("xboth", "happ", "both"),
+                                  ("xng", "v2rayng", "az"), ("xtun", "v2rayng-tun", "az"),
+                                  ("xfileh", "happ", None), ("xfileng", "v2rayng", None),
+                                  ("xfilevpn", "vpn", None)):
+            events = []
+            result = {target: "url"} if scope else ({"az": "private", "vpn": "file"} if target == "vpn" else "file")
+            with (self.subTest(op=op), patch.object(bot, "vl_call", AsyncMock(side_effect=[
+                    {"alice": {"expires": 0}}, {"xhttp_port": 24443}, result])) as call,
+                  patch.object(bot, "vl_link", AsyncMock(side_effect=lambda *a: events.append(a[-1]))),
+                  patch.object(bot, "vl_document", AsyncMock(side_effect=lambda *a: events.append(a[-1]))),
+                  patch.object(bot, "vl_home", AsyncMock(side_effect=lambda *a: events.append("home")))):
+                asyncio.run(bot.vl_menu(cb, AsyncMock(), op + ":alice"))
+                if scope:
+                    call.assert_awaited_with("subscriptions", "alice", "--xhttp", "--happ", scope)
+                    self.assertEqual(events, ["url", "home"])
+                else:
+                    args = [] if target == "vpn" else ["--android", target]
+                    call.assert_awaited_with("export", "alice", "--xhttp", *args)
+                    self.assertEqual(events, ["file", "home"])
 
     def test_download_menu_only_lists_formats(self):
         chat = SimpleNamespace(type="private", id=42)

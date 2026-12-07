@@ -13,7 +13,7 @@ import tempfile
 import ports
 import upstream
 
-from profiles import addr, require, routes, listeners
+from profiles import addr, require, routes, public_ports, backends
 
 NS = "az-vless"
 DEV = "azvl-host"
@@ -141,7 +141,7 @@ def discover(c, fresh=False, check_port=False, report=None):
     require(transit.prefixlen == 30 and any(transit.subnet_of(pool) for pool in TRANSIT) and
             not any(transit.overlaps(s) for s in occupied), "Занята транзитная сеть VLESS")
     # Omit potentially large dynamic Fake IP maps during the periodic check.
-    for port in listeners(c):
+    for port in public_ports(c):
         require(not redirected(iptables, port), f"TCP {port} занят перенаправлением NAT")
         ports.check(run, port, items, verified)
         if check_port is True or (check_port and port in check_port):
@@ -155,6 +155,9 @@ def discover(c, fresh=False, check_port=False, report=None):
 def guards(c):
     az, vpn, dns, fake = addr(c, "az"), addr(c, "vpn"), addr(c, "az", 1), c["fake"]
     gateway, backend = addr(c, "transit", 1), addr(c, "transit")
+    ports = ", ".join(map(str, backends(c).values()))
+    if c.get("xhttp_port"):
+        ports = "{ " + ports + " }"
     # A miss in AntiZapret's map must never escape via the default route.
     host = f"""
 table inet azvl {{
@@ -180,7 +183,7 @@ table inet azvl {{
   type filter hook input priority 0; policy drop;
   ct state established,related accept
   iifname "lo" accept
-  iifname "{PEER}" ip saddr {gateway} ip daddr {backend} tcp dport 14443 accept
+  iifname "{PEER}" ip saddr {gateway} ip daddr {backend} tcp dport {ports} accept
  }}
  chain output {{
   type filter hook output priority 0; policy accept;
@@ -200,7 +203,7 @@ table ip azvl_fence {{
  chain translated {{
   type filter hook prerouting priority -40; policy accept;
   iifname != "{DEV}" return
-  ip saddr {backend} ip daddr {gateway} tcp sport 14443 ct state established accept
+  ip saddr {backend} ip daddr {gateway} tcp sport {ports} ct state established accept
   ip saddr != {{ {az}, {vpn} }} drop
   ip daddr {{ 127.1.1.1, 127.2.2.2 }} ct original proto-dst 53 meta l4proto {{ tcp, udp }} th dport 53 accept
   fib daddr type local drop

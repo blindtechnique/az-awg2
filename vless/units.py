@@ -1,13 +1,30 @@
-from profiles import addr, listeners
+from profiles import addr, listeners, backends, INBOUND, XHTTP
+
+XSOCKET = "az-vless-xhttp.socket"
+XPROXY = "az-vless-xhttp.service"
+OWNED = "# Managed by az-vless (XHTTP)\n"
 
 ROOT = "/opt/antizapret-vless/current"
 CTL = "/usr/local/bin/az-vless"
 ETC = "/etc/antizapret-vless"
 
 
+def proxy_service(c, tag):
+    return f"""[Unit]
+Requires=az-vless.service
+After=az-vless.service
+[Service]
+DynamicUser=yes
+LimitNOFILE=65536
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd {addr(c, 'transit')}:{backends(c)[tag]}
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+"""
+
+
 def units(c):
     sockets = "\n".join(f"ListenStream=0.0.0.0:{port}" for port in listeners(c))
-    return {
+    result = {
         "az-vless-net.service": f"""[Unit]
 Description=AntiZapret VLESS private network
 After=network-online.target antizapret.service
@@ -45,16 +62,7 @@ Description=Public Reality TCP listener
 [Install]
 WantedBy=sockets.target
 """,
-        "az-vless-entry.service": f"""[Unit]
-Requires=az-vless.service
-After=az-vless.service
-[Service]
-DynamicUser=yes
-LimitNOFILE=65536
-ExecStart=/usr/lib/systemd/systemd-socket-proxyd {addr(c, 'transit')}:14443
-NoNewPrivileges=yes
-CapabilityBoundingSet=
-""",
+        "az-vless-entry.service": proxy_service(c, INBOUND),
         "az-vless-feed.socket": """[Socket]
 ListenStream=127.0.0.1:18089
 Accept=yes
@@ -88,3 +96,11 @@ Type=oneshot
 ExecStart={CTL} sync
 """,
     }
+    if c.get("xhttp_port"):
+        result[XSOCKET] = OWNED + f"""[Unit]
+Description=Public XHTTP Reality listener
+[Socket]
+ListenStream=0.0.0.0:{c['xhttp_port']}
+"""
+        result[XPROXY] = OWNED + proxy_service(c, XHTTP)
+    return result
