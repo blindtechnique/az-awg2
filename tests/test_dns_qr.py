@@ -106,7 +106,7 @@ class Exports(unittest.TestCase):
             with self.subTest(compacted=payload == padded):
                 self.assertTrue(e.write_qr(payload, str(image)))
                 if shutil.which("zbarimg"):
-                    scanned = subprocess.check_output(["zbarimg", "--quiet", "--raw", str(image)])
+                    scanned = subprocess.check_output(["zbarimg", "--quiet", "--raw", "-Sdisable", "-Sqrcode.enable", str(image)])
                     self.assertEqual(scanned.decode(), decoded + "\n")
         self.assertFalse(e.write_qr(raw * 4, str(image)))
         self.assertFalse(image.exists())

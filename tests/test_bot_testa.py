@@ -137,7 +137,7 @@ class ClientPresets(unittest.TestCase):
         async def photo(chat, path, **kwargs):
             import shutil, subprocess
             if shutil.which("zbarimg"):
-                photos.append(subprocess.check_output(["zbarimg", "--quiet", "--raw", str(path)]).rstrip())
+                photos.append(subprocess.check_output(["zbarimg", "--quiet", "--raw", "-Sdisable", "-Sqrcode.enable", str(path)]).rstrip())
             self.assertTrue(Path(path).read_bytes().startswith(b"\x89PNG"))
         async def message(chat, text, **kwargs):
             if text.startswith("<code>"):
@@ -172,8 +172,9 @@ class ClientPresets(unittest.TestCase):
             self.skipTest("QR round trip requires segno and zbarimg")
         exporter = Path(client_testa.__file__).with_name("awg-export.py")
         api = runpy.run_path(str(exporter))
+        # Random QR patterns can also look like a linear barcode to ZBar.
         def scan(path):
-            return subprocess.check_output(["zbarimg", "--quiet", "--raw", str(path)],
+            return subprocess.check_output(["zbarimg", "--quiet", "--raw", "-Sdisable", "-Sqrcode.enable", str(path)],
                                            stderr=subprocess.DEVNULL).removesuffix(b"\n")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -296,7 +297,7 @@ PersistentKeepalive = 15
             self.assertEqual(conf.read_bytes(), raw.encode())
             self.assertEqual(link.read_bytes(), uri.encode())
             def verify():
-                text = subprocess.check_output(["zbarimg", "--quiet", "--raw", image],
+                text = subprocess.check_output(["zbarimg", "--quiet", "--raw", "-Sdisable", "-Sqrcode.enable", image],
                                                stderr=subprocess.DEVNULL, text=True)
                 self.assertIn(dns, text.splitlines())
                 saved = api["parse_conf"](raw)
