@@ -17,7 +17,10 @@ SNIFFING = ("auto", "on", "route", "off")
 DEFAULTS = dict(fingerprint="chrome", happ_fingerprint="firefox", sniffing="auto")
 INBOUND = "clients"
 XHTTP = "clients-xhttp"
+TLS = "clients-tls"
 XHTTP_TARGETS = ("happ", "happ-az", "v2rayng", "v2rayng-tun")
+XHTTP_LINKS = tuple(prefix + t for prefix in ("xhttp-", "tls-")
+                    for t in (*XHTTP_TARGETS, "v2rayng-both", "v2rayng-vpn"))
 MODES = ("az", "vpn")
 NAME = r"[A-Za-z0-9_-]{1,32}"
 
@@ -62,30 +65,50 @@ def transports(u):
     return defaults
 
 
-def titles(c, *, xhttp=False):
+def titles(c, *, xhttp=False, tls=False):
     name = c.get("title") or urlsplit(c.get("base", "")).hostname or c["host"]
 
     def fit(suffix):
         limit = 25 - len(suffix)
         return (name if len(name) <= limit else name[:limit-1].rstrip() + "…") + suffix
 
-    suffix = " · XHTTP" if xhttp else ""
+    suffix = " · TLS" if tls else " · XHTTP" if xhttp else ""
     return dict(az=fit(suffix), both=fit(" + VPN" + suffix), vpn=fit(" · VPN" + suffix))
 
 
 def listeners(c):
-    return [c["port"], *c.get("old_ports", [])]
+    return ([c["port"]] if c["port"] else []) + c.get("old_ports", [])
+
+
+def primary(c):
+    return c.get("primary", next(iter(inputs(c)), ""))
+
+
+def inputs(c):
+    return {k: v for k, v in (("tcp", c["port"]), ("xhttp", c.get("xhttp_port")), ("tls", c.get("tls_port"))) if v}
 
 
 def public_ports(c):
     port = c.get("xhttp_port", 0)
+    require(type(c["port"]) is int and 0 <= c["port"] <= 65535 and c["port"] != 18089,
+            "Некорректный TCP-порт")
+    require(c["port"] or not c.get("old_ports"), "Отключите прежние порты TCP Reality")
+    require(primary(c) in inputs(c),
+            "Включите хотя бы один вход и выберите действующий основной транспорт")
     require(type(port) is int and 0 <= port <= 65535 and port != 18089
             and port not in listeners(c), "Для XHTTP нужен отдельный свободный TCP-порт, 0 отключает")
-    return listeners(c) + ([port] if port else [])
+    ports = listeners(c) + ([port] if port else [])
+    tls = c.get("tls_port", 0)
+    require(type(tls) is int and 0 <= tls <= 65535 and tls not in (80, 18089)
+            and tls not in ports, "Проверьте порт XHTTP TLS")
+    if tls:
+        require(urlsplit(c.get("base", "")).hostname, "Для XHTTP TLS нужна штатная HTTPS-подписка")
+    return ports
 
 
 def backends(c):
-    return {INBOUND: 14443, **({XHTTP: 14444} if c.get("xhttp_port") else {})}
+    mapping = {"tcp": (INBOUND, 14443), "xhttp": (XHTTP, 14444), "tls": (TLS, 14445)}
+    return dict(mapping[key] for key in inputs(c))
 
 
 def short_ids(c):
@@ -113,7 +136,6 @@ def validate(c):
             and title == title.strip(), "Название подписки должно занимать до 25 печатных символов")
     hostname(c["host"])
     hostname(c["sni"])
-    require(1 <= c["port"] <= 65535, "Некорректный TCP-порт")
     if c["base"]:
         u = urlsplit(c["base"])
         require(u.scheme == "https" and u.hostname and not u.username and not u.password
@@ -166,7 +188,7 @@ def validate(c):
         # Older key rotations saved a NekoBox digest. Accept it on disk only.
         for target, digest in user.get("legacy_links", {}).items():
             require(target in ("happ", "happ-az", "v2rayng", "v2rayng-tun", "nekobox", "singbox", "vpn",
-                               *("xhttp-" + t for t in XHTTP_TARGETS))
+                               *XHTTP_LINKS)
                     and re.fullmatch("[a-f0-9]{64}", digest) and digest not in saved_links,
                     "Некорректный сохранённый адрес подписки")
             saved_links.add(digest)
@@ -234,7 +256,7 @@ def xhttp_stream(stream, *, client=False):
     return stream
 
 
-def xhttp_profile(profile, port):
+def xhttp_profile(profile, port, tls_host=None):
     """Convert a newly built client only. Never modify the shared TCP template."""
     require(port, "XHTTP выключен")
     proxy = profile["outbounds"][0]
@@ -242,6 +264,11 @@ def xhttp_profile(profile, port):
     endpoint["port"] = port
     endpoint["users"][0].pop("flow", None)
     xhttp_stream(proxy["streamSettings"], client=True)
+    if tls_host:
+        endpoint["address"] = tls_host
+        stream = proxy["streamSettings"]
+        fp = stream.pop("realitySettings")["fingerprint"]
+        stream.update(security="tls", tlsSettings=dict(serverName=tls_host, fingerprint=fp, alpn=["h2"]))
     return profile
 
 
@@ -261,8 +288,8 @@ def server(c):
     for tag, port in backends(c).items():
         stream = reality(c, True)
         users = clients
-        if tag == XHTTP:
-            xhttp_stream(stream)
+        if tag in (XHTTP, TLS):
+            stream = xhttp_stream(stream if tag == XHTTP else {"security": "none"})
             users = [dict(id=u["id"], email=u["email"]) for u in clients]
         inbounds.append(dict(tag=tag, listen=addr(c, "transit"), port=port, protocol="vless",
                              settings=dict(clients=users, decryption="none"), streamSettings=stream))
@@ -286,7 +313,7 @@ def server(c):
 
 def client(c, u, mode, nets):
     proxy = dict(protocol="vless", tag="proxy", streamSettings=reality(c),
-                 settings=dict(vnext=[dict(address=c["host"], port=c["port"],
+                 settings=dict(vnext=[dict(address=c["host"], port=c["port"] or c.get("xhttp_port") or c["tls_port"],
                                            users=[dict(id=u[mode], encryption="none", flow=CLIENT_FLOW)])]))
     cfg = dict(log=dict(loglevel="warning"),
                inbounds=[dict(listen="127.0.0.1", port=10808, protocol="socks", settings=dict(udp=True))],

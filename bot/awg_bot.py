@@ -1255,17 +1255,17 @@ async def vl_document(message, filename, profile):
         await message.answer_document(FSInputFile(str(path)), protect_content=False)
 
 
-async def vl_send(message, name, mode="az"):
-    data = await vl_call("export", name)
+async def vl_send(message, name, mode="az", *, flags=()):
+    data = await vl_call("export", name, *flags)
     await vl_document(message, f"{mode}-{name}.json", data[mode])
     field, label = ("link", "Полный VLESS") if mode == "vpn" else ("subscription", "Подписка AZ")
-    if data[field]:
+    if data.get(field):
         await vl_link(message, field, label, data[field])
 
 
-async def vl_happ(message, name, *, both=False):
+async def vl_happ(message, name, *, both=False, flags=()):
     # An older CLI rejects this flag instead of exposing its combined feed as AZ.
-    links = await vl_call("subscriptions", name, "--happ", "both" if both else "az")
+    links = await vl_call("subscriptions", name, *flags, "--happ", "both" if both else "az")
     if not links.get("happ"):
         return False
     label = "Happ · AntiZapret и полный VPN" if both else "Happ · только AntiZapret"
@@ -1282,6 +1282,8 @@ VL_XHTTP_LINKS = {
     "xhapp": ("Happ · AntiZapret", "happ", "az"),
     "xboth": ("Happ · AntiZapret + полный VPN", "happ", "both"),
     "xng": ("v2rayNG · AntiZapret", "v2rayng", "az"),
+    "xngboth": ("v2rayNG · AntiZapret + полный VPN", "v2rayng", "both"),
+    "xngvpn": ("v2rayNG · Только полный VPN", "v2rayng", "vpn"),
     "xtun": ("v2rayNG · AntiZapret с TUN Xray", "v2rayng-tun", "az"),
 }
 VL_XHTTP_FILES = {
@@ -1291,33 +1293,37 @@ VL_XHTTP_FILES = {
 }
 
 
-async def vl_xhttp(c, op, name):
+async def vl_xhttp(c, op, name, info=None, *, tls=False):
     nav = kb([back("vl:download:" + name)])
-    info = await vl_call("settings")
-    if not info.get("xhttp_port"):
+    info = info or await vl_call("settings")
+    flag, prefix, title = ("--xhttp-tls", "tls-", "XHTTP TLS") if tls else ("--xhttp", "", "XHTTP Reality")
+    if not info.get("tls_port" if tls else "xhttp_port"):
         return await show(c, "XHTTP выключен. Откройте «Настройки VLESS», чтобы включить его.", nav)
     if op == "xhttp":
         rows = []
         if info.get("base"):
             rows.extend([(label, f"vl:{key}:{name}")] for key, (label, _, _) in VL_XHTTP_LINKS.items())
         rows.extend([(label, f"vl:{key}:{name}")] for key, (label, _) in VL_XHTTP_FILES.items())
-        text = f"XHTTP · {name}"
+        rows = [[(label, action.replace("vl:", "vl:" + prefix, 1)) for label, action in row] for row in rows]
+        text = f"{title} · {name}"
         if not info.get("base"):
             text += "\nДля подписок настройте HTTPS. Сейчас доступны файлы JSON."
-        return await show(c, text, kb(rows + [back("vl:download:" + name)]))
+        parent = "vl:user:" if sum(bool(info.get(k)) for k in ("port", "xhttp_port", "tls_port")) == 1 and info.get("port") == 0 else "vl:download:"
+        return await show(c, text, kb(rows + [back(parent + name)]))
     if op in VL_XHTTP_LINKS:
         label, target, scope = VL_XHTTP_LINKS[op]
-        links = await vl_call("subscriptions", name, "--xhttp", "--happ", scope)
+        option = "--v2rayng" if target == "v2rayng" and scope != "az" else "--happ"
+        links = await vl_call("subscriptions", name, flag, option, scope)
         if not links.get(target):
             return await show(c, "Подписка XHTTP недоступна. Проверьте HTTPS и пул FakeDNS.", nav)
-        await vl_link(c.message, target, label + " · XHTTP", links[target])
+        await vl_link(c.message, target, label + " · " + title, links[target])
     else:
         _, target = VL_XHTTP_FILES[op]
         if target == "vpn":
-            profile = (await vl_call("export", name, "--xhttp"))["vpn"]
+            profile = (await vl_call("export", name, flag))["vpn"]
         else:
-            profile = await vl_call("export", name, "--xhttp", "--android", target)
-        await vl_document(c.message, f"xhttp-{target}-{name}.json", profile)
+            profile = await vl_call("export", name, flag, "--android", target)
+        await vl_document(c.message, f"xhttp-{prefix}{target}-{name}.json", profile)
     return await vl_home(c.message)
 
 
@@ -1347,8 +1353,15 @@ async def vl_name(m: Message, state: FSMContext):
 
 
 VL_FIELDS = {
+    "xhttp-tls-port": "XHTTP TLS использует домен и сертификат штатной HTTPS-подписки. Укажите её порт или отдельный свободный порт. Для отключения отправьте 0",
+    "only-tls": "Порт XHTTP TLS. Можно указать порт штатной подписки. Оба входа REALITY отключатся, прежние профили REALITY перестанут работать",
+    "subscription-port": "HTTPS-порт штатной подписки. Прежние порты и ссылки сохранятся",
+    "only-tcp": "Порт TCP Reality. После подтверждения XHTTP Reality отключится",
+    "only-xhttp": "Порт XHTTP Reality, например 443. После подтверждения все входы TCP Reality отключатся",
+    "both-tcp": "Два порта через пробел, сначала TCP Reality, затем XHTTP. Например 443 24443",
+    "both-xhttp": "Два порта через пробел, сначала XHTTP, затем TCP Reality. Например 24443 443",
     "xhttp-port": "Укажите отдельный TCP-порт для XHTTP, например 24443. Для отключения отправьте 0. "
-                  "После подтверждения VLESS переподключится. Прежние подписки TCP сохранятся",
+                  "После подтверждения VLESS переподключится",
     "happ-az-flag": "Значок AntiZapret в Happ. Отправьте код страны (EE), флаг (🇪🇪) или минус для отключения",
     "happ-vpn-flag": "Значок полного VPN в Happ, подписке и ссылке vless://. Отправьте код страны (RU), флаг (🇷🇺) или минус для отключения",
     "key-days": "Смена ключей REALITY в днях от 1 до 3650, либо 0 для отключения",
@@ -1365,7 +1378,9 @@ def vl_overview(info):
     def names(values):
         return ", ".join(map(str, values)) or "нет"
 
-    lines = [f"Вход {info['host']}:{info['port']} · SNI {info['sni']}",
+    reality = bool(info["port"] or info.get("xhttp_port"))
+    lines = [f"REALITY · {info['host']} · SNI {info['sni']}" if reality else "REALITY выключен",
+             f"TCP Reality · {info['port'] or 'выключен'}",
              f"Прежние порты · {names(info['old_ports'])}",
              f"Прежние SNI · {names(info['old_sni'])}",
              "Подписка · " + info["titles"]["az"] + (" (авто)" if info["automatic_title"] else ""),
@@ -1384,6 +1399,12 @@ def vl_overview(info):
              (f"Смена каждые {info['sid_days']} дн. · {info['next_rotation']}" if info["sid_days"]
               else "Автосмена Short ID выключена")]
     cert = info.get("certificate")
+    if "primary" in info:
+        label = {"tcp": "TCP Reality", "xhttp": "XHTTP Reality", "tls": "XHTTP TLS"}
+        lines.insert(1, "Основной транспорт · " + label[info["primary"]])
+        lines.append("HTTPS подписки · " + (info.get("base") or "не настроен"))
+    if info.get("tls_port"):
+        lines.insert(1, f"XHTTP TLS · TCP {info['tls_port']} · домен подписки")
     if "xhttp_port" in info:
         port = info["xhttp_port"]
         lines.insert(1, f"XHTTP · TCP {port}" if port else "XHTTP · выключен")
@@ -1435,6 +1456,19 @@ async def vl_setting_input(m: Message, state: FSMContext):
         return
     try:
         value = m.text.strip()
+        if key == "only-tls":
+            if not 1 <= int(value) <= 65535:
+                raise ValueError("Проверьте порт")
+            return await vl_preview(m, "--port", "0", "--xhttp-port", "0", "--xhttp-tls-port", str(int(value)), "--primary", "tls")
+        if key.startswith(("only-", "both-")):
+            primary = key.split("-")[1]
+            ports = list(map(int, value.split()))
+            if len(ports) != (2 if key.startswith("both-") else 1) or not all(1 <= n <= 65535 for n in ports):
+                raise ValueError("Проверьте порты")
+            tcp, xp = (ports + [0])[:2]
+            if primary == "xhttp":
+                tcp, xp = xp, tcp
+            return await vl_preview(m, "--port", str(tcp), "--xhttp-port", str(xp), "--primary", primary)
         await vl_preview(m, "--" + key + "=" + ("" if key == "title" and value == "-" else value))
     except (ValueError, RuntimeError, OSError):
         await m.answer("Введите код страны, флаг или минус." if key in ("happ-az-flag", "happ-vpn-flag") else
@@ -1450,8 +1484,14 @@ async def vl_settings(c, state, op, value):
         if "xhttp_port" in info:
             status = f"порт {info['xhttp_port']}" if info["xhttp_port"] else "выключен"
             xhttp = [[("XHTTP · " + status, "vl:field:xhttp-port")]]
+        if "primary" in info:
+            xhttp.insert(0, [("Входы и основной транспорт", "vl:inputs")])
+            if info.get("base"):
+                xhttp.append([("Порт HTTPS-подписки", "vl:field:subscription-port")])
+                if "tls_port" in info:
+                    xhttp.append([("XHTTP TLS · свой домен", "vl:field:xhttp-tls-port")])
         return await show(c, "<b>Настройки VLESS</b>\n" + vl_overview(info), kb([
-            [("Адрес", "vl:field:host"), ("Порт", "vl:field:port"), ("SNI", "vl:field:sni")],
+            [("Адрес", "vl:field:host"), ("Порт TCP Reality", "vl:field:port"), ("SNI", "vl:field:sni")],
             *xhttp,
             [("uTLS", "vl:choice:fingerprint"), ("uTLS Happ", "vl:choice:happ-fingerprint")],
             [("Sniffing", "vl:choice:sniffing")],
@@ -1461,6 +1501,25 @@ async def vl_settings(c, state, op, value):
             [("Название подписки", "vl:field:title"), ("Интервал", "vl:field:update-hours")],
             [("Статус HTTPS подписки", "vl:cert:status")],
             [("Отключить прежние значения", "vl:history")], back("vl:menu")]))
+    if op == "inputs":
+        info = await vl_call("settings")
+        rows = []
+        for key, field, title in (("tcp", "port", "TCP Reality"), ("xhttp", "xhttp_port", "XHTTP Reality"),
+                                  ("tls", "tls_port", "XHTTP TLS")):
+            if info.get(field) and info["primary"] != key:
+                rows.append([("Сделать основным " + title + " без смены портов", "vl:primary:" + key)])
+        if "tls_port" in info and info.get("base"):
+            rows.append([("Оставить только XHTTP TLS", "vl:field:only-tls")])
+        return await show(c, "Основной транспорт используется при создании клиента. "
+                          "Для сохранения обоих типов подписок оставьте оба входа включёнными.\n"
+                          f"TCP Reality · {info['port'] or 'выключен'}\nXHTTP Reality · {info['xhttp_port'] or 'выключен'}"
+                          f"\nXHTTP TLS · {info.get('tls_port') or 'выключен'}\nНастройки REALITY ниже сохраняют вход TLS.",
+                          kb(rows + [[("REALITY · только TCP", "vl:field:only-tcp")],
+                                     [("REALITY · только XHTTP", "vl:field:only-xhttp")],
+                                     [("Оба · основной TCP Reality", "vl:field:both-tcp")],
+                                     [("Оба · основной XHTTP", "vl:field:both-xhttp")], back(VL_BACK)]))
+    if op == "primary" and value in ("tcp", "xhttp", "tls"):
+        return await vl_preview(c.message, "--primary", value)
     if op == "save" and re.fullmatch("[a-f0-9]{32}", value):
         report = await vl_call("settings", "--confirm", value, "--admin", str(c.from_user.id))
         return await show(c, vl_overview(report), nav)
@@ -1599,7 +1658,7 @@ async def vl_menu(c, state, action):
     nav = kb([back("vl:menu")])
     try:
         op, _, name = action.partition(":")
-        if op in ("settings", "save", "field", "keys", "newkeys", "newid", "history", "retire", "cert", "choice", "scope", "future", "everyone"):
+        if op in ("settings", "inputs", "primary", "save", "field", "keys", "newkeys", "newid", "history", "retire", "cert", "choice", "scope", "future", "everyone"):
             return await vl_settings(c, state, op, name)
         if op == "add":
             await state.set_state(Flow.vless_name)
@@ -1656,22 +1715,34 @@ async def vl_menu(c, state, action):
                       "0 снимает лимит. Проверка примерно каждые 15 секунд. При исчерпании блокируются новые "
                       "подключения. Открытые потоки могут продолжать передачу.")
             return await show(c, prompt, kb([back("vl:user:" + name)]))
+        if op.startswith("tls-") and op[4:] in ("xhttp", *VL_XHTTP_LINKS, *VL_XHTTP_FILES):
+            return await vl_xhttp(c, op[4:], name, tls=True)
         if op == "xhttp" or op in VL_XHTTP_LINKS or op in VL_XHTTP_FILES:
             return await vl_xhttp(c, op, name)
+        tcp_flags = ("--tcp",) if "primary" in info else ()
+        if not info.get("tcp", True) and op in ("tcp", "vpnsub", "vpnlink", "send", "sendvpn", "happ",
+                                                "happfull", "v2rayng", "v2rayng-tun", "singbox"):
+            return await show(c, "TCP Reality выключен. Откройте список доступных конфигов.", nav)
         if op in ("download", "tcp"):
             parent = "vl:user:" + name
             xhttp = False
             if op == "download" and modern:
                 try:
-                    xhttp = bool((await vl_call("settings")).get("xhttp_port"))
+                    settings = await vl_call("settings")
+                    xhttp = bool(settings.get("xhttp_port") or settings.get("tls_port"))
                 except RuntimeError:
                     # Keep the original downloads available with older CLI versions.
                     pass
             if xhttp:
-                return await show(c, f"Скачать конфиг · {name}\nВыберите транспорт. Срок и лимит общие.", kb([
-                    [("TCP Reality", "vl:tcp:" + name)],
-                    [("XHTTP Reality", "vl:xhttp:" + name)],
-                    back(parent)]))
+                choices = [("tcp", "TCP Reality", "tcp", settings.get("port", 1)),
+                           ("xhttp", "XHTTP Reality", "xhttp", settings.get("xhttp_port")),
+                           ("tls", "XHTTP TLS", "tls-xhttp", settings.get("tls_port"))]
+                choices.sort(key=lambda item: item[0] != settings.get("primary"))
+                rows = [[(label, f"vl:{action}:{name}")] for _, label, action, enabled in choices if enabled]
+                if len(rows) == 1:
+                    return await vl_xhttp(c, "xhttp", name, settings, tls=bool(settings.get("tls_port")))
+                return await show(c, f"Скачать конфиг · {name}\nВыберите транспорт. Срок и лимит общие.",
+                                  kb(rows + [back(parent)]))
             if op == "tcp":
                 parent = "vl:download:" + name
             return await show(c, f"Скачать конфиг · {name}\nПодписку можно обновлять в приложении. Ссылка vless:// добавляет один профиль.", kb([
@@ -1692,18 +1763,18 @@ async def vl_menu(c, state, action):
             await vl_link(c.message, "vpn", "Подписка · полный VPN", links["vpn"])
             return await vl_home(c.message)
         if op == "vpnlink":
-            data = await vl_call("export", name)
+            data = await vl_call("export", name, *tcp_flags)
             await vl_link(c.message, "link", "Полный VPN · vless://", data["link"])
             return await vl_home(c.message)
         if op in ("send", "sendvpn"):
-            await vl_send(c.message, name, "vpn" if op == "sendvpn" else "az")
+            await vl_send(c.message, name, "vpn" if op == "sendvpn" else "az", flags=tcp_flags)
             return await vl_home(c.message)
         if op in ("happ", "happfull"):
-            if not await vl_happ(c.message, name, both=op == "happfull"):
+            if not await vl_happ(c.message, name, both=op == "happfull", flags=tcp_flags):
                 return await show(c, "Подписка недоступна. Проверьте HTTPS-адрес --base и пул FakeDNS.", nav)
             return await vl_home(c.message)
         if op in ("v2rayng", "v2rayng-tun", "singbox"):
-            links = await vl_call("subscriptions", name)
+            links = await vl_call("subscriptions", name, *tcp_flags)
             if not links.get(op):
                 return await show(c, "Подписка недоступна. Проверьте HTTPS-адрес --base и пул FakeDNS.", nav)
             label = {"v2rayng": "v2rayNG · AntiZapret",

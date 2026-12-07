@@ -110,18 +110,29 @@ def with_id(template, uid, item):
     return profile
 
 
-def as_xhttp(profile, port, pair):
+def as_xhttp(profile, port, pair, tls_host=None):
     import profiles
     reality(profile)["fingerprint"] = pair[0] if pair else "firefox"
-    return profiles.xhttp_profile(profile, port)
+    return profiles.xhttp_profile(profile, port, tls_host)
 
 
 def render(data, item):
+    if item.get("scope") == "vpn":
+        return render_full(data, item)
     result = render_base(data, item)
     if item.get("xhttp_port"):
         for profile in result if isinstance(result, list) else [result]:
-            as_xhttp(profile, item["xhttp_port"], item.get("transport"))
+            as_xhttp(profile, item["xhttp_port"], item.get("transport"), item.get("tls_host"))
+    if item.get("scope") == "both":
+        return [result, render_full(data, item)]
     return result
+
+
+def render_full(data, item):
+    full = item["full"]
+    pair = full.get("transport")
+    profile = transport(with_id(data["ng_vpn"], full["uid"], full), pair)
+    return as_xhttp(profile, item["xhttp_port"], pair, item.get("tls_host"))
 
 
 def render_base(data, item):
@@ -164,7 +175,7 @@ class Response(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
-    def send_profile(self, profile, target, expires, titles=None, usage=None):
+    def send_profile(self, profile, target, expires, titles=None, usage=None, scope=None):
         plain = target == "vpn"
         body = base64.b64encode(profile.encode()) if plain else json.dumps(profile).encode()
         self.send_response(200)
@@ -174,7 +185,7 @@ class Response(BaseHTTPRequestHandler):
         if target or titles:
             both = target == "happ" and len(profile) > 1
             names = titles or {"az": "AntiZapret", "both": "AntiZapret + VPN", "vpn": "VPN"}
-            title = names["vpn" if plain else "both" if both else "az"]
+            title = names[scope or ("vpn" if plain else "both" if both else "az")]
             if not title.isascii() or title.lower().startswith("base64:"):
                 title = "base64:" + base64.b64encode(title.encode()).decode("ascii")
             self.send_header("Profile-Title", title)
@@ -201,8 +212,9 @@ class Feed(Response):
                 or (item["expires"] and item["expires"] <= time.time())):
             self.send_error(404)
             return
-        titles = self.server.get("xhttp_titles" if item.get("xhttp_port") else "titles")
-        self.send_profile(render(self.server, item), item.get("target"), item["expires"], titles, item.get("usage"))
+        titles = self.server.get("tls_titles" if item.get("tls_host") else "xhttp_titles" if item.get("xhttp_port") else "titles")
+        self.send_profile(render(self.server, item), item.get("target"), item["expires"], titles,
+                          item.get("usage"), item.get("scope"))
 
 
 def preview(path):

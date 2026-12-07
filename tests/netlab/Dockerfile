@@ -1,6 +1,6 @@
 FROM ubuntu:24.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates curl dnsmasq-base iproute2 iptables nftables openssl procps \
+    ca-certificates curl dnsmasq-base iproute2 iptables nftables nginx openssl procps \
     python3 python3-pip systemd util-linux && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /tmp/
 RUN python3 -m pip install --break-system-packages --ignore-installed --no-cache-dir \

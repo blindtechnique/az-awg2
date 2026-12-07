@@ -41,52 +41,87 @@ def yes(label):
     return ask(label + " [да/Нет]").lower() in ("д", "да", "y", "yes")
 
 
+def transports(current=None):
+    current = current or {"port": 443}
+    tcp, xhttp = current["port"], current.get("xhttp_port", 0)
+    mode = ask("Входы (1 TCP Reality, 2 XHTTP Reality, 3 оба REALITY, 4 только XHTTP TLS на своём домене)",
+               "3" if tcp and xhttp else "1" if tcp else "2" if xhttp else "4")
+    if mode == "4":
+        port = int(ask("Порт XHTTP TLS", str(current.get("tls_port") or 443)))
+        p.require(1 <= port <= 65535 and port not in (80, 18089), "Проверьте порт XHTTP TLS")
+        return ["--port", "0", "--xhttp-port", "0", "--primary", "tls", "--xhttp-tls-port", str(port)]
+    p.require(mode in ("1", "2", "3"), "Выберите 1, 2, 3 или 4")
+    primary = "tcp" if mode == "1" else "xhttp"
+    if mode == "3":
+        primary = ask("Основной для выдачи (tcp/xhttp)", "xhttp" if current.get("primary") == "xhttp" else "tcp").lower()
+        p.require(primary in ("tcp", "xhttp"), "Выберите tcp или xhttp")
+    ports = {"tcp": 0, "xhttp": 0}
+    for key in (primary, "tcp" if primary == "xhttp" else "xhttp"):
+        if key != primary and mode != "3":
+            break
+        default = (tcp if key == "tcp" else xhttp) or (443 if key == primary else 24443)
+        if default in ports.values():
+            default = 24443 if default == 443 else 443
+        ports[key] = int(ask("Порт " + key.upper() + " Reality", str(default)))
+        p.require(1 <= ports[key] <= 65535, "Введите порт от 1 до 65535")
+    return ["--port", str(ports["tcp"]), "--xhttp-port", str(ports["xhttp"]), "--primary", primary]
+
+
 def install():
     host = p.hostname(ask("Публичный домен или IPv4 сервера")).lower()
     port, sni, extra = "443", options.DEFAULT_SNI, []
     xhttp = 0
+    own = 0
     if yes("Расширенные настройки?"):
         extra.extend(["--update-hours", ask("Интервал обновления подписки в часах", "6")])
         az_flag = ask("Значок AntiZapret в Happ, например CZ или 🇨🇿, Enter без флага")
         extra.extend(["--happ-az-flag", az_flag, "--happ-vpn-flag",
                       ask("Значок VPN (full) в Happ, минус без флага", az_flag)])
         extra.extend(["--title", ask("Название подписки до 25 символов, Enter для домена")])
-        port = ask("TCP-порт REALITY", port)
-        xhttp = int(ask("Дополнительный TCP-порт XHTTP Reality (экспериментально, 0 выключает)", "0"))
-        if xhttp:
-            extra.extend(["--xhttp-port", str(xhttp)])
-        sni = ask("SNI", sni)
+        _, port, _, xp, *selection = transports()
+        xhttp = int(xp)
+        extra.extend(["--xhttp-port", xp, *selection])
+        if "--xhttp-tls-port" in selection:
+            own = int(selection[-1])
+        else:
+            sni = ask("SNI REALITY", sni)
         for key, label in (("fingerprint", "uTLS обычных профилей"), ("happ_fingerprint", "uTLS Happ"),
                            ("sniffing", "Анализ трафика")):
             choices = p.SNIFFING if key == "sniffing" else p.FINGERPRINTS
             extra.extend(["--" + key.replace("_", "-"), ask(label + " (" + ", ".join(choices) + ")", p.DEFAULTS[key])])
-        extra.extend(["--key-days", ask("Смена пары REALITY в днях. Каждый раз потребуется обновить все профили. 0 выключает", "0")])
-        extra.extend(["--sid-days", ask("Смена Short ID в днях, 0 выключает. Пополнение запаса перезапускает VLESS", "0")])
+        if not own:
+            extra.extend(["--key-days", ask("Смена пары REALITY в днях. Каждый раз потребуется обновить все профили. 0 выключает", "0")])
+            extra.extend(["--sid-days", ask("Смена Short ID в днях, 0 выключает. Пополнение запаса перезапускает VLESS", "0")])
     cmd = [sys.executable, str(ROOT / "manage.py"), "install", "--download",
            "--host", host, "--port", port, "--sni", sni, *extra]
-    subprocess.run([*cmd, "--plan"], check=True)
     try:
         ipaddress.ip_address(host)
         domain = ""
     except ValueError:
         domain = host
     https = None
-    if yes("Настроить HTTPS-подписку с автопродлением на сервере без nginx?"):
+    if own or yes("Настроить HTTPS-подписку с автопродлением на сервере без nginx?"):
         name = ask("Домен подписки", domain).lower()
-        tls = ask("TCP-порт подписки", "8443")
+        tls = ask("TCP-порт подписки", str(own or 8443))
+        if own:
+            cmd.extend(["--base", f"https://{name}:{tls}/az"])
         p.require(not {int(port), xhttp}.intersection({80, int(tls)}), "Для ACME, подписки и входов REALITY нужны разные TCP-порты")
         https = ["bash", str(ROOT / "https.sh"), "--host", name, "--port", tls]
         subprocess.run([*https, "--plan"], check=True, stdout=subprocess.DEVNULL)
-        p.require(not Path("/etc/nginx").exists(), "Для существующего nginx используйте --vless-https --plan")
-        for n in ("80", tls):
+        resume = own and options.MANAGED.is_file() and options.MANAGED.read_text().strip() == f"https://{name}:{tls}/az"
+        p.require(resume or not Path("/etc/nginx").exists(), "Для существующего nginx используйте --vless-https --plan")
+        for n in ([] if resume else ["80", tls]) + ([str(own)] if own and own != int(tls) else []):
             p.require(not subprocess.check_output(["ss", "-Hlnt", "sport = :" + n]).strip(), "Занят TCP " + n)
         print(f"Подписка https://{name}:{tls}/az/ требует публичной DNS-записи и TCP 80.")
         print("Будут установлены nginx и Certbot. Подтверждение означает согласие с условиями Let's Encrypt.")
+    subprocess.run([*cmd, "--plan"], check=True)
     print("Будет загружен Xray 26.11.9 для Linux amd64 с проверкой SHA-256. AWG не перенастраивается.")
     if not yes("Начать установку?"):
         return
+    if own:
+        subprocess.run([*https, "--prepare-site"], check=True)
     subprocess.run(cmd, check=True)
-    if https:
+    if https and not own:
         print("VLESS установлен. Если выпуск сертификата прервётся, повторите только", *https)
         print("Для отдельной настройки бота, статистики и Доктора используйте bash install.sh --vless-tools.")
         subprocess.run(https, check=True)
@@ -113,7 +148,11 @@ def configure():
                ("Создать новую пару ключей REALITY", "rotate-keys"),
                ("Смена ключей REALITY в днях, 0 выключает", "key-days"),
                ("Проверить HTTPS подписки", "certificate"),
-               ("TCP-порт XHTTP Reality (экспериментально, 0 выключает)", "xhttp-port")]
+               ("TCP-порт XHTTP Reality (0 выключает)", "xhttp-port"),
+               ("Входы REALITY и основной транспорт", "transports"),
+               ("Порт XHTTP TLS на домене подписки, 0 выключает", "xhttp-tls-port"),
+               ("Основной транспорт tcp/xhttp/tls", "primary"),
+               ("HTTPS-порт штатной подписки", "subscription-port")]
     for i, (label, _) in enumerate(choices, 1):
         print(i, label)
     number = int(ask("Выберите пункт, 0 для выхода", "0"))
@@ -121,10 +160,13 @@ def configure():
         return
     p.require(1 <= number <= len(choices), "Нет такого пункта")
     label, flag = choices[number - 1]
-    cmd.append("--" + flag)
+    if flag == "transports":
+        cmd.extend(transports(json.loads(subprocess.check_output(cmd))))
+    else:
+        cmd.append("--" + flag)
     if flag == "certificate":
         cmd.append("status")
-    elif flag not in ("rotate-sid", "rotate-keys"):
+    elif flag not in ("rotate-sid", "rotate-keys", "transports"):
         cmd.append(ask(label))
     if flag in ("fingerprint", "happ-fingerprint", "sniffing") and yes("Применить и к существующим клиентам?"):
         cmd.append("--existing")

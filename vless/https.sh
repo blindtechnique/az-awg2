@@ -2,12 +2,13 @@
 # Optional HTTPS endpoint for a fresh server. Existing web servers stay manual.
 set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd)
-domain='' port=8443 plan=0
+domain='' port=8443 plan=0 prepare=0
 while (($#)); do
     case "$1" in
         --host) domain=${2:?}; shift 2 ;;
         --port) port=${2:?}; shift 2 ;;
         --plan) plan=1; shift ;;
+        --prepare-site) prepare=1; shift ;;
         *) echo 'Usage: --vless-https --host sub.example [--port 8443] [--plan]' >&2; exit 2 ;;
     esac
 done
@@ -28,10 +29,14 @@ if ((plan)); then
     exit
 fi
 ((EUID == 0)) || die 'Нужен root'
-command -v az-vless >/dev/null || die 'Сначала установите VLESS'
-old=$(az-vless settings | python3 -c 'import json,sys; print(json.load(sys.stdin)["base"])')
-[[ -z $old || $old == "$base" ]] || die 'Уже задан другой адрес подписки'
-az-vless doctor >/dev/null
+if ((prepare)); then
+    ! command -v az-vless >/dev/null || die 'VLESS уже установлен. Настройте HTTPS без --prepare-site'
+else
+    command -v az-vless >/dev/null || die 'Сначала установите VLESS'
+    old=$(az-vless settings | python3 -c 'import json,sys; print(json.load(sys.stdin)["base"])')
+    [[ -z $old || $old == "$base" ]] || die 'Уже задан другой адрес подписки'
+    az-vless doctor >/dev/null
+fi
 getent ahostsv4 "$domain" >/dev/null || die 'Нет A-записи'
 state=/etc/az-subscription
 http=/etc/nginx/conf.d/az-http.conf
@@ -80,13 +85,27 @@ systemctl reload nginx
 certbot certonly --non-interactive --agree-tos --register-unsafely-without-email --keep-until-expiring \
     --webroot -w "$web" --cert-name "$domain" -d "$domain"
 printf '%s\n' '#!/bin/sh' 'set -eu' '/usr/sbin/nginx -t' '/usr/bin/systemctl reload nginx' | put "$hook" 755
-render tls | put "$tls" 644
+if [[ -f $tls && $prepare == 0 ]]; then
+    # A managed site may already serve retained ports and XHTTP TLS.
+    az-vless settings | python3 -IB -c '
+import json,sys
+sys.path.insert(0,sys.argv[1])
+import subscription_port
+c=json.load(sys.stdin)
+c["base"]=sys.argv[2]
+before,expected=subscription_port.transport(c)
+if before != expected: sys.exit("Проверьте конфигурацию nginx")
+' "$src" "$base"
+else
+    render tls | put "$tls" 644
+fi
 nginx -t
 systemctl reload nginx
 systemctl enable --now certbot.timer
 # Check the certificate and local listener before advertising the subscription.
 check() { curl -q -sS --noproxy '*' --resolve "$domain:$port:127.0.0.1" --max-time 8 -o /dev/null -w '%{http_code}' "$1"; }
 [[ $(check "$base/") == 404 ]] || die 'Ошибка проверки HTTPS'
+if ((prepare)); then echo "HTTPS готов для установки VLESS на $base"; exit 0; fi
 if [[ -z $old ]]; then az-vless settings --base "$base" --yes; fi
 systemctl is-active --quiet az-vless-feed.socket
 [[ $(check "$base/happ-$(printf '%064d' 0)") == 404 ]] || die 'Проверьте обработчик подписки'

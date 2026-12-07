@@ -55,14 +55,6 @@ CapabilityBoundingSet=
 [Install]
 WantedBy=multi-user.target
 """,
-        "az-vless-entry.socket": f"""[Unit]
-Description=Public Reality TCP listener
-[Socket]
-{sockets}
-[Install]
-WantedBy=sockets.target
-""",
-        "az-vless-entry.service": proxy_service(c, INBOUND),
         "az-vless-feed.socket": """[Socket]
 ListenStream=127.0.0.1:18089
 Accept=yes
@@ -96,6 +88,15 @@ Type=oneshot
 ExecStart={CTL} sync
 """,
     }
+    if c["port"]:
+        result["az-vless-entry.socket"] = f"""[Unit]
+Description=Public Reality TCP listener
+[Socket]
+{sockets}
+[Install]
+WantedBy=sockets.target
+"""
+        result["az-vless-entry.service"] = proxy_service(c, INBOUND)
     if c.get("xhttp_port"):
         result[XSOCKET] = OWNED + f"""[Unit]
 Description=Public XHTTP Reality listener

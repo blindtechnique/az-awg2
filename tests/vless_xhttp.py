@@ -14,6 +14,7 @@ import network as n
 import profiles as p
 import probe
 import units
+import subscription_port
 
 
 TAG = p.XHTTP
@@ -75,7 +76,7 @@ def exercise(c, u, nets, cfg, tmp, start, sessions, fetch, app_dns, udp_echo):
     generated = units.units(c)
     assert f"ListenStream=0.0.0.0:{public}\n" in generated[units.XSOCKET]
     assert f"systemd-socket-proxyd {backend}:{inner}\n" in generated[units.XPROXY]
-    data = json.loads(m.build(dict(c, base="https://sub.test/az"), nets, m.XR)[m.FEED])
+    data = json.loads(m.build(dict(c, base=c.get("base") or "https://sub.test/az"), nets, m.XR)[m.FEED])
 
     def subscription(target):
         return feed.render(data, data[m.mobile_path(c, u, "xhttp-" + target)])
@@ -83,13 +84,16 @@ def exercise(c, u, nets, cfg, tmp, start, sessions, fetch, app_dns, udp_echo):
     az_only, = subscription("happ-az")
     combined, full = subscription("happ")
     assert combined == az_only
+    ng_az, ng_full = subscription("v2rayng-both")
+    assert ng_az == subscription("v2rayng") and ng_full == subscription("v2rayng-vpn")
+    m.check(m.XR, ng_full)
     m.check(m.XR, cfg)
     path = tmp / "dual.json"
     path.write_text(json.dumps(cfg))
     tmp.chmod(0o755)
     core = start(*ns, "setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups",
                  "xray", "run", "-c", str(path))
-    for outside, inside in ((443, 14443), (public, inner)):
+    for outside, inside in ([(c["port"], 14443)] if c["port"] else []) + [(public, inner)]:
         bridge = start("systemd-socket-activate", "-l", f"127.0.0.1:{outside}",
                        "/usr/lib/systemd/systemd-socket-proxyd", f"{backend}:{inside}")
         wait_port(outside, bridge)
@@ -101,11 +105,82 @@ def exercise(c, u, nets, cfg, tmp, start, sessions, fetch, app_dns, udp_echo):
     else:
         raise AssertionError("Xray API did not start")
 
+    if not c["port"]:
+        assert public == 443 and m.ENTRY not in generated
+        assert all(item.get("xhttp_port") == 443 for k, item in data.items() if k.startswith("/"))
+        for target in ("happ", "v2rayng"):
+            mobile = az_only if target == "happ" else subscription(target)
+            with session(start, mobile, target):
+                blocked, = app_dns("blocked.test")
+                direct, = app_dns("direct.test", tcp=True)
+                assert fetch(str(blocked)) == udp_echo(str(blocked)) == p.addr(c, "az")
+                assert fetch(str(direct)) == "93.184.216.1"
+                for ping in sessions:
+                    ping()
+        with session(start, full, "full"):
+            assert fetch(SITE) == p.addr(c, "vpn")
+        with session(start, ng_full, "ng-full"):
+            assert fetch(SITE) == p.addr(c, "vpn")
+        print("XHTTP alone on TCP 443, Happ, v2rayNG, split, full and AWG OK", flush=True)
+        return
+
     tcp = p.client(c, u, "vpn", nets)
     tcp["inbounds"][0]["port"] = 10812
     vpn, az = p.addr(c, "vpn"), p.addr(c, "az")
     with session(start, tcp, "legacy"), ExitStack() as stack:
         old = hold(stack, 10812, vpn)
+        if c.get("tls_port"):
+            with open("/etc/hosts", "a") as hosts:
+                hosts.write("\n127.0.0.1 sub.test\n")
+            n.run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                  "-subj", "/CN=Offline CA", "-addext", "basicConstraints=critical,CA:TRUE",
+                  "-keyout", "ca.key", "-out", "ca.crt")
+            n.run("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=sub.test",
+                  "-addext", "subjectAltName=DNS:sub.test", "-keyout", "own.key", "-out", "own.csr")
+            n.run("openssl", "x509", "-req", "-in", "own.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+                  "-copy_extensions", "copy", "-out", "own.crt", "-days", "1")
+            trust = tmp/"trust.pem"
+            trust.write_bytes((tmp/"cert").read_bytes() + (tmp/"ca.crt").read_bytes())
+            os.environ["SSL_CERT_FILE"] = str(trust)
+            conf = subscription_port.config(c, [443], c["tls_port"]).decode()
+            conf = conf.replace("/etc/letsencrypt/live/sub.test/fullchain.pem", str(tmp/"own.crt"))
+            conf = conf.replace("/etc/letsencrypt/live/sub.test/privkey.pem", str(tmp/"own.key"))
+            conf = conf.replace("error_log /dev/null crit;", "error_log stderr info;")
+            path = tmp/"nginx.conf"
+            path.write_text(f"daemon off; pid {tmp}/nginx.pid; events {{}} http {{\n{conf}\n}}")
+            nginx = start("nginx", "-p", str(tmp), "-c", str(path))
+            wait_port(443, nginx)
+            subscription_port.check_tls(c)
+            tls_az, tls_full = feed.render(data, data[m.mobile_path(c, u, "tls-happ")])
+            tls_ng = feed.render(data, data[m.mobile_path(c, u, "tls-v2rayng")])
+            ng_pair = feed.render(data, data[m.mobile_path(c, u, "tls-v2rayng-both")])
+            tls_ng_full = feed.render(data, data[m.mobile_path(c, u, "tls-v2rayng-vpn")])
+            assert ng_pair == [tls_ng, tls_ng_full]
+            for client in (tls_az, tls_ng, tls_full, tls_ng_full):
+                m.check(m.XR, client)
+                # Only the isolated test trusts this temporary CA. Keep hostname verification enabled.
+                tls = client["outbounds"][0]["streamSettings"]["tlsSettings"]
+                tls["certificates"] = [dict(usage="verify", certificateFile=str(tmp/"ca.crt"))]
+            for client in (tls_az, tls_ng):
+                stream = client["outbounds"][0]["streamSettings"]
+                assert stream["security"] == "tls" and "realitySettings" not in stream
+                assert stream["tlsSettings"]["serverName"] == "sub.test"
+                with session(start, client, "own"):
+                    blocked, = app_dns("blocked.test")
+                    direct, = app_dns("direct.test", tcp=True)
+                    assert fetch(str(blocked)) == udp_echo(str(blocked)) == az
+                    assert fetch(str(direct)) == "93.184.216.1"
+                    exchange(old, vpn)
+            with session(start, tls_full, "own-full"):
+                assert fetch(SITE) == vpn
+            with session(start, tls_ng_full, "own-ng-full"):
+                assert fetch(SITE) == vpn
+                exchange(old, vpn)
+            wrong = deepcopy(tls_full)
+            wrong["outbounds"][0]["streamSettings"]["tlsSettings"]["serverName"] = "invalid.test"
+            with session(start, wrong, "wrong-cert"):
+                fetch(SITE, False)
+            print("Own-domain XHTTP TLS, certificate rejection, split and full alongside REALITY OK", flush=True)
         for target in ("happ", "v2rayng"):
             mobile = az_only if target == "happ" else subscription(target)
             pool = ipaddress.ip_network(mobile["fakedns"][0]["ipPool"])
@@ -128,6 +203,9 @@ def exercise(c, u, nets, cfg, tmp, start, sessions, fetch, app_dns, udp_echo):
                 assert after[key] > before.get(key, 0)
             print(target, "XHTTP FakeDNS, split TCP/UDP, stale IP rejection and counters OK", flush=True)
 
+        with session(start, ng_full, "ng-full"):
+            assert fetch(DIRECT) == udp_echo(DIRECT) == vpn
+            exchange(old, vpn)
         wrong = deepcopy(full)
         wrong["outbounds"][0]["streamSettings"]["xhttpSettings"]["path"] = "/unknown/"
         with session(start, wrong, "wrong-path"):

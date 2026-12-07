@@ -18,7 +18,9 @@ DEFAULT_SNI = "www.microsoft.com"
 def arguments(a, install=False):
     for key in ("host", "sni", "base"):
         a.add_argument("--" + key)
-    a.add_argument("--port", type=int)
+    a.add_argument("--port", type=int, help="Порт TCP Reality, 0 отключает этот вход")
+    a.add_argument("--primary", choices=("tcp", "xhttp", "tls"), help="Основной транспорт для выдачи профилей")
+    a.add_argument("--xhttp-tls-port", type=int, help="XHTTP с сертификатом штатной HTTPS-подписки, 0 отключает")
     a.add_argument("--xhttp-port", type=int, help="Отдельный TCP-порт XHTTP Reality. По умолчанию выключен, 0 отключает")
     a.add_argument("--update-hours", type=int, help="Интервал обновления подписок в часах, по умолчанию 6")
     a.add_argument("--happ-flag", help="Один значок для обеих строк Happ, например CZ. Минус убирает флаг")
@@ -33,6 +35,7 @@ def arguments(a, install=False):
     a.add_argument("--plan", action="store_true")
     if install:
         return
+    a.add_argument("--subscription-port", type=int, help="Новый HTTPS-порт штатной подписки с сохранением старых ссылок")
     a.add_argument("--rotate-keys", action="store_true", help="Создать новую пару X25519 для REALITY")
     a.add_argument("--rotate-sid", action="store_true", help="Выдать новый Short ID, сохранив прежние")
     a.add_argument("--retire", choices=("ports", "sni", "ids"), help="Отключить прежние значения")
@@ -99,8 +102,27 @@ def change(old, a, now):
             continue
         if key in ("sni", "port") and value != c[key]:
             history = "old_sni" if key == "sni" else "old_ports"
-            c[history] = [x for x in [c[key], *c.get(history, [])] if x != value]
+            c[history] = [x for x in [c[key], *c.get(history, [])] if x and x != value]
         c[key] = value.rstrip("/") if key == "base" else value
+    if not c["port"]:
+        c.pop("old_ports", None)
+    elif a.port is not None and getattr(a, "xhttp_port", None) in c.get("old_ports", []):
+        # Only an explicit assignment of BOTH ports can hand an old TCP port to XHTTP.
+        c["old_ports"].remove(a.xhttp_port)
+    tls = getattr(a, "xhttp_tls_port", None)
+    if tls is not None:
+        if tls:
+            c["tls_port"] = tls
+        else:
+            c.pop("tls_port", None)
+    selected = getattr(a, "primary", None)
+    if selected:
+        c["primary"] = selected
+    elif p.inputs(old) != p.inputs(c):
+        previous = p.primary(old)
+        c.pop("primary", None)
+        if previous in p.inputs(c) and previous != p.primary(c):
+            c["primary"] = previous
     if a.update_hours is not None:
         c["update_hours"] = a.update_hours
     if a.title is not None:
@@ -129,7 +151,8 @@ def summary(c):
     due = c.get("sid_due", 0)
     return dict(**{k: c[k] for k in ("host", "port", "sni", "base", "az", "vpn", "transit", "fake")},
                 **defaults(c), titles=p.titles(c), automatic_title=not c.get("title"),
-                happ_flags=flags(c), xhttp_port=c.get("xhttp_port", 0),
+                happ_flags=flags(c), xhttp_port=c.get("xhttp_port", 0), primary=p.primary(c),
+                tls_port=c.get("tls_port", 0),
                 old_ports=c.get("old_ports", []), old_sni=c.get("old_sni", []),
                 sid_label=hashlib.sha256(c["sid"].encode()).hexdigest()[:8],
                 old_ids=len(c.get("old_ids", [])), reserve=len(c.get("next_ids", [])),
@@ -142,20 +165,36 @@ def summary(c):
 
 def impact(old, c, a):
     notes = []
-    restart = (a.rotate_keys or p.public_ports(old) != p.public_ports(c) or p.server(old) != p.server(c)
+    restart = (a.rotate_keys or old.get("tls_port") != c.get("tls_port")
+               or p.public_ports(old) != p.public_ports(c) or p.server(old) != p.server(c)
                or bool(old["base"]) != bool(c["base"]))
     if restart:
         notes.append("VLESS переподключится. Службы AWG не перезапускаются.")
+    if c.get("tls_port") != old.get("tls_port"):
+        notes.append("nginx перечитает настройки HTTPS. Сертификат и SNI принадлежат домену подписки.")
+        if c.get("tls_port") in p.public_ports(old):
+            notes.append("Порт перейдёт от REALITY к обычному TLS. Прежние профили REALITY на этом порту перестанут работать.")
+        if old.get("tls_port"):
+            notes.append("Старый вход XHTTP TLS отключится. Обновите подписки и файлы.")
     if old.get("xhttp_port") != c.get("xhttp_port"):
         if old.get("xhttp_port"):
             notes.append("Прежний порт XHTTP закроется. Обновите профили XHTTP.")
         if c.get("xhttp_port"):
-            notes.append("Проверьте доступность отдельного TCP-порта XHTTP. На нём действуют те же UUID и общий лимит. "
-                         "Прежние подписки остаются на TCP Reality.")
+            notes.append("Проверьте доступность порта XHTTP. UUID и общий лимит сохраняются.")
         else:
             notes.append("Ссылки XHTTP перестанут работать до повторного включения входа.")
-    if old["port"] != c["port"]:
-        notes.append("Проверьте внешний firewall нового TCP-порта. Старый порт сохраняется до удаления.")
+    if p.primary(old) != p.primary(c):
+        notes.append("Основная выдача перейдёт на " + p.primary(c).upper() + ". Выданные подписки сохраняют свой транспорт.")
+    if c["port"] and c.get("xhttp_port") in p.listeners(old):
+        notes.append(f"Порт {c['xhttp_port']} перейдёт от TCP Reality к XHTTP. Старые TCP-профили на этом порту "
+                     "перестанут работать. Обновите подписки и перевыдайте файлы и ссылки vless://.")
+    if old["port"] and not c["port"]:
+        notes.append("Закроются все входы TCP Reality, включая прежние порты. Профили и ссылки TCP, "
+                     "sing-box и обычный vless:// перестанут работать. Заранее выдайте клиентам XHTTP.")
+    elif old["port"] != c["port"]:
+        notes.append("Проверьте внешний firewall нового TCP-порта.")
+        if old["port"] in p.listeners(c):
+            notes.append("Старый порт сохраняется до удаления.")
     if old["sni"] != c["sni"]:
         notes.append("Изменится TLS-цель REALITY. Старое имя остаётся разрешённым до удаления. Проверьте оба имени.")
     if old["host"] != c["host"]:

@@ -32,6 +32,7 @@ import android_profile as android
 import feed
 import options
 import setup_vless
+import subscription_port as https
 import manage as m
 import network as n
 import profiles as p
@@ -244,7 +245,12 @@ class Profiles(unittest.TestCase):
         self.assertNotIn(u["az"], str(result["vpn"]))
         self.assertIn("@vpn.example:38443?", result["link"])
         self.assertEqual(result["az"]["dns"]["servers"], [{"address": "172.29.240.1", "timeoutMs": 10000}])
-        self.assertNotIn("routing", result["vpn"])
+        vpn = result["vpn"]
+        self.assertTrue({"inbounds", "outbounds", "routing"} <= vpn.keys())
+        self.assertEqual(vpn["remarks"], "VPN (full)")
+        self.assertEqual(vpn["routing"]["rules"], [])
+        self.assertEqual(vpn["outbounds"][0]["tag"], "proxy")
+        self.assertNotIn("routing", p.client(c, u, "vpn", [c["fake"]]))
         self.assertEqual([o["sendThrough"] for o in p.server(c)["outbounds"][-2:]],
                          ["172.29.240.2", "172.28.240.2"])
 
@@ -292,6 +298,12 @@ class Profiles(unittest.TestCase):
             self.assertEqual(az, json.loads(dst.read_bytes()))
             self.assertEqual(full["outbounds"], json.loads(vpn.read_bytes())["outbounds"])
             self.assertNotIn("fakedns", full)
+            with patch.object(n, "discover", return_value=[self.c["fake"]]):
+                exported = m.export(self.c, "alice")["vpn"]
+            self.assertEqual(android.happ_pair(az, exported), [az, full])
+            exported["routing"]["rules"].append({"outboundTag": "direct", "network": "tcp"})
+            with self.assertRaises(ValueError):
+                android.happ_pair(az, exported)
             flagged = Path(folder) / "flagged.json"
             subprocess.run(cmd[:-1] + [flagged, "--vpn", vpn, "--happ-flag", "CZ"], check=True)
             self.assertEqual(json.loads(flagged.read_bytes()),
@@ -767,6 +779,18 @@ class Profiles(unittest.TestCase):
             self.assertEqual(args[args.index("--port")+1], "443")
             self.assertEqual(args[args.index("--sni")+1], options.DEFAULT_SNI)
 
+    def test_tls_installer_prepares_site_before_xray(self):
+        answers = ["sub.example", "да", "", "", "", "", "4", "", "", "", "", "", "9443", "да"]
+        with (patch("builtins.input", side_effect=answers), patch.object(subprocess, "run") as run,
+              patch.object(subprocess, "check_output", return_value=b""), patch.object(Path, "exists", return_value=False),
+              patch.dict(os.environ, AZ_VLESS_TOOLS_INSTALLED="1"), contextlib.redirect_stdout(io.StringIO())):
+            setup_vless.install()
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertIn("--prepare-site", commands[2])
+        args = m.parser().parse_args(commands[3][2:])
+        self.assertEqual((args.port, args.xhttp_tls_port, args.base, args.primary),
+                         (0, 443, "https://sub.example:9443/az", "tls"))
+
     def test_wizard_offers_tools_once(self):
         for combined in ("0", "1"):
             with (patch.dict(os.environ, AZ_VLESS_TOOLS_INSTALLED=combined),
@@ -906,6 +930,80 @@ class Profiles(unittest.TestCase):
             call.assert_awaited_once_with("settings", "--happ-az-flag=🇨🇿", "--prepare", "42")
             self.assertIn("🇨🇿", msg.answer.await_args.args[0])
 
+    def test_transport_wizard_and_plan(self):
+        with patch("builtins.input", side_effect=["4", ""]):
+            self.assertEqual(setup_vless.transports(), ["--port", "0", "--xhttp-port", "0", "--primary",
+                                                         "tls", "--xhttp-tls-port", "443"])
+        with patch("builtins.input", side_effect=["2", ""]):
+            args = setup_vless.transports()
+        self.assertEqual(args, ["--port", "0", "--xhttp-port", "443", "--primary", "xhttp"])
+        change = m.parser().parse_args(["settings", *args])
+        old = dict(self.c, port=443, old_ports=[38443])
+        only = options.change(old, change, 1000)
+        self.assertEqual(options.change(only, m.parser().parse_args(["settings"]), 1000), only)
+        self.assertEqual(p.public_ports(only), [443])
+        self.assertEqual(p.backends(only), {p.XHTTP: 14444})
+        self.assertNotIn(m.ENTRY, units.units(only))
+        self.assertTrue(options.impact(old, only, change)["confirm"])
+        swap = m.parser().parse_args(["settings", "--port", "24443", "--xhttp-port", "443", "--primary", "xhttp"])
+        both = options.change(old, swap, 1000)
+        self.assertEqual(p.listeners(both), [24443, 38443])
+        self.assertTrue(any("перейдёт от TCP" in s for s in options.impact(old, both, swap)["notes"]))
+        self.assertEqual(options.change(dict(only, primary="xhttp"), m.parser().parse_args(["settings"]), 1), only)
+        for invalid in (dict(only, xhttp_port=0), dict(only, primary="tcp"), dict(only, old_ports=[123])):
+            with self.assertRaises(ValueError):
+                p.validate(invalid)
+        with patch("builtins.input", side_effect=["3", "xhttp", "", ""]):
+            self.assertEqual(setup_vless.transports(), ["--port", "24443", "--xhttp-port", "443", "--primary", "xhttp"])
+
+    def test_tls_only_no_reality_material_and_no_cross_transport_tokens(self):
+        c = dict(self.c, port=0, tls_port=443)
+        self.assertEqual(p.primary(c), "tls")
+        self.assertEqual(p.backends(c), {p.TLS: 14445})
+        self.assertNotIn("realitySettings", json.dumps(p.server(c)))
+        self.assertNotIn(m.ENTRY, units.units(c))
+        data = json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+        self.assertNotIn("/" + self.u["token"], data)
+        self.assertNotIn(m.mobile_path(c, self.u, "xhttp-happ"), data)
+        item = data[m.mobile_path(c, self.u, "tls-happ-az")]
+        profile, = feed.render(data, item)
+        self.assertNotIn("realitySettings", json.dumps(profile))
+        self.assertNotIn(self.u["vpn"], json.dumps(profile))
+        stream = profile["outbounds"][0]["streamSettings"]
+        self.assertEqual(stream["tlsSettings"], dict(serverName="sub.example", fingerprint="firefox", alpn=["h2"]))
+        args = m.parser().parse_args(["settings", "--xhttp-tls-port", "9443"])
+        self.assertTrue(options.impact(c, options.change(c, args, 1), args)["confirm"])
+
+    def test_managed_https_preserves_links_and_rolls_back(self):
+        c = dict(self.c, base="https://sub.example:8443/az", xhttp_port=24443)
+        with (tempfile.TemporaryDirectory() as td, patch.object(options, "MANAGED", Path(td)/"base"),
+              patch.object(https, "SITE", Path(td)/"site"), patch.object(n, "run", return_value="") as run,
+              patch.object(https, "probe") as probe):
+            options.MANAGED.write_text(c["base"] + "\n")
+            original = https.TEMPLATE.read_text().replace("HOST_NAME", "sub.example").replace("HTTPS_PORT", "8443")
+            https.SITE.write_text(original)
+            for invalid in (0, 80, 18089, 65536, c["port"], c["xhttp_port"]):
+                with self.assertRaises(ValueError):
+                    https.plan(c, invalid)
+            run.return_value = "busy"
+            with self.assertRaises(ValueError):
+                https.plan(c, 9443)
+            run.return_value = ""
+            probe.side_effect = ValueError("TLS")
+            with self.assertRaisesRegex(ValueError, "TLS"):
+                https.publish(c, 9443, m.write, lambda: self.fail("premature publication"))
+            self.assertEqual(https.SITE.read_text(), original)
+            self.assertEqual(options.MANAGED.read_text().strip(), c["base"])
+            probe.side_effect = None
+            https.publish(c, 9443, m.write, lambda: None)
+            self.assertEqual([call.args[1] for call in probe.call_args_list[-2:]], [8443, 9443])
+            c["base"] = options.MANAGED.read_text().strip()
+            self.assertEqual(c["base"], "https://sub.example:9443/az")
+            self.assertEqual(https.plan(c, 8443)[3], [8443, 9443])
+            https.SITE.write_text(original + "# custom\n")
+            with self.assertRaises(ValueError):
+                https.plan(c, 9444)
+
     def test_xhttp_is_opt_in_and_preserves_tcp(self):
         base = self.c
         dual = dict(base, xhttp_port=24443)
@@ -926,6 +1024,66 @@ class Profiles(unittest.TestCase):
             return m.config_generation(m.encode(p.server(state)), "run", "release")["static"]
         self.assertNotEqual(marker(base), marker(dual))
         self.assertEqual(marker(dual), marker(dict(dual, users={})))
+
+    def test_ng_xhttp_scopes(self):
+        from urllib.parse import unquote
+        c, u = dict(self.c, xhttp_port=24443, tls_port=8443, title="Прага", update_hours=1), self.u
+        u["transport"] = {"v2rayng": ["chrome", True], "vpn": ["safari", False]}
+        with patch.object(m, "quota_sample", return_value=("a"*32, {})):
+            m.change_access(c, "alice", "quota", "10MB", 100)
+
+        def build(routes=None):
+            return json.loads(m.build(c, routes or [c["fake"]], None, verify=False)[m.FEED])
+
+        data = build()
+        paths = set()
+        with tempfile.TemporaryDirectory() as td, patch.object(m, "FEED", Path(td)/"feed.json"):
+            m.FEED.write_bytes(m.encode(data))
+            with self.assertRaises(ValueError):
+                m.subscriptions(c, "alice", xhttp=False, v2rayng="both")
+            for tls in (False, True):
+                profiles = {}
+                for scope in ("az", "both", "vpn"):
+                    links = m.subscriptions(c, "alice", xhttp=True, tls=tls, v2rayng=scope)
+                    url = urlsplit(links["v2rayng"])
+                    title = p.titles(c, xhttp=True, tls=tls)[scope]
+                    self.assertEqual(unquote(url.fragment), title)
+                    path = url.path.removeprefix("/az")
+                    self.assertNotIn(path, paths)
+                    paths.add(path)
+                    item = data[path]
+                    self.assertEqual(item["usage"], m.usage(u["quota"]))
+                    profiles[scope] = feed.render(data, item)
+                    a, b = socket.socketpair()
+                    with a, b:
+                        b.sendall(f"HEAD {path} HTTP/1.0\r\n\r\n".encode())
+                        feed.Feed(a, ("127.0.0.1", 0), data)
+                        headers = b.recv(4096)
+                    self.assertIn(b"Profile-Title: base64:" + base64.b64encode(title.encode()), headers)
+                    self.assertIn(b"Profile-Update-Interval: 1", headers)
+                    self.assertIn(b"total=10485760", headers)
+                az, vpn = profiles["both"]
+                self.assertEqual(az, profiles["az"])
+                self.assertEqual(vpn, profiles["vpn"])
+                self.assertNotIn(u["vpn"], str(az))
+                self.assertNotIn(u["az"], str(vpn))
+                self.assertIn(u["vpn"], str(vpn))
+                self.assertEqual(vpn["remarks"], "VPN (full)")
+                self.assertEqual(vpn["routing"], {"rules": []})
+                for profile, fp in ((az, "chrome"), (vpn, "safari")):
+                    stream = profile["outbounds"][0]["streamSettings"]
+                    self.assertEqual(stream["network"], "xhttp")
+                    self.assertEqual(stream["tlsSettings" if tls else "realitySettings"]["fingerprint"], fp)
+                self.assertNotIn("client-hello", str(vpn))
+                self.assertIn("client-hello", str(az))
+            conflict = build([c["fake"], "240.18.0.0/15"])
+            self.assertIn(m.mobile_path(c, u, "tls-v2rayng-vpn"), conflict)
+            self.assertNotIn(m.mobile_path(c, u, "tls-v2rayng-both"), conflict)
+            with patch.object(m, "keypair", return_value=dict(private=c["private"], public=c["public"])):
+                m.rotate_keys(c, 100)
+            self.assertTrue(paths <= build().keys())
+            u["quota"]["down"] = u["quota"]["limit"]
+            self.assertFalse(paths.intersection(build()))
 
     def test_xhttp_separate_links_and_rotation(self):
         c = dict(self.c, xhttp_port=24443)
@@ -978,6 +1136,8 @@ class Profiles(unittest.TestCase):
     def test_close_access_stops_owned_xhttp_only(self):
         with tempfile.TemporaryDirectory() as td, patch.object(m, "UNIT", Path(td)), patch.object(m, "system") as ctl:
             (m.UNIT / units.XSOCKET).write_text("foreign service")
+            for name in (m.ENTRY, m.PROXY):
+                (m.UNIT / name).write_text(units.units(self.c)[name])
             m.close_access()
             self.assertNotIn(units.XSOCKET, ctl.call_args.args)
             files = units.units(dict(self.c, xhttp_port=24443))
@@ -1071,10 +1231,32 @@ class Profiles(unittest.TestCase):
                     asyncio.run(bot.vl_setting_input(msg, state))
                     call.assert_awaited_with("settings", "--xhttp-port=" + port, "--prepare", "42")
             self.assertEqual(menu("download:alice"), ["vl:tcp:alice", "vl:xhttp:alice", "vl:user:alice"])
+            self.assertIn("vl:field:subscription-port", menu("settings"))
+            self.assertIn("vl:field:only-xhttp", menu("inputs"))
+            info["tls_port"] = 8443
+            self.assertIn("vl:primary:tls", menu("inputs"))
+            self.assertIn("vl:tls-xhttp:alice", menu("download:alice"))
+            self.assertIn("vl:tls-xhapp:alice", menu("tls-xhttp:alice"))
+            info["tls_port"] = 0
+            info.update(primary="xhttp")
+            self.assertEqual(menu("download:alice")[0], "vl:xhttp:alice")
+            saved_port = info["port"]
+            info["port"] = 0
+            self.assertIn("vl:xhapp:alice", menu("download:alice"))
+            self.assertEqual(menu("download:alice")[-1], "vl:user:alice")
+            with patch.object(bot, "is_admin", return_value=True):
+                state.get_data.return_value = dict(field="only-xhttp")
+                msg.text = "443"
+                asyncio.run(bot.vl_setting_input(msg, state))
+                call.assert_awaited_with("settings", "--port", "0", "--xhttp-port", "443",
+                                         "--primary", "xhttp", "--prepare", "42")
+            info.update(primary="tcp", port=saved_port)
             self.assertEqual(menu("tcp:alice")[-1], "vl:download:alice")
             actions = menu("xhttp:alice")
             self.assertIn("vl:xhapp:alice", actions)
             self.assertIn("vl:xboth:alice", actions)
+            self.assertIn("vl:xngboth:alice", actions)
+            self.assertIn("vl:xngvpn:alice", actions)
             self.assertNotIn("vl:singbox:alice", actions)
             info["base"] = ""
             self.assertEqual(menu("xhttp:alice"), ["vl:xfileh:alice", "vl:xfileng:alice",
@@ -1098,6 +1280,7 @@ class Profiles(unittest.TestCase):
         cb = SimpleNamespace(message=msg, from_user=chat)
         for op, target, scope in (("xhapp", "happ", "az"), ("xboth", "happ", "both"),
                                   ("xng", "v2rayng", "az"), ("xtun", "v2rayng-tun", "az"),
+                                  ("xngboth", "v2rayng", "both"), ("xngvpn", "v2rayng", "vpn"),
                                   ("xfileh", "happ", None), ("xfileng", "v2rayng", None),
                                   ("xfilevpn", "vpn", None)):
             events = []
@@ -1109,7 +1292,8 @@ class Profiles(unittest.TestCase):
                   patch.object(bot, "vl_home", AsyncMock(side_effect=lambda *a: events.append("home")))):
                 asyncio.run(bot.vl_menu(cb, AsyncMock(), op + ":alice"))
                 if scope:
-                    call.assert_awaited_with("subscriptions", "alice", "--xhttp", "--happ", scope)
+                    option = "--v2rayng" if op in ("xngboth", "xngvpn") else "--happ"
+                    call.assert_awaited_with("subscriptions", "alice", "--xhttp", option, scope)
                     self.assertEqual(events, ["url", "home"])
                 else:
                     args = [] if target == "vpn" else ["--android", target]
@@ -1137,7 +1321,7 @@ class Profiles(unittest.TestCase):
             msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42),
                                   answer=AsyncMock(side_effect=lambda text, **kw: events.append(text)))
             cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
-            send = AsyncMock(side_effect=lambda *args: events.append("sent"))
+            send = AsyncMock(side_effect=lambda *args, **kw: events.append("sent"))
             with (self.subTest(op=op), patch.object(bot, "vl_send", send),
                   patch.object(bot, "vl_link", send),
                   patch.object(bot, "vl_call", AsyncMock(side_effect=[
@@ -1272,7 +1456,8 @@ class Profiles(unittest.TestCase):
                 self.assertNotIn("awg", str(system.call_args_list))
 
     def test_failed_sync_stops_only_module(self):
-        with patch.object(m, "read", side_effect=ValueError("drift")), patch.object(m, "system") as system:
+        with (patch.object(m, "read", side_effect=ValueError("drift")), patch.object(m, "system") as system,
+              patch.object(m, "installed", side_effect=lambda *names: names)):
             with self.assertRaises(ValueError):
                 m.sync()
             system.assert_called_once_with("stop", m.ENTRY, m.SUB, m.PROXY, m.CORE)

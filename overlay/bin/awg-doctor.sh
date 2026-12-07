@@ -95,7 +95,10 @@ except subprocess.CalledProcessError:
     units = ["az-vless-entry.socket", "az-vless.service", "az-vless-sync.timer"]
     try:
         with open("/etc/antizapret-vless/state.json") as state:
-            port = int(json.load(state).get("xhttp_port", 0))
+            config = json.load(state)
+            if config.get("port") == 0:
+                units.remove("az-vless-entry.socket")
+            port = int(config.get("xhttp_port", 0))
         if 1 <= port <= 65535:
             print(f"INFO|XHTTP настроен на TCP {port}")
             units.append("az-vless-xhttp.socket")
@@ -109,7 +112,9 @@ except subprocess.CalledProcessError:
     else:
         print("FAIL|Проверка VLESS не пройдена. Подробности на сервере в az-vless doctor")
 else:
-    print(f"OK|Вход TCP {int(data['port'])} и Xray работают")
+    print(f"OK|Вход TCP {int(data['port'])} и Xray работают" if int(data["port"]) else "INFO|TCP Reality выключен")
+    if data.get("tls_port"):
+        print(f"OK|XHTTP TLS · TCP {int(data['tls_port'])} · HTTPS и внутренний вход проверены")
     if "xhttp_port" in data:
         port = int(data["xhttp_port"])
         print(f"OK|XHTTP · TCP {port} · локальный вход работает" if port else "INFO|XHTTP выключен")

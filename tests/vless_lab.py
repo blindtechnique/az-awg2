@@ -374,10 +374,17 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     for exchange in sessions:
         exchange()
     if xhttp:
-        c["xhttp_port"] = 24443
+        if os.getenv("AZ_TEST_XHTTP_ONLY"):
+            c.update(port=0, xhttp_port=443)
+        else:
+            c["xhttp_port"] = 24443
+        if os.getenv("AZ_TEST_XHTTP_TLS"):
+            c.update(port=25443, base="https://sub.test:443/az", tls_port=443)
     n.up(c)
     cfg = p.server(c)
     for inbound in cfg["inbounds"]:
+        if inbound["tag"] == p.TLS:
+            continue
         inbound["streamSettings"]["realitySettings"]["target"] = real + ":443"
     if xhttp:
         from vless_xhttp import exercise

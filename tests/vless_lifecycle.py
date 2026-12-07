@@ -49,6 +49,7 @@ case "$op" in
     show) cat "$dir/invocation";;
     is-active) test -f "$dir/$2";;
     daemon-reload) ;;
+    reload) [[ $1 == nginx ]] && nginx -s reload ;;
     enable|disable)
         if [[ $1 == --now ]]; then
             shift
@@ -149,12 +150,16 @@ def exercise(tmp, ips, sessions, app_dns):
         plan = json.loads(run(*install, *opts, "--plan"))
         assert plan["target_check"]["alpn"] == "h2"
         assert plan["backend"] == "iptables-chain" and not Path(ctl).exists()
-        fresh_xhttp = ["--xhttp-port", "25443"] if os.getenv("AZ_TEST_CUSTOM_POOLS") else []
-        run(*install, *opts, *fresh_xhttp, *args)
+        fresh_xhttp = ["--port", "0", "--xhttp-port", "25443"] if os.getenv("AZ_TEST_CUSTOM_POOLS") else []
+        if not fresh_xhttp and os.getenv("AZ_TEST_MANAGED_TLS"):
+            import vless_https_port
+            vless_https_port.lifecycle(tmp, install, args, ctl, run, fails, sessions, plan["port"])
+        else:
+            run(*install, *opts, *fresh_xhttp, *args)
         if fresh_xhttp:
             assert json.loads(run(ctl, "doctor"))["xhttp_port"] == 25443
-            run(ctl, "settings", "--xhttp-port", "0", "--yes")
-            print("Fresh installation with optional XHTTP OK", flush=True)
+            run(ctl, "settings", "--port", str(plan["port"]), "--xhttp-port", "0", "--yes")
+            print("Fresh XHTTP-only installation OK", flush=True)
         assert json.loads(run(ctl, "doctor"))["backend"] == "iptables-chain"
         # The earlier Reality listener still owns TCP 443. A failed move
         # must leave this installation serving on the original port.
@@ -259,6 +264,31 @@ def exercise(tmp, ips, sessions, app_dns):
     login(first["az"], True)
     for exchange in sessions:
         exchange()
+    tcp_urls = json.loads(run(ctl, "subscriptions", "alice"))
+    x_urls = json.loads(run(ctl, "subscriptions", "alice", "--xhttp"))
+    run(ctl, "settings", "--primary", "xhttp", "--yes")
+    assert invocation.read_text() == before_export
+    assert json.loads(run(ctl, "subscriptions", "alice")) == x_urls
+    assert json.loads(run(ctl, "subscriptions", "alice", "--tcp")) == tcp_urls
+    only = [*switch, str(plan["port"]), "--port", "0"]
+    assert json.loads(run(*only, "--plan"))["confirm"]
+    fails(*only)
+    run(*only, "--yes")
+    assert json.loads(run(ctl, "doctor"))["port"] == 0
+    assert not list(Path("/etc/systemd/system").glob("az-vless-entry.*"))
+    assert b"404" in get() and b"404" in get(key_for(tcp_urls["happ"]))
+    fails(ctl, "subscriptions", "alice", "--vpn-only")
+    fails(ctl, "export", "alice", "--tcp")
+    x_profile, = json.loads(get(key_for(x_urls["happ"])).split(b"\r\n\r\n", 1)[1])
+    assert x_profile["outbounds"][0]["settings"]["vnext"][0]["port"] == plan["port"]
+    login(x_profile, True)
+    run(ctl, "add", "xonly")
+    login(json.loads(run(ctl, "export", "xonly"))["vpn"], True)
+    run(ctl, "delete", "xonly")
+    run(ctl, "settings", "--port", str(plan["port"]), "--xhttp-port", "24443", "--yes")
+    assert json.loads(run(ctl, "subscriptions", "alice", "--tcp")) == tcp_urls
+    login(first["az"], True)
+    print("Primary, XHTTP-only migration, hot accounts and restoration OK", flush=True)
     run(*switch, "0", "--yes")
     assert not list(Path("/etc/systemd/system").glob("az-vless-xhttp.*"))
     assert get().split(b"\r\n\r\n", 1)[1] == original

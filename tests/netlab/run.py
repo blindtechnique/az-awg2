@@ -46,7 +46,8 @@ def build(tmp, case, *, xhttp=False):
         with (context / "Dockerfile").open("a", encoding="utf-8") as dockerfile:
             for directory, names in {
                 "tests": ("vless_lab.py", "vless_xhttp.py"),
-                "vless": ("profiles.py", "manage.py", "options.py", "feed.py", "network.py", "units.py"),
+                "vless": ("profiles.py", "manage.py", "options.py", "feed.py", "network.py", "units.py",
+                          "subscription_port.py", "subscription-tls.conf.in"),
             }.items():
                 for name in names:
                     shutil.copyfile(ROOT / directory / name, context / name)
@@ -75,7 +76,7 @@ def build(tmp, case, *, xhttp=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=SING)
-    parser.add_argument("--xhttp", action="store_true", help="Run only the experimental XHTTP coexistence scenario")
+    parser.add_argument("--xhttp", action="store_true", help="Run the XHTTP Reality and own-domain TLS scenarios")
     args = parser.parse_args()
     case = args.case
     with tempfile.TemporaryDirectory(prefix="az-lab-") as tmp:
@@ -86,15 +87,20 @@ def main():
               "--cap-add=SYS_ADMIN", "--security-opt=apparmor=unconfined", "--device=/dev/net/tun",
               "--sysctl=net.ipv4.conf.default.route_localnet=1"]
     if args.xhttp:
-        docker.extend(["-e", "AZ_TEST_XHTTP=1"])
+        docker.extend(["-e", "AZ_TEST_XHTTP=1", "-e", "AZ_TEST_XHTTP_TLS=1"])
     if case == "standard" and not args.xhttp:
+        run(*docker, image, "python3", "-B", "tests/vless_https_port.py")
         run(*docker, image, "python3", "-B", "tests/vless_forward.py")
+        docker.extend(["-e", "AZ_TEST_MANAGED_TLS=1"])
     if case != "standard":
         docker.extend(["-e", "AZ_TEST_CUSTOM_POOLS=1"])
     run(*docker, image, "python3", "-B", "tests/vless_lab.py")
     if not args.xhttp:
         # Reuse the pinned image, with a clean namespace for the parallel listeners.
-        run(*docker, "-e", "AZ_TEST_XHTTP=1", image, "python3", "-B", "tests/vless_lab.py")
+        run(*docker, "-e", "AZ_TEST_XHTTP=1", "-e", "AZ_TEST_XHTTP_TLS=1", image, "python3", "-B", "tests/vless_lab.py")
+    if case == "standard":
+        run(*docker, "-e", "AZ_TEST_XHTTP=1", "-e", "AZ_TEST_XHTTP_TLS=", "-e", "AZ_TEST_XHTTP_ONLY=1",
+            image, "python3", "-B", "tests/vless_lab.py")
 
 
 if __name__ == "__main__":

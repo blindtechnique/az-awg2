@@ -115,10 +115,13 @@ def happ_pair(az, vpn, flag=""):
         uid = vpn["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"]
         p.require(uid and uid != users[0]["id"], "Повтор UUID")
         users[0]["id"] = uid
-        p.require(vpn == expected, "Параметры сервера не совпадают")
+        # Accept both the original export and the v2rayNG-compatible envelope.
+        # Only the empty routing table is equivalent to the original full VPN.
+        p.require(vpn == expected or vpn == dict(expected, remarks="VPN (full)", routing={"rules": []}),
+                  "Параметры сервера не совпадают")
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise ValueError("Нужен исходный VPN JSON того же сервера") from exc
-    return [az, happ_vpn(vpn, flag)]
+    return [az, happ_vpn(expected, flag)]
 
 
 def main():

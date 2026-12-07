@@ -102,7 +102,7 @@ def redirected(text, port):
     return False
 
 
-def discover(c, fresh=False, check_port=False, report=None):
+def discover(c, fresh=False, check_port=False, report=None, extra_ports=()):
     # Inspect the same snapshot for mapping and NAT collisions. Dynamic entries
     # are owned by AntiZapret and never become part of our configuration.
     items = json.loads(run("nft", "-j", "-n", "--terse", "list", "ruleset"))["nftables"]
@@ -141,7 +141,7 @@ def discover(c, fresh=False, check_port=False, report=None):
     require(transit.prefixlen == 30 and any(transit.subnet_of(pool) for pool in TRANSIT) and
             not any(transit.overlaps(s) for s in occupied), "Занята транзитная сеть VLESS")
     # Omit potentially large dynamic Fake IP maps during the periodic check.
-    for port in public_ports(c):
+    for port in [*public_ports(c), *extra_ports]:
         require(not redirected(iptables, port), f"TCP {port} занят перенаправлением NAT")
         ports.check(run, port, items, verified)
         if check_port is True or (check_port and port in check_port):
@@ -156,7 +156,7 @@ def guards(c):
     az, vpn, dns, fake = addr(c, "az"), addr(c, "vpn"), addr(c, "az", 1), c["fake"]
     gateway, backend = addr(c, "transit", 1), addr(c, "transit")
     ports = ", ".join(map(str, backends(c).values()))
-    if c.get("xhttp_port"):
+    if len(backends(c)) > 1:
         ports = "{ " + ports + " }"
     # A miss in AntiZapret's map must never escape via the default route.
     host = f"""
