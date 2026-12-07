@@ -85,31 +85,47 @@ def compact_segments(text):
     """Native AWG QR fallback. Only change INI spacing and hex letter case."""
     if not text.lstrip().startswith("[Interface]") or "[Peer]" not in text:
         return None
-    lines = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" in line:
-            key, value = map(str.strip, line.split("=", 1))
-            if key in ("DNS", "AllowedIPs"):
-                value = ",".join(v.strip() for v in value.split(","))
-            line = key + "=" + value
-        lines.append(line)
-    raw = "\n".join(lines)
+    raw = compact_qr_text("\n".join(line for line in text.splitlines()
+                                   if not line.lstrip().startswith("#")))
     # QR alphanumeric mode stores two hexadecimal digits in 11 bits.
     # Keep the literal 0x and all key material outside the hex run untouched.
-    match = re.search(r"(?m)^I1=<b 0x((?:[0-9A-Fa-f]{2})+)>$", raw)
+    match = re.search(r"(?m)^I1[ \t]*=[ \t]*<b 0x((?:[0-9A-Fa-f]{2})+)>$", raw)
     if not match:
         return [raw] if raw != text else None
     i, j = match.span(1)
     return [raw[:i], raw[i:j].upper(), raw[j:]]
 
 
+def compact_qr_text(text):
+    """Remove only formatting and the server-only preset comment in the QR."""
+    lines = []
+    for line in text.splitlines():
+        if not line.strip() or line.strip() == "# awg-client-preset = testa":
+            continue
+        key, sep, value = line.partition("=")
+        if sep and re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", key.strip()):
+            key = key.strip()
+            if key == "AllowedIPs":
+                # Keep full-tunnel spelling for clients that recognise it literally.
+                if value.strip() != "0.0.0.0/0, ::/0":
+                    line = "AllowedIPs = " + ",".join(item.strip() for item in value.split(","))
+            elif key not in ("DNS", "I1"):
+                # AmneziaVPN looks for the literal 'DNS = ' when importing .conf.
+                # Split only once: base64 keys can end with '='.
+                line = key + "=" + value.strip()
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
 def qr_segments(payload):
     """Use QR alphanumeric mode for long hex, keeping every packet byte."""
     if len(payload.encode("utf-8")) <= 2953:
         return None  # Keep the original text for every profile that already fits.
+    # Version 40-L has 23648 data bits. Two byte headers and one alphanumeric
+    # header cost 57 bits. The 2400 hex digits cost 13200 bits, leaving room
+    # for 1298 bytes of surrounding text. Keep existing smaller QR unchanged.
+    if len(payload.encode("utf-8")) > 3698 and "# awg-client-preset = testa" in payload.splitlines():
+        payload = compact_qr_text(payload)
     match = re.search(r"(?m)^[ \t]*I1[ \t]*=[ \t]*<b 0x([0-9a-fA-F]{2400})>[ \t]*\r?$", payload)
     if not match:
         return None

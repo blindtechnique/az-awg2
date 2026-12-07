@@ -232,6 +232,87 @@ class ClientPresets(unittest.TestCase):
                 self.assertFalse(image.exists())
                 self.assertIsNone(api["qr_segments"]("I1 = <b 0x" + packet.hex() + ">\n"))
 
+    def test_testa_with_41_routes(self):
+        import importlib.util
+        import runpy
+        import shutil
+        import subprocess
+        if not shutil.which("zbarimg") or not importlib.util.find_spec("segno"):
+            self.skipTest("QR round trip requires segno and zbarimg")
+        exporter = Path(client_testa.__file__).with_name("awg-export.py")
+        api = runpy.run_path(str(exporter))
+        packet = client_testa.new_initial()
+        # Synthetic addresses, same field lengths as the failing split profile.
+        routes = [f"10.10.{n}.0/24" for n in range(100, 141)]
+        key = "aB+/" * 10 + "Zx0="
+        dns = "DNS = 10.29.8.1, 10.29.8.1"
+        raw = f"""[Interface]
+PrivateKey = {key}
+Address = 10.29.10.2/32
+{dns}
+MTU = 1280
+# awg-client-preset = testa
+
+Jc = 0
+Jmin = 16
+Jmax = 120
+S1 = 11
+S2 = 12
+S3 = 13
+S4 = 14
+H1 = 123456789
+H2 = 234567891
+H3 = 1234567891
+H4 = 2345678912
+HeaderProtectionKey = {key}
+ContentPaddingAddition = 10-120
+RekeyAfterTime = 120-130
+RekeyTimeout = 5-6
+RejectAfterTime = 180-190
+KeepaliveTimeout = 9-10
+MaxHandshakeAttempts = 10-15
+RandomTrailers = on
+DisableCookies = on
+I1 = <b 0x{packet.hex()}>
+
+[Peer]
+PublicKey = {key}
+PresharedKey = {key}
+Endpoint = long.test.example.org:785
+AllowedIPs = {", ".join(routes)}
+PersistentKeepalive = 15
+"""
+        self.assertEqual(len(raw.encode()), 3812)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "antizapret3"
+            directory.mkdir()
+            conf = directory / "antizapret3-phone-am.conf"
+            link = directory / "antizapret3-phone.vpn"
+            image = directory / "antizapret3-phone.conf.png"
+            conf.write_bytes(raw.encode())
+            uri = api["build_vpn_uri"](api["parse_conf"](raw), "phone") + "\n"
+            link.write_bytes(uri.encode())
+            api["tree"](Path(tmp), "--migrate-tree")
+            self.assertEqual(conf.read_bytes(), raw.encode())
+            self.assertEqual(link.read_bytes(), uri.encode())
+            def verify():
+                text = subprocess.check_output(["zbarimg", "--quiet", "--raw", image],
+                                               stderr=subprocess.DEVNULL, text=True)
+                self.assertIn(dns, text.splitlines())
+                saved = api["parse_conf"](raw)
+                decoded = api["parse_conf"](text)
+                self.assertEqual(decoded["interface"]["I1"], "<b 0x" + packet.hex().upper() + ">")
+                decoded["interface"]["I1"] = saved["interface"]["I1"]
+                self.assertEqual(decoded["interface"], saved["interface"])
+                self.assertEqual(decoded["peer"]["AllowedIPs"].split(","), routes)
+                decoded["peer"]["AllowedIPs"] = ", ".join(routes)
+                self.assertEqual(decoded["peer"], saved["peer"])
+            verify()
+            if importlib.util.find_spec("qrcode"):
+                with patch.dict(sys.modules, segno=None):
+                    self.assertTrue(api["write_qr"](raw, str(image)))
+                    verify()
+
     def test_large_uri(self):
         with tempfile.TemporaryDirectory() as root, patch.object(bot, "CLIENT_DIR", root), \
                 patch.object(bot.bot, "send_document", new_callable=AsyncMock) as send, \

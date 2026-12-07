@@ -91,6 +91,8 @@ class Exports(unittest.TestCase):
     def test_qr_roundtrip(self):
         raw = self.conf.replace("0.0.0.0/0, ::/0", ", ".join(f"10.0.{i}.0/24" for i in range(40)))
         compact = "".join(e.compact_segments(raw))
+        self.assertIn("DNS = 10.29.8.1, 10.29.8.1\n", compact)
+        self.assertIn("AllowedIPs = 0.0.0.0/0, ::/0\n", "".join(e.compact_segments(self.conf)))
         self.assertGreater(len(raw), 2953)
         self.assertEqual(e.parse_conf(raw)["interface"]["PrivateKey"], e.parse_conf(compact)["interface"]["PrivateKey"])
         self.assertEqual(e.parse_conf(raw)["awg"]["I1"].lower(), e.parse_conf(compact)["awg"]["I1"].lower())
