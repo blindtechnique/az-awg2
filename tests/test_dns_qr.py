@@ -97,9 +97,15 @@ class Exports(unittest.TestCase):
         if not importlib.util.find_spec("segno"):
             self.skipTest("segno unavailable")
         image = self.root / "qr.png"
-        self.assertTrue(e.write_qr(raw, str(image)))
-        if shutil.which("zbarimg"):
-            self.assertEqual(subprocess.check_output(["zbarimg", "--quiet", "--raw", str(image)]).decode().rstrip(), compact)
+        # TestA fits with original spacing. Only a larger profile needs compaction.
+        expected = raw.replace("abcdef01" * 300, "ABCDEF01" * 300)
+        padded = raw + "# " + "extra notes " * 200 + "\n"
+        for payload, decoded in ((raw, expected), (padded, compact)):
+            with self.subTest(compacted=payload == padded):
+                self.assertTrue(e.write_qr(payload, str(image)))
+                if shutil.which("zbarimg"):
+                    scanned = subprocess.check_output(["zbarimg", "--quiet", "--raw", str(image)])
+                    self.assertEqual(scanned.decode(), decoded + "\n")
         self.assertFalse(e.write_qr(raw * 4, str(image)))
         self.assertFalse(image.exists())
 
