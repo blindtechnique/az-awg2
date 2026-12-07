@@ -53,6 +53,11 @@ def lifecycle(tmp, install, args, ctl, run, fails, sessions, tcp):
         def links(*flags):
             return json.loads(run(ctl, "subscriptions", "secure", *flags))
         old = links()["happ"]
+        page = links("--page", "az")["page"]
+        html = run("curl", "-q", "-fsS", "--noproxy", "*", "--max-time", "5",
+                   "--resolve", f"{host}:19443:127.0.0.1", page)
+        assert old in html and "qrLibrary" in html and "/*@PAGE@*/" not in html
+        assert links("--happ", "both")["happ"] not in html
         mobile, = download(old)
         assert mobile == json.loads(run(ctl, "export", "secure", "--android", "happ"))
         assert "realitySettings" not in json.dumps(mobile)
@@ -63,6 +68,9 @@ def lifecycle(tmp, install, args, ctl, run, fails, sessions, tcp):
         run(ctl, "settings", "--confirm", ticket["nonce"], "--admin", "42")
         new = links()["happ"]
         assert old != new and download(old) == download(new) == [mobile]
+        html = run("curl", "-q", "-fsS", "--noproxy", "*", "--max-time", "5",
+                   "--resolve", f"{host}:19443:127.0.0.1", page)
+        assert new in html and old not in html
         assert before == invocation.read_text()
         run(ctl, "settings", "--port", str(tcp), "--xhttp-port", "25443", "--yes")
         assert len({links(flag)["happ"] for flag in ("--tcp", "--xhttp", "--xhttp-tls")}) == 3

@@ -206,7 +206,31 @@ class Response(BaseHTTPRequestHandler):
 
 
 class Feed(Response):
+    def send_page(self, page):
+        # No external scripts, fonts, analytics, remote QR service or referrers.
+        root = Path(__file__).resolve().parent
+        nonce = secrets.token_hex(16)
+        payload = json.dumps(page, ensure_ascii=True).replace("<", "\\u003c")
+        body = (root.joinpath("connect.html").read_text(encoding="utf-8")
+                .replace("@NONCE@", nonce)
+                .replace("/*@QR@*/", root.joinpath("lean-qr.js").read_text(encoding="utf-8"))
+                .replace("/*@PAGE@*/null", payload)).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
+        self.send_header("Content-Security-Policy", "default-src 'none'; img-src data:; base-uri 'none'; frame-ancestors 'none'; "
+                         f"form-action 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     def do_GET(self):
+        page = self.server.get("pages", {}).get(self.path)
+        if page and (not page["expires"] or page["expires"] > time.time()):
+            return self.send_page(page)
         item = self.server.get(self.path) if self.path.startswith("/") else None
         if (not item or item.get("target") not in (None, "happ", "v2rayng", "v2rayng-tun", "singbox", "vpn")
                 or (item["expires"] and item["expires"] <= time.time())):

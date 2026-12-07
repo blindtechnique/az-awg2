@@ -19,6 +19,7 @@ INBOUND = "clients"
 XHTTP = "clients-xhttp"
 TLS = "clients-tls"
 XHTTP_TARGETS = ("happ", "happ-az", "v2rayng", "v2rayng-tun")
+PAGE_KEYS = ("page-az", "page-both", "page-vpn")
 XHTTP_LINKS = tuple(prefix + t for prefix in ("xhttp-", "tls-")
                     for t in (*XHTTP_TARGETS, "v2rayng-both", "v2rayng-vpn"))
 MODES = ("az", "vpn")
@@ -188,7 +189,7 @@ def validate(c):
         # Older key rotations saved a NekoBox digest. Accept it on disk only.
         for target, digest in user.get("legacy_links", {}).items():
             require(target in ("happ", "happ-az", "v2rayng", "v2rayng-tun", "nekobox", "singbox", "vpn",
-                               *XHTTP_LINKS)
+                               *XHTTP_LINKS, *PAGE_KEYS)
                     and re.fullmatch("[a-f0-9]{64}", digest) and digest not in saved_links,
                     "Некорректный сохранённый адрес подписки")
             saved_links.add(digest)

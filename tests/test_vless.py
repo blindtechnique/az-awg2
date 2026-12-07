@@ -613,11 +613,50 @@ class Profiles(unittest.TestCase):
             m.FEED.write_text(json.dumps(data))
             self.assertNotIn("happ", m.subscriptions(c, "alice"))
 
+    def test_private_connection_pages(self):
+        c, user = self.c, self.u
+        def build():
+            return json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+        data = build()
+        paths = {s: m.mobile_path(c, user, "page-" + s) for s in ("az", "both", "vpn")}
+        self.assertEqual(set(data["pages"]), set(paths.values()))
+        for scope, path in paths.items():
+            rows = data["pages"][path]["choices"]
+            self.assertEqual({r[2] for r in rows}, {"az", "both", "vpn"} if scope == "both" else {scope})
+            self.assertNotIn(user["vpn"], str(rows))
+            self.assertNotIn(user["az"], str(rows))
+        page = data["pages"][paths["az"]]
+        self.assertEqual({r[0] for r in page["choices"]}, {"happ", "v2rayng", "singbox"})
+        self.assertNotIn(m.mobile_path(c, user, "happ"), str(page))
+        self.assertNotIn(m.mobile_path(c, user, "vpn"), str(page))
+        page["title"] = "</script><b>unsafe"
+        def fetch(method):
+            a, b = socket.socketpair()
+            with a, b:
+                b.sendall(f"{method} {paths['az']} HTTP/1.0\r\n\r\n".encode())
+                feed.Feed(a, ("127.0.0.1", 0), data)
+                a.shutdown(socket.SHUT_WR)
+                with b.makefile("rb") as response:
+                    return response.read()
+        headers, body = fetch("GET").split(b"\r\n\r\n", 1)
+        for expected in (b"200 OK", b"text/html", b"no-store", b"no-referrer", b"script-src 'nonce-"):
+            self.assertIn(expected, headers)
+        self.assertIn(b"qrLibrary", body)
+        self.assertNotIn(b"</script><b>unsafe", body)
+        self.assertNotIn(b"@NONCE@", body)
+        self.assertEqual(fetch("HEAD").split(b"\r\n\r\n", 1)[1], b"")
+        page["expires"] = 1
+        self.assertIn(b"404", fetch("GET"))
+        user["token"] = p.new_user()["token"]
+        self.assertTrue(set(paths.values()).isdisjoint(build()["pages"]))
+
     def test_creation_only_sends_az(self):
         msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), from_user=SimpleNamespace(id=42),
                               text="alice 7", answer=AsyncMock())
-        for links in ({"happ": "https://sub.example/az/limited"}, {}):
-            with patch.object(bot, "vl_call", AsyncMock(side_effect=[None, links])) as call, \
+        for links in ({"page": "https://sub.example/az/page"}, {"happ": "https://sub.example/az/limited"}, {}):
+            page = "page" in links
+            replies = [None, links] if page else [None, RuntimeError() if links else {}, links]
+            with patch.object(bot, "vl_call", AsyncMock(side_effect=replies)) as call, \
                     patch.object(bot, "vl_link", AsyncMock()) as link, \
                     patch.object(bot, "vl_send", AsyncMock()) as raw, patch.object(bot, "kb"), \
                     patch.object(bot, "menu_header", return_value="home"), \
@@ -630,10 +669,12 @@ class Profiles(unittest.TestCase):
                 state.clear.assert_awaited_once()
                 self.assertEqual(events[-2:], ["sent", "home"])
                 msg.answer.assert_awaited_with("home", parse_mode="HTML", reply_markup="keyboard")
-                self.assertEqual([x.args for x in call.await_args_list],
-                                 [("add", "alice", "--days", "7"), ("subscriptions", "alice", "--happ", "az")])
+                expected = [("add", "alice", "--days", "7"), ("subscriptions", "alice", "--page", "az")]
+                if not page:
+                    expected.append(("subscriptions", "alice", "--happ", "az"))
+                self.assertEqual([x.args for x in call.await_args_list], expected)
                 if links:
-                    self.assertEqual(link.await_args.args[-1], links["happ"])
+                    self.assertEqual(link.await_args.args[-1], links["page" if page else "happ"])
                     raw.assert_not_awaited()
                 else:
                     raw.assert_awaited_once_with(msg, "alice")
@@ -643,6 +684,7 @@ class Profiles(unittest.TestCase):
         msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), from_user=SimpleNamespace(id=42),
                               text="alice", answer=AsyncMock())
         with (patch.object(bot, "vl_call", AsyncMock()), patch.object(bot, "kb"),
+              patch.object(bot, "vl_page_link", AsyncMock(return_value=False)),
               patch.object(bot, "vl_happ", AsyncMock(side_effect=RuntimeError)),
               patch.object(bot, "menu_header", return_value="home"),
               patch.object(bot, "main_menu", return_value="keyboard")):
@@ -1316,7 +1358,8 @@ class Profiles(unittest.TestCase):
             self.assertEqual([a.args for a in call.await_args_list], [("list", "--all")] * 2)
 
     def test_client_card_returns_home_after_each_delivery(self):
-        for op in ("send", "sendvpn", "happ", "happfull", "v2rayng", "v2rayng-tun", "singbox", "vpnsub", "vpnlink"):
+        for op in ("send", "sendvpn", "happ", "happfull", "v2rayng", "v2rayng-tun", "singbox", "vpnsub", "vpnlink",
+                   "connect-az", "connect-both", "connect-vpn"):
             events = []
             msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42),
                                   answer=AsyncMock(side_effect=lambda text, **kw: events.append(text)))
@@ -1325,7 +1368,7 @@ class Profiles(unittest.TestCase):
             with (self.subTest(op=op), patch.object(bot, "vl_send", send),
                   patch.object(bot, "vl_link", send),
                   patch.object(bot, "vl_call", AsyncMock(side_effect=[
-                      {"alice": 0}, {"happ": "url", op: "url", "vpn": "sub", "link": "uri"}])) as call,
+                      {"alice": 0}, {"happ": "url", op: "url", "vpn": "sub", "link": "uri", "page": "url"}])) as call,
                   patch.object(bot, "menu_header", return_value="home"),
                   patch.object(bot, "main_menu", return_value="keyboard")):
                 state = AsyncMock()

@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Подключение VPN</title>
+<style nonce="@NONCE@">
+*{box-sizing:border-box}
+:root{--bg:#f1f5f9;--paper:#fff;--fg:#16253a;--dim:#50637a;--line:#d5dfe9;--brand:#135cbb;--soft:#e8f2ff;--button:#145dc1;--green:#08754b}
+@media(prefers-color-scheme:dark){:root{--bg:#101621;--paper:#192331;--fg:#f1f5fc;--dim:#adbed2;--line:#43546a;--brand:#90c4ff;--soft:#203c5c;--green:#77dbaf}}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif}
+main{max-width:530px;margin:auto;padding:clamp(14px,5vw,32px) 15px}
+header,footer{padding:0 5px}
+header{display:flex;align-items:center;gap:14px;margin-bottom:20px}
+.mark{flex:none;background:var(--button);color:white;border-radius:17px;padding:11px;display:flex}
+h1{font-size:clamp(21px,5.6vw,28px);line-height:1.2;overflow-wrap:anywhere;margin:3px 0}
+small,footer,p{font-size:14px;color:var(--dim)}
+small{font-weight:600}
+section{background:var(--paper);border:1px solid var(--line);border-radius:20px;padding:clamp(15px,4vw,25px)}
+dl{margin:0 0 20px;padding-bottom:18px;border-bottom:1px solid var(--line);font-size:14px}
+dl div{display:flex;justify-content:space-between;gap:10px;margin:4px 0}
+dt{color:var(--dim)}dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}
+progress{width:100%;height:10px;accent-color:var(--green)}
+label,.label{display:block;font-weight:600;margin:16px 0 7px}
+button,select,input,a{font:inherit;color:inherit}
+button,select,input,.open{border:1px solid var(--line);border-radius:11px;background:var(--paper);min-height:47px;padding:10px;width:100%}
+button,.open{cursor:pointer;font-weight:600}
+.row{display:flex;gap:7px;flex-wrap:wrap}
+.row button{flex:1 1 80px;padding:8px 5px;font-size:14px}
+button[aria-pressed=true]{color:var(--brand);background:var(--soft);border-color:var(--brand)}
+:focus-visible{outline:3px solid var(--brand);outline-offset:2px}
+.open{display:block;text-align:center;text-decoration:none;background:var(--button);color:#fff;border:0;margin:22px 0 10px;padding:13px}
+#qr{text-align:center;margin-top:16px}
+#code{width:min(100%,272px);height:auto;image-rendering:pixelated;border-radius:8px}
+p{margin:10px 0 0}
+footer{margin-top:16px}
+#status{color:var(--green)}
+#manual input{font-size:16px}
+[hidden]{display:none!important}
+</style>
+<main>
+<header>
+<div class="mark"><svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M16 2 28 7v8c0 7-5 12-12 15C9 27 4 22 4 15V7Z"/><path d="m10 16 4 4 8-9"/></svg></div>
+<div><small>Подключение VPN</small><h1 id="title">AntiZapret</h1></div>
+</header>
+<noscript>Включите JavaScript или запросите отдельную подписку у администратора.</noscript>
+<section id="panel" hidden>
+<dl>
+<div><dt>Доступ</dt><dd id="expires"></dd></div>
+<div><dt id="usageLabel">Трафик</dt><dd id="usage">Без лимита</dd></div>
+<progress id="meter" aria-label="Расход лимита" hidden></progress>
+</dl>
+<div class="label" id="appLabel">Приложение</div>
+<div class="row" id="apps" role="group" aria-labelledby="appLabel"></div>
+<label for="scope">Профили</label><select id="scope"></select>
+<label for="transport">Подключение</label><select id="transport"></select>
+<p id="hint"></p>
+<a class="open" id="open">Добавить подписку</a>
+<div class="row"><button id="copy">Скопировать ссылку</button><button id="toggle" aria-controls="qr" aria-expanded="false">Показать QR</button></div>
+<div id="status" role="status"></div>
+<div id="manual" hidden><label for="url">Ссылка для ручного импорта</label><input id="url" readonly></div>
+<div id="qr" hidden><img id="code" alt="QR-код выбранной подписки"><p id="scan"></p></div>
+<p id="help"></p>
+</section>
+<footer>Это личная ссылка. Каждый, у кого она есть, может пользоваться вашим доступом.</footer>
+</main>
+<script nonce="@NONCE@">
+const qrLibrary=(()=>{
+ const exports={}
+ /*@QR@*/
+ return exports
+})()
+</script>
+<script nonce="@NONCE@">
+(()=>{
+ const page=/*@PAGE@*/null
+ const el=id=>document.getElementById(id)
+ const appNames={happ:'Happ',v2rayng:'v2rayNG',singbox:'sing-box'}
+ const entries={tcp:'TCP REALITY',xhttp:'XHTTP REALITY',tls:'XHTTP TLS'}
+ const modes={az:'AntiZapret',both:'AntiZapret + полный VPN',vpn:'Только полный VPN'}
+ const hints={az:'Через VPN идут только выбранные сайты.',both:'В приложении можно переключаться между AntiZapret и полным VPN.',vpn:'Весь трафик внутри VPN идёт через сервер.'}
+ const unique=xs=>[...new Set(xs)]
+ const apps=Object.keys(appNames).filter(a=>page.choices.some(row=>row[0]===a))
+ let app=apps[0],scan='',revision=0
+ const entry=el('transport'),mode=el('scope')
+ el('title').textContent=page.title
+ el('expires').textContent=page.expires?'До '+new Date(page.expires*1000).toLocaleString('ru-RU',{dateStyle:'medium',timeStyle:'short'}):'Бессрочно'
+ function size(n){
+  let i=0
+  while(n>=1024&&i<4){n/=1024;i++}
+  return n.toLocaleString('ru-RU',{maximumFractionDigits:1})+' '+['Б','КБ','МБ','ГБ','ТБ'][i]
+ }
+ if(page.usage){
+  const {up,down,limit}=page.usage
+  el('usageLabel').textContent='Использовано'
+  el('usage').textContent=size(up+down)+' из '+size(limit)
+  el('meter').max=limit
+  el('meter').value=up+down
+  el('meter').hidden=false
+ }
+ function options(select,values,names,preferred){
+  select.replaceChildren(...values.map(v=>new Option(names[v],v)))
+  select.value=values.includes(preferred)?preferred:values[0]
+  select.disabled=values.length===1
+ }
+ function hideQR(){
+  el('qr').hidden=true
+  el('toggle').setAttribute('aria-expanded','false')
+  el('toggle').textContent='Показать QR'
+ }
+ function update(){
+  revision++
+  hideQR()
+  el('manual').hidden=true
+  el('status').textContent=''
+  const row=page.choices.find(([a,t,s])=>a===app&&t===entry.value&&s===mode.value)
+  const link=row[3]
+  let raw=link,deep
+  if(app==='singbox'){
+   deep=link
+   raw=new URL(link).searchParams.get('url')
+  }else if(app==='happ'){
+   deep='happ://add/'+raw
+  }else{
+   // v2rayNG 2.4.5 decodes the URL twice. Preserve the encoded group name.
+   deep='v2rayng://install-config?url='+encodeURIComponent(raw.replaceAll('%','%25'))
+  }
+  scan=app==='singbox'?deep:raw
+  el('url').value=raw
+  el('open').href=deep
+  el('open').textContent='Открыть в '+appNames[app]
+  el('hint').textContent=hints[mode.value]
+  el('scan').textContent='Отсканируйте код в '+appNames[app]+'.'
+  el('help').textContent=app==='singbox'?'Если приложение не открылось, создайте удалённый профиль по ссылке или отсканируйте QR.':'Если приложение не открылось, добавьте подписку по ссылке. После импорта обновите её в приложении.'
+ }
+ function chooseTransport(){
+  options(entry,page.choices.filter(([a,t,s])=>a===app&&s===mode.value).map(r=>r[1]),entries,entry.value)
+  update()
+ }
+ function chooseApp(a){
+  app=a
+  for(const b of el('apps').children)b.setAttribute('aria-pressed',String(b.value===a))
+  const scopes=unique(page.choices.filter(r=>r[0]===app).map(r=>r[2]))
+  options(mode,Object.keys(modes).filter(s=>scopes.includes(s)),modes,mode.value||'both')
+  chooseTransport()
+ }
+ for(const a of apps){
+  const b=document.createElement('button')
+  b.textContent=appNames[a];b.value=a;b.onclick=()=>chooseApp(a)
+  el('apps').append(b)
+ }
+ entry.onchange=update
+ mode.onchange=chooseTransport
+ el('copy').onclick=async()=>{
+  const current=revision
+  try{
+   await navigator.clipboard.writeText(el('url').value)
+   if(current===revision)el('status').textContent='Ссылка скопирована'
+  }catch{
+   if(current!==revision)return
+   el('manual').hidden=false;el('url').select()
+   el('status').textContent='Скопируйте выделенную ссылку'
+  }
+ }
+ el('toggle').onclick=()=>{
+  if(!el('qr').hidden){hideQR();return}
+  try{el('code').src=qrLibrary.generate(scan).toDataURL({scale:8,off:[255,255,255,255]})}
+  catch{el('status').textContent='QR недоступен. Скопируйте ссылку.';return}
+  el('qr').hidden=false
+  el('toggle').setAttribute('aria-expanded','true')
+  el('toggle').textContent='Скрыть QR'
+ }
+ chooseApp(app)
+ el('panel').hidden=false
+})()
+</script>

@@ -47,7 +47,7 @@ def build(tmp, case, *, xhttp=False):
             for directory, names in {
                 "tests": ("vless_lab.py", "vless_xhttp.py"),
                 "vless": ("profiles.py", "manage.py", "options.py", "feed.py", "network.py", "units.py",
-                          "subscription_port.py", "subscription-tls.conf.in"),
+                          "subscription_port.py", "subscription-tls.conf.in", "connect.html", "lean-qr.js"),
             }.items():
                 for name in names:
                     shutil.copyfile(ROOT / directory / name, context / name)

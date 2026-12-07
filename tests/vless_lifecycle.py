@@ -244,6 +244,8 @@ def exercise(tmp, ips, sessions, app_dns):
                 for scope in ("both", "vpn")]
     ng_pair, ng_vpn = [json.loads(get(k).split(b"\r\n\r\n", 1)[1]) for k in ng_links]
     assert ng_pair[1] == ng_vpn == dual["vpn"]
+    page = key_for(json.loads(run(ctl, "subscriptions", "dual", "--page", "both"))["page"])
+    assert b'"usage"' in get(page)
     assert ng_pair[0] == json.loads(get(key_for(urls["v2rayng"])).split(b"\r\n\r\n", 1)[1])
     login(mobile, True)
     login(plain["az"], True, download=True)
@@ -252,9 +254,11 @@ def exercise(tmp, ips, sessions, app_dns):
     run(ctl, "sync")
     assert b"404" in get(key) and b"404" in get(pair)
     assert all(b"404" in get(k) for k in ng_links)
+    assert b"404" in get(page)
     login(plain["az"], False)
     login(dual["vpn"], False)
     run(ctl, "reset-quota", "dual")
+    assert b"200 OK" in get(page)
     login(dual["vpn"], True)
     state_file = Path("/etc/antizapret-vless/state.json")
     expired = json.loads(state_file.read_text())

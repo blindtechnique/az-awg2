@@ -37,9 +37,9 @@ XR = CURRENT / "xray"
 SRC = Path(__file__).resolve().parent
 FILES = ("manage.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py", "upstream.py",
          "android_profile.py", "singbox.py", "options.py", "setup_vless.py",
-         "subscription_port.py", "subscription-tls.conf.in")
+         "subscription_port.py", "subscription-tls.conf.in", "connect.html", "lean-qr.js")
 SUBSCRIPTIONS = (*android_profile.TARGETS, "singbox")
-LINK_KEYS = (*SUBSCRIPTIONS, "happ-az", "vpn", *p.XHTTP_LINKS)
+LINK_KEYS = (*SUBSCRIPTIONS, "happ-az", "vpn", *p.XHTTP_LINKS, *p.PAGE_KEYS)
 CORE = "az-vless.service"
 NETWORK = "az-vless-net.service"
 ENTRY = "az-vless-entry.socket"
@@ -140,7 +140,7 @@ def mobile_path(c, user, target):
         secret = c.get("subscription_key", c["private"])
         key = hmac.digest(secret.encode(), message.encode(), "sha256").hex()
     # Existing nginx accepts bare 64-hex paths. The HMAC still binds the format.
-    if target in ("singbox", "vpn") or target.startswith(("xhttp-", "tls-")):
+    if target in ("singbox", "vpn", *p.PAGE_KEYS) or target.startswith(("xhttp-", "tls-")):
         return "/" + key
     prefix = "happ" if target == "happ-az" else target
     return "/" + prefix + "-" + key
@@ -181,6 +181,10 @@ def subscriptions(c, name, happ="az", *, vpn_only=False, xhttp=None, tls=False, 
     if not c["base"]:
         return {}
     published = json.loads(FEED.read_bytes())
+    return published_links(c, user, published, happ, vpn_only, xhttp, tls, v2rayng)
+
+
+def published_links(c, user, published, happ="az", vpn_only=False, xhttp=False, tls=False, v2rayng="az"):
     if v2rayng != "az":
         path = mobile_path(c, user, ("tls-" if tls else "xhttp-") + "v2rayng-" + v2rayng)
         if published.get(path, {}).get("scope") != v2rayng:
@@ -212,6 +216,61 @@ def subscriptions(c, name, happ="az", *, vpn_only=False, xhttp=None, tls=False, 
                 links[target] = ("sing-box://import-remote-profile?url=" + quote(links[target], safe="")
                                  + "#" + quote(p.titles(c)["az"], safe=""))
     return links
+
+
+def connection_pages(c, feed):
+    # Build the grant on the server. Never send a broader menu and hide it in JS.
+    transports = sorted(p.inputs(c), key=lambda key: key != p.primary(c))
+    pages = {}
+    for user in c["users"].values():
+        if not p.active(user):
+            continue
+        choices = []
+        for kind in transports:
+            opts = dict(xhttp=kind != "tcp", tls=kind == "tls")
+            def links(**kw):
+                return published_links(c, user, feed, **opts, **kw)
+
+            limited = links()
+            for app in ("happ", "v2rayng", "singbox"):
+                if app in limited:
+                    choices.append([app, kind, "az", limited[app]])
+            pair = links(happ="both").get("happ")
+            if pair:
+                choices.append(["happ", kind, "both", pair])
+            if kind == "tcp":
+                vpn = links(vpn_only=True).get("vpn")
+                if vpn:
+                    for app in ("happ", "v2rayng"):
+                        choices.append([app, kind, "vpn", vpn])
+            else:
+                for scope in ("both", "vpn"):
+                    link = links(v2rayng=scope).get("v2rayng")
+                    if link:
+                        choices.append(["v2rayng", kind, scope, link])
+        for scope in ("az", "both", "vpn"):
+            allowed = [row for row in choices if scope == "both" or row[2] == scope]
+            if not allowed or (scope == "both" and not any(row[2] == "both" for row in allowed)):
+                continue
+            page = dict(title=c.get("title") or urlsplit(c["base"]).hostname,
+                        expires=user["expires"], choices=allowed)
+            if "quota" in user:
+                page["usage"] = usage(user["quota"])
+            pages[mobile_path(c, user, "page-" + scope)] = page
+    feed.pop("pages", None)
+    if pages:
+        feed["pages"] = pages
+
+
+def page_link(c, name, scope):
+    user = c["users"][name]
+    p.require(p.active(user), "Срок истёк или исчерпан лимит трафика")
+    if not c["base"]:
+        return {}
+    path = mobile_path(c, user, "page-" + scope)
+    if path not in json.loads(FEED.read_bytes()).get("pages", {}):
+        return {}
+    return {"page": c["base"] + path}
 
 
 def mobile_feed(c, classic, feed):
@@ -334,6 +393,7 @@ def build(c, nets, binary, verify=True):
                 q = quotas.get(item.get("uid"))
                 if q:
                     item["usage"] = usage(q)
+            connection_pages(c, feed)
     return {SERVER: encode(server), FEED: encode(feed), STATE: encode(c),
             ETC / "resolv.conf": b"nameserver 1.1.1.1\nnameserver 9.9.9.9\n"}
 
@@ -1087,9 +1147,19 @@ def settings(c, a):
         if https is None:
             apply(target)
         else:
-            # Only the URL authority changes. Tokens, titles, feed, units and Xray stay identical.
+            # The page embeds absolute subscription URLs, including the HTTPS port.
             p.require(target == dict(c, base=target["base"]) and applied(c), "Сначала проверьте az-vless doctor")
-            subscription_port.publish(c, https, write, lambda: write(STATE, encode(target)))
+            def commit_port():
+                previous = FEED.read_bytes()
+                data = json.loads(previous)
+                connection_pages(target, data)
+                write(FEED, encode(data))
+                try:
+                    write(STATE, encode(target))
+                except BaseException:
+                    write(FEED, previous)
+                    raise
+            subscription_port.publish(c, https, write, commit_port)
         report["result"] = "Настройки сохранены."
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
@@ -1125,6 +1195,8 @@ def parser():
             transport.add_argument("--xhttp-tls", action="store_true", help="XHTTP с собственным сертификатом")
         if cmd == "subscriptions":
             scope = a.add_mutually_exclusive_group()
+            scope.add_argument("--page", choices=("az", "both", "vpn"),
+                               help="Страница подключения для всех включённых входов")
             scope.add_argument("--happ", choices=("az", "both"), default="az",
                                help="Happ выдаёт только AntiZapret. Для отдельной ссылки с полным VPN выберите both.")
             scope.add_argument("--vpn-only", action="store_true", help="Только полный VPN, подписка Base64 с одной ссылкой VLESS")
@@ -1291,6 +1363,7 @@ def main(a):
                               **{k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})))
     elif cmd == "list":
         print(json.dumps({n: dict(p.status(u), transport=p.transports(u), custom=list(u.get("transport", {})),
+                                  pages=bool(c["base"]),
                                   primary=p.primary(c), tcp=bool(c["port"]))
                           if a.all else u["expires"] for n, u in c["users"].items()
                           if a.all or p.active(u)}))
@@ -1300,6 +1373,10 @@ def main(a):
         else:
             print(json.dumps(counters()))
     elif cmd == "subscriptions":
+        if a.page:
+            p.require(a.xhttp is None and not a.xhttp_tls, "Страница уже включает все доступные транспорты")
+            print(json.dumps(page_link(c, a.name, a.page)))
+            return
         print(json.dumps(subscriptions(c, a.name, a.happ, vpn_only=a.vpn_only, xhttp=a.xhttp,
                                        tls=a.xhttp_tls, v2rayng=a.v2rayng)))
     elif cmd == "export":

@@ -1246,6 +1246,8 @@ async def vl_call(*args):
 async def vl_link(message, field, label, value):
     # Telegram keeps the copyable code span when the admin forwards the link.
     text = f"{label}\n<code>{html.escape(value)}</code>"
+    if field == "page":
+        text = f"{label}\n{html.escape(value)}"
     if field == "singbox":
         url = parse_qs(urlsplit(value).query)["url"][0]
         text = f"{label}\n<code>{html.escape(url)}</code>\n\nОтсканируйте QR-код или добавьте подписку по ссылке."
@@ -1260,6 +1262,17 @@ async def vl_link(message, field, label, value):
             await message.answer("QR недоступен. Ссылка отправлена выше.")
         else:
             await message.answer_photo(FSInputFile(str(path)), caption=label, protect_content=False)
+
+
+VL_PAGES = {"az": "AntiZapret", "both": "AntiZapret + полный VPN", "vpn": "Только полный VPN"}
+
+
+async def vl_page_link(message, name, scope):
+    links = await vl_call("subscriptions", name, "--page", scope)
+    if not links or not links.get("page"):
+        return False
+    await vl_link(message, "page", "Подключение · " + VL_PAGES[scope], links["page"])
+    return True
 
 
 async def vl_document(message, filename, profile):
@@ -1357,7 +1370,11 @@ async def vl_name(m: Message, state: FSMContext):
     await m.answer("Клиент создан. Полный VPN можно получить отдельно в карточке клиента.",
                    reply_markup=kb([[("Открыть клиента", "vl:user:" + parts[0])], back("vl:menu")]))
     try:
-        if not await vl_happ(m, parts[0]):
+        try:
+            sent = await vl_page_link(m, parts[0], "az")
+        except RuntimeError:
+            sent = False  # Older CLI without --page.
+        if not sent and not await vl_happ(m, parts[0]):
             await m.answer("Подписка Happ недоступна. Отправляю профиль AntiZapret.")
             await vl_send(m, parts[0])
     except (RuntimeError, ValueError, OSError):
@@ -1718,6 +1735,15 @@ async def vl_menu(c, state, action):
         if name not in users:
             return await show(c, "Клиент недоступен.", nav)
         info = users[name]
+        if op == "connect":
+            rows = [[(label, f"vl:connect-{scope}:{name}")] for scope, label in VL_PAGES.items()]
+            return await show(c, f"Подключение · {name}\nВыберите доступ для получателя ссылки.",
+                              kb(rows + [back("vl:user:" + name)]))
+        if op.startswith("connect-") and op[8:] in VL_PAGES:
+            if not await vl_page_link(c.message, name, op[8:]):
+                return await show(c, "Этот вариант недоступен. Проверьте HTTPS и включённые входы.",
+                                  kb([back("vl:connect:" + name)]))
+            return await vl_home(c.message)
         if op in ("renew", "quota"):
             await state.set_state(Flow.vless_access)
             await state.update_data(client=name, operation=op)
@@ -1808,6 +1834,8 @@ async def vl_menu(c, state, action):
         lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(info["expires"]))
                      if info["expires"] else "Без ограничения срока")
         rows = [] if reason else [[("📥 Скачать конфиг", "vl:download:" + name)]]
+        if not reason and info.get("pages"):
+            rows.insert(0, [("🔗 Страница подключения", "vl:connect:" + name)])
         if modern:
             rows.append([("⚙️ Настройки подключения", "vl:tls:" + name)])
             rows.append([("📅 Срок и продление", "vl:renew:" + name), ("📊 Лимит", "vl:quota:" + name)])
