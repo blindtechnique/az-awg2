@@ -15,7 +15,7 @@ header,footer{padding:0 5px}
 header{display:flex;align-items:center;gap:14px;margin-bottom:20px}
 .mark{flex:none;background:var(--button);color:white;border-radius:17px;padding:11px;display:flex}
 h1{font-size:clamp(21px,5.6vw,28px);line-height:1.2;overflow-wrap:anywhere;margin:3px 0}
-small,footer,p{font-size:14px;color:var(--dim)}
+small,footer,p{font-size:14px;color:var(--dim);overflow-wrap:anywhere}
 small{font-weight:600}
 section{background:var(--paper);border:1px solid var(--line);border-radius:20px;padding:clamp(15px,4vw,25px)}
 dl{margin:0 0 20px;padding-bottom:18px;border-bottom:1px solid var(--line);font-size:14px}
@@ -42,7 +42,7 @@ footer{margin-top:16px}
 <main>
 <header>
 <div class="mark"><svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M16 2 28 7v8c0 7-5 12-12 15C9 27 4 22 4 15V7Z"/><path d="m10 16 4 4 8-9"/></svg></div>
-<div><small>Подключение VPN</small><h1 id="title">AntiZapret</h1></div>
+<div><small>Подключение VPN</small><h1 id="title">AntiZapret</h1><small id="client" hidden></small></div>
 </header>
 <noscript>Включите JavaScript или запросите отдельную подписку у администратора.</noscript>
 <section id="panel" hidden>
@@ -85,6 +85,10 @@ const qrLibrary=(()=>{
  let app=apps[0],scan='',revision=0
  const entry=el('transport'),mode=el('scope')
  el('title').textContent=page.title
+ if(page.client){
+  el('client').textContent='Профиль · '+page.client
+  el('client').hidden=false
+ }
  el('expires').textContent=page.expires?'До '+new Date(page.expires*1000).toLocaleString('ru-RU',{dateStyle:'medium',timeStyle:'short'}):'Бессрочно'
  function size(n){
   let i=0

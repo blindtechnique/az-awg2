@@ -621,6 +621,7 @@ class Profiles(unittest.TestCase):
         paths = {s: m.mobile_path(c, user, "page-" + s) for s in ("az", "both", "vpn")}
         self.assertEqual(set(data["pages"]), set(paths.values()))
         for scope, path in paths.items():
+            self.assertEqual(data["pages"][path]["client"], "alice")
             rows = data["pages"][path]["choices"]
             self.assertEqual({r[2] for r in rows}, {"az", "both", "vpn"} if scope == "both" else {scope})
             self.assertNotIn(user["vpn"], str(rows))

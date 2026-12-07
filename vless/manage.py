@@ -222,7 +222,7 @@ def connection_pages(c, feed):
     # Build the grant on the server. Never send a broader menu and hide it in JS.
     transports = sorted(p.inputs(c), key=lambda key: key != p.primary(c))
     pages = {}
-    for user in c["users"].values():
+    for name, user in c["users"].items():
         if not p.active(user):
             continue
         choices = []
@@ -253,7 +253,7 @@ def connection_pages(c, feed):
             if not allowed or (scope == "both" and not any(row[2] == "both" for row in allowed)):
                 continue
             page = dict(title=c.get("title") or urlsplit(c["base"]).hostname,
-                        expires=user["expires"], choices=allowed)
+                        client=name, expires=user["expires"], choices=allowed)
             if "quota" in user:
                 page["usage"] = usage(user["quota"])
             pages[mobile_path(c, user, "page-" + scope)] = page
