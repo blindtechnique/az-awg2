@@ -22,9 +22,32 @@ def request(peer, op, **kwargs):
     return peer.stdout.readline().strip()
 
 
-def check_initial(exe, name):
+def scan_initial(packet):
+    """Feed the engine the I1 read from an actual oversized 3.1 QR."""
+    import runpy
+    export = runpy.run_path(str(Path(client_testa.__file__).with_name("awg-export.py")))
+    params = gen.generate(preset="high", random_trailers="on", disable_cookies="on")
+    block = client_testa.render(gen.to_interface_block(params), "testa", saved=["I1 = " + packet])
+    private, public, psk = (base64.b64encode(os.urandom(32)).decode() for _ in range(3))
+    text = (f"[Interface]\nPrivateKey = {private}\nAddress = 10.0.0.2/32\nDNS = 10.0.0.1\n"
+            f"MTU = 1280\n# awg-client-preset = testa\n{block}\n\n[Peer]\nPublicKey = {public}\n"
+            f"PresharedKey = {psk}\nEndpoint = vpn.example.org:785\nAllowedIPs = 10.0.0.0/24\n"
+            "PersistentKeepalive = 15\n")
+    assert len(text.encode()) > 2953
+    with tempfile.TemporaryDirectory() as tmp:
+        image = str(Path(tmp) / "client.png")
+        assert export["write_qr"](text, image)
+        scanned = subprocess.check_output(["zbarimg", "--quiet", "--raw", image],
+                                          stderr=subprocess.DEVNULL).removesuffix(b"\n").decode()
+    value, = [line.split(" = ", 1)[1] for line in scanned.splitlines() if line.startswith("I1 = ")]
+    assert scanned.replace(value, packet) == text
+    return value
+
+
+def check_initial(exe, name, from_qr=False):
     """Inspect the first datagram emitted by the engine, before the handshake."""
-    packet = client_testa.render("", name).split("I1 = ")[1]
+    original = client_testa.render("", name).split("I1 = ")[1]
+    packet = scan_initial(original) if from_qr else original
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
         sock.settimeout(4)
@@ -38,7 +61,7 @@ def check_initial(exe, name):
                 data = sock.recv(4096)
                 assert len(data) == {"testa": 1200, "testb": 128, "testc": 64}[name]
                 if name == "testa":
-                    assert data == bytes.fromhex(packet[5:-1])
+                    assert data == bytes.fromhex(original[5:-1])
                 if name == "testb":
                     assert data[2:13] == bytes.fromhex("858000010002000000003e")
                     assert data[13:75].isalnum()
@@ -174,6 +197,8 @@ if __name__ == '__main__':
         print("Client preset", name, flush=True)
         for old in (legacy, august, current):
             check_initial(old, name)
+            if name == "testa":
+                check_initial(old, name, from_qr=True)
         check(current, legacy, 'router', v2=True, client_preset=name)
         check(current, august, 'medium', 'on', 'on', client_preset=name)
         check(current, current, 'medium', 'on', 'on', client_preset=name)
