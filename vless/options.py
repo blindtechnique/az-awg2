@@ -178,14 +178,47 @@ def impact(old, c, a):
     return dict(restart=restart, confirm=bool(confirm), notes=notes)
 
 
-def check_sni(name):
+def check_sni(name, previous=()):
+    """Check the new target, then probe retained names on the same address."""
     p.hostname(name)
+    p.require(not name.replace(".", "").isdigit(), "Для SNI нужно доменное имя")
     ctx = ssl.create_default_context()
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.set_alpn_protocols(["h2", "http/1.1"])
-    with socket.create_connection((name, 443), timeout=6) as raw:
-        with ctx.wrap_socket(raw, server_hostname=name) as tls:
-            return tls.version()
+    ctx.set_alpn_protocols(["h2"])
+    ctx.set_ecdh_curve("X25519")
+
+    def probe(address, sni, timeout):
+        try:
+            with socket.create_connection((address, 443), timeout=timeout) as raw:
+                with ctx.wrap_socket(raw, server_hostname=sni) as tls:
+                    p.require(tls.selected_alpn_protocol() == "h2",
+                              f"Цель {name} не согласовала HTTP/2 для SNI {sni}")
+        except ssl.SSLCertVerificationError as exc:
+            raise ValueError(f"Сертификат цели {name} не прошёл проверку для {sni}: {exc.verify_message}") from exc
+        except ssl.SSLError as exc:
+            raise ValueError(f"Не удалось согласовать TLS 1.3, X25519 и HTTP/2 с {name} для {sni}: {exc.reason}") from exc
+        except OSError as exc:
+            raise ValueError(f"Цель REALITY {name}:443 недоступна для {sni}") from exc
+
+    # The VLESS namespace uses IPv4. Do not accept a successful IPv6-only probe.
+    try:
+        addresses = socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Не удалось получить IPv4 цели REALITY {name}") from exc
+    address = addresses[0][4][0]
+    probe(address, name, 6)
+    warnings = []
+    deadline = time.monotonic() + 6
+    for old in previous:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            warnings.append("Не все прежние SNI удалось проверить за отведённое время.")
+            break
+        try:
+            probe(address, old, remaining)
+        except ValueError as exc:
+            warnings.append(f"{exc}. Проверьте старые профили перед переходом.")
+    return dict(target=name, address=address, tls="TLS 1.3", alpn="h2", group="X25519", warnings=warnings)
 
 
 def certificate(c):

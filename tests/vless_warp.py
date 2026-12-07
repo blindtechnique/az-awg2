@@ -115,7 +115,16 @@ socketserver.ThreadingTCPServer(('93.184.216.34',8080),Echo).serve_forever()
         missing = json.loads(run(ctl, "doctor"))["warp"]["policies"][0]
         assert not missing["default_devices"] and not missing["route_and_nat"]
         fails(ctl, "doctor", "--require-warp-route", "az")
+        # A failed diagnostic does not enforce routing. Observe a fresh request
+        # on the ordinary uplink, then verify the original path after recovery.
+        login(profiles["az"], "warp.test")
+        login(profiles["vpn"])
+        for exchange in sessions:
+            exchange()
         run("ip", "route", "add", *route)
+        login(profiles["az"], "warp.test", "172.16.0.2")
+        assert Path("/tmp/vl-units/invocation").read_text() == before
+        print(backend, "AZ WARP route removed: WAN fallback confirmed, restored: WARP", flush=True)
         print(backend, "marked AZ via WARP SNAT, ordinary AZ and VPN via WAN, AWG intact", flush=True)
 
     def check_vpn_policy():
@@ -150,6 +159,15 @@ socketserver.ThreadingTCPServer(('93.184.216.34',8080),Echo).serve_forever()
                 time.sleep(.05)
             run(*probe)
             login(profiles["vpn"], source="172.16.0.2")
+            run("ip", "route", "del", *default)
+            try:
+                fails(ctl, "doctor", "--require-warp-route", "vpn")
+                login(profiles["vpn"])
+                login(profiles["az"], "warp.test", "172.16.0.2")
+            finally:
+                run("ip", "route", "add", *default)
+            login(profiles["vpn"], source="172.16.0.2")
+            print("VPN WARP route removed: WAN fallback confirmed, restored: WARP", flush=True)
             login(profiles["az"], "warp.test", "172.16.0.2")
             login(profiles["az"])
             for exchange in sessions:

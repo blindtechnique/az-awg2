@@ -19,8 +19,8 @@ import profiles as p
 import probe
 
 
-def run(*args):
-    return sp.check_output(args, text=True, timeout=25).strip()
+def run(*args, timeout=25):
+    return sp.check_output(args, text=True, timeout=timeout).strip()
 
 
 @contextlib.contextmanager
@@ -68,26 +68,26 @@ def phone(az, phase):
     pool = ipaddress.ip_network(next(s["inet4_range"] for s in
         json.loads(Path("remote.json").read_bytes())["dns"]["servers"] if s["type"] == "fakeip"))
     saved = Path("phone-cache.json")
-    if phase in ("offline", "silent"):
-        # Underlying DNS deliberately knows this name. A fallback would expose
-        # the request to a reachable direct server during either outage.
-        assert fetch("93.184.216.35") == "192.0.2.2"
-        addr, = probe.addresses(probe.lookup("0.0.0.0", "172.19.0.2", "fallback.test", False))
+
+    def lookup(name):
+        addr, = probe.addresses(probe.lookup("0.0.0.0", "172.19.0.2", name, False))
         assert addr in pool
-        start = time.monotonic()
-        try:
-            fetch(addr, timeout=20)
-        except sp.CalledProcessError as exc:
-            if phase == "silent":
-                elapsed = time.monotonic() - start
-                assert exc.returncode != 28 and elapsed >= 9, (exc.returncode, elapsed)
-                print(f"Silent AZ DNS timed out after {elapsed:.1f}s", flush=True)
-            Path("offline-ip").write_text(str(addr))
-            print("sing-box unavailable AZ resolver did not fall back to direct", flush=True)
-            return
-        raise AssertionError("unexpected HTTP response with AZ DNS unavailable")
+        return str(addr)
+
+    if phase == "prime":
+        assert fetch(lookup("warm.test")) == "192.0.2.2"
+        return
+    if phase in ("offline", "silent"):
+        from vless_dns_outage import outage
+        addresses, results = outage("sing-box " + phase, lookup, "192.0.2.2", socks=False)
+        if phase == "silent":
+            code, _, elapsed = results["protected"]
+            assert code != 28 and elapsed >= 9, (code, elapsed)
+        Path("offline-ip").write_text(json.dumps(addresses))
+        return
     if phase == "restored":
-        addr = Path("offline-ip").read_text()
+        addresses = json.loads(Path("offline-ip").read_text())
+        addr = addresses["protected"]
         for attempt in range(3):
             try:
                 source = fetch(addr)
@@ -97,7 +97,8 @@ def phone(az, phase):
                 time.sleep(1)
             else:
                 assert source == az, source
-                print("Recovered the same FakeIP through AZ without restarting sing-box", flush=True)
+                assert fetch(addresses["cold"]) == "192.0.2.2"
+                print("Recovered both original FakeIPs without restarting sing-box", flush=True)
                 return
     if phase == "reconnect":
         for ip, source in json.loads(saved.read_text()).items():
@@ -141,8 +142,11 @@ def exercise(binary, c, u, nets):
         etc.mkdir(parents=True, exist_ok=True)
         (etc / "resolv.conf").write_text("nameserver 192.0.2.1\n")
         c = dict(c, host="entry.test", base="https://sub.test/az")
+        log = Path("isp-dns.log").resolve()
         with service("dnsmasq", "-k", "--no-resolv", "--no-hosts", "--bind-interfaces",
+                     "--user=root", "--log-queries", "--log-facility=" + str(log),
                      "--interface=sb-gw", "--except-interface=lo", "--address=/entry.test/192.0.2.1",
+                     "--address=/direct.test/93.184.216.35",
                      "--address=/fallback.test/93.184.216.35"), \
              service("systemd-socket-activate", "-l", "192.0.2.1:443",
                      "/usr/lib/systemd/systemd-socket-proxyd", "127.0.0.1:443"):
@@ -176,9 +180,10 @@ def exercise(binary, c, u, nets):
                         raise TimeoutError("sing-box TUN")
                     probe_cmd = [*ns, "python3", "-B", str(Path(__file__).resolve()), p.addr(c, "az")]
                     if phase in ("offline", "silent"):
+                        run(*probe_cmd, "prime")
                         run(*where, "iptables", "-I", *outage)
                         try:
-                            print(run(*probe_cmd, phase), flush=True)
+                            print(run(*probe_cmd, phase, timeout=35), flush=True)
                             if phase == "silent":
                                 counts = run("iptables", "-nvxL", "INPUT", "1")
                                 assert int(counts.splitlines()[-1].split()[0]) > 0, counts
@@ -188,6 +193,17 @@ def exercise(binary, c, u, nets):
                         assert proc.poll() is None
                     else:
                         print(run(*probe_cmd, phase), flush=True)
+            # The device may look up its entry, but no application name should
+            # reach the ISP. Only after checking the log, query it as a control.
+            queries = [line for line in log.read_text().splitlines() if "query[" in line]
+            assert any("entry.test" in line for line in queries), queries
+            assert not any(name in line for line in queries for name in
+                           ("cold.direct.test", "fallback.test", "warm.test", "blocked.test")), queries
+            for name in ("cold.direct.test", "fallback.test"):
+                answer, = probe.addresses(probe.lookup("192.0.2.1", "192.0.2.1", name, False))
+                assert str(answer) == "93.184.216.35"
+            print("No application lookup at ISP during outages. Control DNS gives the same direct IP "
+                  "for names that require opposite routes.", flush=True)
     finally:
         run("ip", "netns", "del", "sb-phone")
 

@@ -601,6 +601,54 @@ def withdrawn(old, new):
                       (not user["expires"] or new["users"][name]["expires"] < user["expires"])))
 
 
+def restores_client(current, restored, name, user):
+    old = current["users"].get(name)
+    if not old or not p.active(old):
+        return True
+    if any(user[k] != old[k] for k in ("az", "vpn", "token")):
+        return True
+    if old["expires"] and (not user["expires"] or user["expires"] > old["expires"]):
+        return True
+    if not restored["base"]:
+        return False
+    return current["base"] != restored["base"] or any(
+        mobile_path(restored, user, t) != mobile_path(current, old, t)
+        for t in (*SUBSCRIPTIONS, "happ-az", "vpn"))
+
+
+def restore_report(current, restored):
+    """Compare effective access, including derived URLs. Never print credentials."""
+    shared = []
+    if current:
+        if current["private"] != restored["private"]:
+            shared.append("ключ REALITY")
+        if set(p.short_ids(restored)) - set(p.short_ids(current)):
+            shared.append("Short ID")
+        if set(p.listeners(restored)) - set(p.listeners(current)):
+            shared.append("порты")
+        if {restored["sni"], *restored.get("old_sni", [])} - {current["sni"], *current.get("old_sni", [])}:
+            shared.append("SNI")
+    elif restored["users"]:
+        shared.append("нет текущего состояния для сравнения")
+
+    grants = [name for name, user in restored["users"].items()
+              if p.active(user) and (shared or restores_client(current, restored, name, user))]
+    return dict(withdraw=withdrawn(current, restored) if current else [],
+                grant_or_restore=sorted(grants), server_changes=shared)
+
+
+def review_restore(current, restored, args):
+    report = restore_report(current, restored)
+    if report["grant_or_restore"] or report["server_changes"]:
+        report["warning"] = ("Архив может вернуть доступ по отозванным ссылкам, UUID или ключам REALITY. "
+                             "Проверьте список клиентов и изменения сервера. "
+                             "Для подтверждения добавьте --accept-clients.")
+    print(json.dumps(report, ensure_ascii=False), file=sys.stderr, flush=True)
+    p.require("warning" not in report or args.plan or args.accept_clients,
+              "Восстановление не выполнено. Сначала проверьте --plan.")
+    return report
+
+
 def apply(c, release=None, fresh=False, recovering=False, periodic=False):
     old = None if fresh or recovering else read()
     if not fresh and not recovering:
@@ -846,10 +894,11 @@ def settings(c, a):
         report["certificate"] = options.certificate(c)
     elif target != c or a.rotate_keys:
         if target["sni"] != c["sni"]:
-            options.check_sni(target["sni"])
+            report["target_check"] = options.check_sni(target["sni"], target.get("old_sni", []))
         nets = net.discover(target, check_port=set(p.listeners(target)) - set(p.listeners(c)))
         build(target, nets, XR)
         report.update(options.impact(c, target, a))
+        report["notes"].extend(report.get("target_check", {}).get("warnings", []))
     else:
         print(json.dumps(report))
         return
@@ -892,6 +941,7 @@ def parser():
             options.arguments(a, install=cmd == "install")
         if cmd == "install":
             a.add_argument("--restore", type=Path)
+            a.add_argument("--accept-clients", action="store_true", help="Подтвердить возврат доступа из архива")
             a.add_argument("--download", action="store_true", help="Скачать проверенный Xray для Linux amd64")
     for cmd in ("add", "delete", "export", "subscriptions", "rotate", "renew", "quota", "reset-quota", "transport"):
         a = sub.add_parser(cmd)
@@ -917,6 +967,7 @@ def parser():
         if cmd == "restore":
             a.add_argument("--plan", action="store_true")
             a.add_argument("--active-only", action="store_true")
+            a.add_argument("--accept-clients", action="store_true", help="Подтвердить возврат доступа из архива")
     a = sub.add_parser("prepare")
     a.add_argument("action", choices=("delete", "rotate", "renew", "quota", "reset-quota", "transport"))
     a.add_argument("name")
@@ -964,6 +1015,15 @@ def main(a):
             options.key_schedule(c, a.key_days or 0, int(time.time()))
         report = {}
         net.discover(c, fresh=not a.restore, check_port=True, report=report if a.plan else None)
+        if a.restore:
+            # Disaster recovery must still work during DNS or upstream outages.
+            previous = None
+            if STATE.exists():
+                with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                    previous = read()
+            report["restore"] = review_restore(previous, c, a)
+        else:
+            report["target_check"] = options.check_sni(c["sni"])
         if a.plan:
             report.update({k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})
             report.update(options.defaults(c), happ_flags=options.flags(c), update_hours=c.get("update_hours", 6), titles=p.titles(dict(c, base=c.get("base", a.base))), sid_days=c.get("sid_days", 0), key_days=c.get("key_days", 0), download=a.download)
@@ -1023,8 +1083,7 @@ def main(a):
             current = c["users"].get(name, {})
             if "quota" in current and all(current[k] == user[k] for k in p.MODES):
                 user["quota"] = current["quota"]
-        summary = dict(withdraw=withdrawn(c, restored), grant_or_restore=withdrawn(restored, c))
-        print(json.dumps(summary), file=sys.stderr)
+        review_restore(c, restored, a)
         nets = net.discover(restored, check_port=set(p.listeners(restored)) - set(p.listeners(c)))
         build(restored, nets, XR)
         if a.plan:

@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import shutil
 import socket
+import sqlite3
 import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -71,7 +72,7 @@ def exercise(tmp, ips, sessions, app_dns):
     src.parent.mkdir(exist_ok=True)
     src.write_text(ips.read_text())
     with open("/etc/hosts", "a") as hosts:
-        hosts.write("\n93.184.216.34 lab.test\n93.184.216.1 vpn.example\n")
+        hosts.write("\n93.184.216.34 lab.test wrong-cert.test blocked.test\n93.184.216.1 vpn.example\n")
     shim = tmp / "systemctl"
     shim.write_text(SYSTEMCTL)
     shim.chmod(0o755)
@@ -89,7 +90,7 @@ def exercise(tmp, ips, sessions, app_dns):
         result = subprocess.run(cmd, capture_output=True)
         assert result.returncode != 0, cmd[:2]
 
-    def login(profile, allowed, target=None, expected_source=None, public_port=None):
+    def login(profile, allowed, target=None, expected_source=None, public_port=None, *, download=False):
         cfg = json.loads(json.dumps(profile))
         settings = json.loads(run(ctl, "settings"))
         import ipaddress
@@ -127,19 +128,24 @@ def exercise(tmp, ips, sessions, app_dns):
                     target = str(address)
                 response = subprocess.run(["curl", "-fsS", "--max-time", "15" if allowed else "3",
                                            "--noproxy", "", "--socks5-hostname", "127.0.0.1:10811",
-                                           f"http://{target}:8080/"], capture_output=True)
+                                           f"http://{target}:8080/" + ("quota" if download else "")], capture_output=True)
                 if proc.poll() is not None or (response.returncode == 0) != allowed:
                     for log_path in (tmp / "client-test.log", Path("/tmp/vl-xray-log")):
                         print(log_path.read_text()[-2400:], flush=True)
                     raise AssertionError(response.stderr)
                 if allowed:
                     assert response.stdout.decode().strip() == expected_source
+                    if download:
+                        assert len(response.stdout) == 600 * 1024
             finally:
                 proc.terminate()
 
     import vless_warp
     with vless_warp.legacy_mapping(run):
+        fails(*install, *opts, "--sni", "wrong-cert.test", *args)
+        assert not Path(ctl).exists()
         plan = json.loads(run(*install, *opts, "--plan"))
+        assert plan["target_check"]["alpn"] == "h2"
         assert plan["backend"] == "iptables-chain" and not Path(ctl).exists()
         run(*install, *opts, *args)
         assert json.loads(run(ctl, "doctor"))["backend"] == "iptables-chain"
@@ -165,6 +171,11 @@ def exercise(tmp, ips, sessions, app_dns):
     assert reserve.read_bytes() == wanted
     first = json.loads(run(ctl, "export", "alice"))
     before_export = invocation.read_text()
+    run(ctl, "settings", "--sni", "blocked.test", "--plan")
+    fails(ctl, "settings", "--sni", "wrong-cert.test", "--yes")
+    assert json.loads(run(ctl, "settings"))["sni"] == "lab.test"
+    assert invocation.read_text() == before_export
+    print("Valid SNI accepted in preview, mismatched certificate rejected without restart", flush=True)
     for target in ("v2rayng", "happ", "v2rayng-tun"):
         mobile = json.loads(run(ctl, "export", "alice", "--android", target))
         assert mobile["outbounds"][0] == first["az"]["outbounds"][0]
@@ -314,29 +325,76 @@ def exercise(tmp, ips, sessions, app_dns):
                             ping()
 
                     exchange()
-                    run(ctl, "add", "Bob")
+                    from vless_bot_lab import confirm
+                    # Install the real optional history writer only for this scenario.
+                    writer = Path("/opt/antizapret-awg/awg_stats.py")
+                    writer.parent.mkdir(exist_ok=True)
+                    assert not writer.exists()
+                    shutil.copyfile(root / "overlay/bin/awg_stats.py", writer)
+
+                    def history():
+                        run(ctl, "stats", "--record")
+                        with sqlite3.connect(writer.parent / "stats.db") as db:
+                            return dict(db.execute(
+                                "SELECT mode, sum(up+down) FROM vless_daily JOIN vless_clients USING(identity) "
+                                "WHERE name='Bob' GROUP BY mode"))
+
+                    run(ctl, "add", "Bob", "--days", "1")
+
+                    def bob():
+                        return json.loads(run(ctl, "list", "--all"))["Bob"]
+
+                    expiry = bob()["expires"]
+                    confirm("renew", "Bob", "2")
+                    assert bob()["expires"] == expiry + 2 * 86400
+                    confirm("settls", "Bob:happ:safari:on")
+                    assert bob()["transport"]["happ"] == ["safari", True]
                     exchange()
                     other = json.loads(run(ctl, "export", "Bob"))
                     login(other["az"], True)
                     login(other["vpn"], True)
                     old_url = urlsplit(other["subscription"]).path.split("/")[-1]
-                    run(ctl, "quota", "Bob", "1B")
-                    assert b"total=1" in get(old_url, "HEAD")
-                    login(other["vpn"], True)
+                    links = [old_url]
+                    for args in ((), ("--happ", "both"), ("--vpn-only",)):
+                        for url in json.loads(run(ctl, "subscriptions", "Bob", *args)).values():
+                            if url.startswith("sing-box://"):
+                                url, = parse_qs(urlsplit(url).query)["url"]
+                            links.append(urlsplit(url).path.split("/")[-1])
+                    saved = {key: get(key).split(b"\r\n\r\n", 1)[1] for key in set(links)}
+                    assert len(saved) == 7
+                    confirm("quota", "Bob", "0,001")
+                    assert b"total=1073742" in get(old_url, "HEAD")
+                    login(other["az"], True, download=True)
                     run(ctl, "sync")
-                    info = json.loads(run(ctl, "list", "--all"))["Bob"]
-                    assert info["exhausted"] and info["up"] + info["down"] > 0
-                    assert b"404" in get(old_url)
+                    partial = bob()
+                    assert 600 * 1024 <= partial["down"] < partial["limit"] and not partial["exhausted"]
+                    exchange()
+                    login(other["vpn"], True, download=True)
+                    run(ctl, "sync")
+                    info = bob()
+                    assert info["exhausted"] and info["down"] >= 1200 * 1024 and info["up"] > 0
+                    recorded = history()
+                    assert all(recorded[mode] >= 600 * 1024 for mode in ("az", "vpn"))
+                    assert all(b"404" in get(key).splitlines()[0] for key in saved)
                     login(other["vpn"], False)
                     login(other["az"], False)
                     exchange()
-                    run(ctl, "renew", "Bob", "7")
+                    confirm("renew", "Bob", "7")
+                    assert bob()["expires"] == expiry + 9 * 86400 and bob()["exhausted"]
                     assert b"404" in get(old_url)
-                    ticket = json.loads(run(ctl, "prepare", "reset-quota", "Bob", "42"))
-                    run(ctl, "confirm", ticket, "42")
-                    assert b"200 OK" in get(old_url)
-                    run(ctl, "quota", "Bob", "0")
+                    confirm("reset-quota", "Bob")
+                    assert bob()["up"] == bob()["down"] == 0
+                    assert history() == recorded
+                    assert bob()["transport"]["happ"] == ["safari", True]
+                    print("Quota reset retained both lifetime totals and personal TLS settings", flush=True)
+                    for key, body in saved.items():
+                        header, restored = get(key).split(b"\r\n\r\n", 1)
+                        assert b"200 OK" in header and restored == body
                     login(other["az"], True)
+                    login(other["vpn"], True)
+                    confirm("quota", "Bob", "0")
+                    assert not bob()["limit"]
+                    print("Bot renewal, combined AZ/VPN quota, suspension and all seven original links OK", flush=True)
                     exchange()
                     run(ctl, "rotate", "Bob")
                     exchange()
@@ -348,6 +406,8 @@ def exercise(tmp, ips, sessions, app_dns):
                     assert first == json.loads(run(ctl, "export", "alice"))
                     run(ctl, "add", "temporary")
                     temp = json.loads(run(ctl, "export", "temporary"))
+                    temp_key = urlsplit(temp["subscription"]).path.rsplit("/", 1)[1]
+                    assert b"200 OK" in get(temp_key, "HEAD")
                     state = Path("/etc/antizapret-vless/state.json")
                     expired = json.loads(state.read_bytes())
                     expired["users"]["temporary"]["expires"] = 1
@@ -355,12 +415,20 @@ def exercise(tmp, ips, sessions, app_dns):
                     run(ctl, "sync")
                     assert "temporary" not in json.loads(run(ctl, "list"))
                     assert json.loads(run(ctl, "list", "--all"))["temporary"]["expired"]
+                    assert b"404" in get(temp_key, "HEAD")
                     login(temp["az"], False)
-                    ticket = json.loads(run(ctl, "prepare", "renew", "temporary", "42", "7"))
-                    run(ctl, "confirm", ticket, "42")
+                    login(temp["vpn"], False)
+                    exchange()
+                    confirm("renew", "temporary", "7")
+                    until = json.loads(run(ctl, "list"))["temporary"]
+                    assert 7 * 86400 - 60 < until - time.time() <= 7 * 86400
                     assert json.loads(run(ctl, "export", "temporary")) == temp
+                    assert b"200 OK" in get(temp_key, "HEAD")
                     login(temp["az"], True)
+                    login(temp["vpn"], True)
+                    print("Expired client renewed through the bot with original credentials and URL", flush=True)
                     run(ctl, "delete", "temporary")
+                    writer.unlink()
                     run(ctl, "doctor")
                     exchange()
             finally:
@@ -370,6 +438,10 @@ def exercise(tmp, ips, sessions, app_dns):
     fails("ip", "netns", "exec", "az-vless", "setpriv", "--reuid=nobody", "--regid=nogroup",
           "--clear-groups", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1',10085),1)")
     continuity(vpn)
+    log = Path("/tmp/vl-xray-log").read_text()
+    assert "email: alice@" not in log and "email: Bob@" not in log
+    assert "accepted tcp:" not in log and "accepted udp:" not in log
+    print("No access records in Xray output, traffic history and quotas verified", flush=True)
     print("Hot add, rotate, sync and delete preserved a single VLESS TCP stream and both routes", flush=True)
 
     backup = tmp / "backup.json"
@@ -377,6 +449,12 @@ def exercise(tmp, ips, sessions, app_dns):
     assert backup.stat().st_mode & 0o777 == 0o600
     run(ctl, "rotate", "alice")
     assert b"404" in get()
+    preview = subprocess.run([ctl, "restore", backup, "--plan"], capture_output=True, text=True, check=True)
+    risk = json.loads(preview.stderr)
+    assert risk["grant_or_restore"] == ["alice"] and "--accept-clients" in risk["warning"]
+    assert token not in preview.stderr
+    fails(ctl, "restore", backup)
+    assert b"404" in get() and invocation.read_text() == before_export
     assert all(b"404" in get(key) for key in keys.values())
     assert b"404" in get(full_key)
     assert b"404" in get(only)
@@ -388,8 +466,13 @@ def exercise(tmp, ips, sessions, app_dns):
     assert json.loads(run(ctl, "list")) == {}
     run(ctl, "restore", backup, "--plan")
     assert json.loads(run(ctl, "list")) == {}
-    run(ctl, "restore", backup)
+    fails(ctl, "restore", backup)
+    assert json.loads(run(ctl, "list")) == {}
+    run(ctl, "restore", backup, "--accept-clients")
+    run(ctl, "restore", backup)  # identical access needs no confirmation
     assert first == json.loads(run(ctl, "export", "alice"))
+    assert b"200 OK" in get(token, "HEAD")
+    print("Full restore also restores the former subscription token", flush=True)
     broken = json.loads(backup.read_text())
     broken["public"] = "B"*43
     bad = tmp / "bad.json"
@@ -445,7 +528,7 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     login(control, True)
     login(first["vpn"], False)
     print("SIGKILL recovery rejected the revoked UUID and accepted the control UUID", flush=True)
-    run(ctl, "restore", backup)
+    run(ctl, "restore", backup, "--accept-clients")
     src.write_text(src.read_text() + ", 93.184.216.35/32")
     run(ctl, "sync")
     assert "93.184.216.35/32" in run(ctl, "export", "alice")
@@ -631,7 +714,7 @@ m.main(m.parser().parse_args(['delete', 'alice']))
             login(previous["vpn"], True)
             run(ctl, "remove")
             print("Pre-transit alpha upgraded without changing credentials", flush=True)
-    run(*install, "--restore", backup, *args)
+    run(*install, "--restore", backup, "--accept-clients", *args)
     run(ctl, "doctor")
     # The live route list gained a /32 after the backup. Compare against
     # the export with that route, then connect with the older saved profiles.

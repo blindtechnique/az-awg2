@@ -61,7 +61,6 @@ def install():
     cmd = [sys.executable, str(ROOT / "manage.py"), "install", "--download",
            "--host", host, "--port", port, "--sni", sni, *extra]
     subprocess.run([*cmd, "--plan"], check=True)
-    print("Проверка SNI", sni, options.check_sni(sni))
     try:
         ipaddress.ip_address(host)
         domain = ""

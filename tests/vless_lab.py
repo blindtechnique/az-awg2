@@ -145,6 +145,31 @@ while True:
             cli.wait()
 
 
+def xray_outage(c, target, pool, phase):
+    from vless_dns_outage import outage
+
+    def lookup(name):
+        addr, = app_dns(name)
+        assert addr in pool
+        return str(addr)
+
+    assert fetch(lookup("warm.test")) == "93.184.216.1"
+    if phase == "offline":
+        rule = ["OUTPUT", "-d", "127.0.0.1", "-p", "tcp", "--dport", "443", "-j", "REJECT"]
+    else:
+        rule = ["INPUT", "-s", p.addr(c, "az"), "-p", "udp", "--dport", "53", "-j", "DROP"]
+    n.run("iptables", "-I", *rule)
+    try:
+        addresses, _ = outage(target + " " + phase, lookup, "93.184.216.1", socks=True)
+        counts = n.run("iptables", "-nvxL", rule[0], "1")
+        assert int(counts.splitlines()[-1].split()[0]) > 0, counts
+    finally:
+        n.run("iptables", "-D", *rule)
+    assert fetch(addresses["cold"]) == "93.184.216.1"
+    assert fetch(addresses["protected"]) == p.addr(c, "az")
+    print(target, "recovered both original FakeIPs", flush=True)
+
+
 def android_checks(c, u, nets):
     classic = p.client(c, u, "az", nets)
     for target in android_profile.TARGETS:
@@ -173,6 +198,8 @@ def android_checks(c, u, nets):
             assert fetch(str(direct)) == "93.184.216.1"
             assert udp_echo(str(blocked)) == p.addr(c, "az")
             assert udp_echo(str(direct)) == "93.184.216.1"
+            if target != "v2rayng-tun":
+                xray_outage(c, target, pool, "silent" if target == "happ" else "offline")
             if target == "happ":
                 for domain, source in (("blocked.test", p.addr(c, "az")), ("direct.test", "93.184.216.1")):
                     assert n.run("curl", "-fsS", "--max-time", "15", "--noproxy", "",
@@ -296,6 +323,8 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 class Echo(BaseHTTPRequestHandler):
     def do_GET(self):
         body = self.client_address[0].encode()
+        if self.path == "/quota":
+            body = body.ljust(600 * 1024)
         if self.path == "/hold":
             self.protocol_version = "HTTP/1.1"
             self.close_connection = False
@@ -322,8 +351,11 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     while True:
         query, peer = s.recvfrom(4096)
         end = query.index(bytes([0]), 12) + 5
-        if query[12:end] != bytes.fromhex('04736c6f7704746573740000010001'):
+        suffix = bytes([4]) + b'slow' + bytes([4]) + b'test' + bytes([0, 0, 1, 0, 1])
+        if query[12:end] not in (suffix, bytes([5]) + b'short' + suffix):
             continue
+        if query[12:end] != suffix:
+            open('short-query-received', 'w').close()
         time.sleep(4.5)
         header = query[:2] + bytes.fromhex('81800001000100000000')
         answer = bytes.fromhex('c00c00010001') + struct.pack('!IH', 0, 4) + socket.inet_aton('198.18.0.7')
@@ -332,6 +364,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     start("dnsmasq", "-k", "--no-resolv", "--no-hosts", "--bind-interfaces", "--user=root",
           "--server=/slow.test/127.0.0.1#15353", "--listen-address=127.1.1.1", "--address=/localhost/127.0.0.1",
           "--address=/warp.test/198.18.0.10", "--address=/blocked.test/" + fake,
+          "--host-record=warm.test,93.184.216.35,120",
           "--address=/fallback.test/" + fake, "--address=/direct.test/93.184.216.35")
     sessions = [awg_session(os.environ["AWG_PEER"], v) for v in (True, False)] if os.getenv("AWG_PEER") else []
     for exchange in sessions:
@@ -388,6 +421,24 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             fetch("127.0.0.1", False)
         cli.terminate()
         cli.wait()
+        if mode == "az":
+            # Compare with the suggested shorter deadline on a fresh name.
+            # Only this disposable client changes. The AZ DNS delay stays 4.5s.
+            from vless_dns_outage import request
+            client["dns"]["servers"][0]["timeoutMs"] = 4000
+            (tmp / "short.json").write_text(json.dumps(client))
+            short = start("xray", "run", "-c", "short.json")
+            try:
+                time.sleep(.4)
+                assert fetch("direct.test") == "93.184.216.1"
+                code, source, elapsed = request("short.slow.test", True)
+                assert (tmp / "short-query-received").exists()
+                print(f"4s client DNS deadline, 4.5s answer: curl={code} source={source or '-'} "
+                      f"elapsed={elapsed:.2f}s", flush=True)
+                assert (code and not source) or (not code and source == p.addr(c, "az"))
+            finally:
+                short.terminate()
+                short.wait(timeout=5)
         print(mode, "Reality, routing and isolation OK", flush=True)
     android_checks(c, u, nets)
     if os.getenv("AZ_TEST_SINGBOX"):

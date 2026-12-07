@@ -224,7 +224,9 @@ def server(c):
             if active(u):
                 clients.append(dict(id=u[mode], email=name + "@" + mode, flow=FLOW))
     # The DNS outbound must not recursively invoke the built-in resolver.
-    return dict(log=dict(loglevel="warning"), stats={},
+    # Access records include the client identity and destination. The stats API
+    # uses independent counters and does not need a request log.
+    return dict(log=dict(access="none", loglevel="warning"), stats={},
                 policy=dict(levels={"0": dict(statsUserUplink=True, statsUserDownlink=True)}),
                 api=dict(tag="api", listen="127.0.0.1:10085", services=["StatsService", "HandlerService"]),
                 dns=az_dns(addr(c, "az", 1)),

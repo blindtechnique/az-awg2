@@ -11,10 +11,12 @@ import os
 from pathlib import Path
 import select
 import socket
+import ssl
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch, AsyncMock
 from types import SimpleNamespace
@@ -52,6 +54,69 @@ class Profiles(unittest.TestCase):
     def setUp(self):
         self.c = fixture()
         self.u = self.c["users"]["alice"]
+
+    def test_restore_review_compares_actual_access_without_secrets(self):
+        c = self.c
+        self.assertEqual(m.restore_report(c, copy.deepcopy(c))["grant_or_restore"], [])
+        self.assertEqual(m.restore_report(None, c)["grant_or_restore"], ["alice"])
+        for changes in (dict(private="x"*43), dict(old_sni=["old.example"]),
+                        dict(old_ports=[14444]), dict(old_ids=["ab"*8]),
+                        dict(subscription_key="01"*32)):
+            report = m.restore_report(c, dict(c, **changes))
+            self.assertEqual(report["grant_or_restore"], ["alice"])
+            for secret in (c["private"], self.u["token"], self.u["az"], c["sid"]):
+                self.assertNotIn(secret, json.dumps(report))
+        for changes in (dict(token="e"*64), dict(expires=1), dict(vpn=p.new_user()["vpn"]),
+                        dict(quota=dict(limit=5, up=4, down=1))):
+            now = dict(c, users={"alice": dict(self.u, **changes)})
+            self.assertEqual(m.restore_report(now, c)["grant_or_restore"], ["alice"])
+        expired = dict(c, users={"alice": dict(self.u, expires=1)})
+        self.assertEqual(m.restore_report(c, expired)["grant_or_restore"], [])
+
+    def test_reality_probe_negotiates_and_checks_retained_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            key, cert = Path(d)/"key", Path(d)/"cert"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-keyout", key, "-out", cert, "-subj", "/CN=target.test",
+                            "-addext", "subjectAltName=DNS:target.test,DNS:valid-old.test"],
+                           check=True, stderr=subprocess.DEVNULL)
+
+            def check(name="target.test", old=(), *, alpn="h2", group="X25519", tls12=False, trust=True):
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(cert, key)
+                ctx.set_alpn_protocols([alpn])
+                ctx.set_ecdh_curve(group)
+                if tls12:
+                    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+                with socket.socket() as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    listener.listen()
+                    listener.settimeout(3)
+
+                    def serve():
+                        for _ in range(1 + len(old)):
+                            with listener.accept()[0] as raw, contextlib.suppress(ssl.SSLError):
+                                ctx.wrap_socket(raw, server_side=True).close()
+
+                    address = socket.getaddrinfo(*listener.getsockname(), socket.AF_INET, socket.SOCK_STREAM)
+                    worker = threading.Thread(target=serve)
+                    worker.start()
+                    try:
+                        with patch.dict(os.environ, SSL_CERT_FILE=str(cert if trust else key)), \
+                                patch.object(socket, "getaddrinfo", return_value=address):
+                            return options.check_sni(name, old)
+                    finally:
+                        worker.join(4)
+                        self.assertFalse(worker.is_alive())
+
+            report = check(old=["valid-old.test", "invalid-old.test"])
+            self.assertEqual(report["alpn"], "h2")
+            self.assertEqual(len(report["warnings"]), 1)
+            self.assertIn("invalid-old.test", report["warnings"][0])
+            for kwargs in (dict(name="wrong.test"), dict(trust=False), dict(tls12=True),
+                           dict(group="prime256v1"), dict(alpn="http/1.1")):
+                with self.subTest(**kwargs), self.assertRaises(ValueError):
+                    check(**kwargs)
 
     def test_alt(self):
         c = self.c
@@ -693,7 +758,6 @@ class Profiles(unittest.TestCase):
 
     def test_simple_installer(self):
         with (patch("builtins.input", side_effect=["vpn.example", "", "", ""]),
-              patch.object(options, "check_sni", return_value="TLSv1.3"),
               patch.object(subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO())):
             setup_vless.install()
             run.assert_called_once()
@@ -707,7 +771,6 @@ class Profiles(unittest.TestCase):
         for combined in ("0", "1"):
             with (patch.dict(os.environ, AZ_VLESS_TOOLS_INSTALLED=combined),
                   patch("builtins.input", side_effect=["vpn.example", "", "", "да"]),
-                  patch.object(options, "check_sni", return_value="TLSv1.3"),
                   patch.object(subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO())):
                 setup_vless.install()
                 commands = [call.args[0] for call in run.call_args_list]
