@@ -33,14 +33,23 @@ def scan_initial(packet):
             f"MTU = 1280\n# awg-client-preset = testa\n{block}\n\n[Peer]\nPublicKey = {public}\n"
             f"PresharedKey = {psk}\nEndpoint = vpn.example.org:785\nAllowedIPs = 10.0.0.0/24\n"
             "PersistentKeepalive = 15\n")
-    assert len(text.encode()) > 2953
+    routes = ", ".join(f"10.10.{n}.0/24" for n in range(100, 141))
+    text = text.replace("AllowedIPs = 10.0.0.0/24", "AllowedIPs = " + routes)
+    assert len(text.encode()) > 3698
     with tempfile.TemporaryDirectory() as tmp:
         image = str(Path(tmp) / "client.png")
         assert export["write_qr"](text, image)
         scanned = subprocess.check_output(["zbarimg", "--quiet", "--raw", image],
                                           stderr=subprocess.DEVNULL).removesuffix(b"\n").decode()
     value, = [line.split(" = ", 1)[1] for line in scanned.splitlines() if line.startswith("I1 = ")]
-    assert scanned.replace(value, packet) == text
+    assert "DNS = 10.0.0.1\n" in scanned
+    def fields(config):
+        parsed = export["parse_conf"](config)
+        parsed.pop("raw")
+        peer = parsed["peer"]
+        peer["AllowedIPs"] = [x.strip() for x in peer["AllowedIPs"].split(",")]
+        return parsed
+    assert fields(scanned.replace(value, packet)) == fields(text)
     return value
 
 

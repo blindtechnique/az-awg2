@@ -79,10 +79,36 @@ class QrUnavailable(RuntimeError):
     """Нет ни segno, ни qrcode — ошибка окружения, а не переполнение QR."""
 
 
+def compact_qr_text(text):
+    """Remove only formatting and the server-only preset comment in the QR."""
+    lines = []
+    for line in text.splitlines():
+        if not line.strip() or line.strip() == "# awg-client-preset = testa":
+            continue
+        key, sep, value = line.partition("=")
+        if sep and re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", key.strip()):
+            key = key.strip()
+            if key == "AllowedIPs":
+                # Keep full-tunnel spelling for clients that recognise it literally.
+                if value.strip() != "0.0.0.0/0, ::/0":
+                    line = "AllowedIPs = " + ",".join(item.strip() for item in value.split(","))
+            elif key not in ("DNS", "I1"):
+                # AmneziaVPN looks for the literal 'DNS = ' when importing .conf.
+                # Split only once: base64 keys can end with '='.
+                line = key + "=" + value.strip()
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
 def qr_segments(payload):
     """Use QR alphanumeric mode for long hex, keeping every packet byte."""
     if len(payload.encode("utf-8")) <= 2953:
         return None  # Keep the original text for every profile that already fits.
+    # Version 40-L has 23648 data bits. Two byte headers and one alphanumeric
+    # header cost 57 bits. The 2400 hex digits cost 13200 bits, leaving room
+    # for 1298 bytes of surrounding text. Keep existing smaller QR unchanged.
+    if len(payload.encode("utf-8")) > 3698 and "# awg-client-preset = testa" in payload.splitlines():
+        payload = compact_qr_text(payload)
     match = re.search(r"(?m)^[ \t]*I1[ \t]*=[ \t]*<b 0x([0-9a-fA-F]{2400})>[ \t]*\r?$", payload)
     if not match:
         return None
