@@ -826,6 +826,10 @@ m.main(m.parser().parse_args(['delete', 'alice']))
             server = current["az"]["dns"]["servers"][0]
             assert server["timeoutMs"] == 10000
             current["az"]["dns"]["servers"] = [server["address"]]
+            # The legacy full profile predates the v2rayNG import fields.
+            # Require their exact values before comparing all remaining data.
+            assert current["vpn"].pop("remarks") == "VPN (full)"
+            assert current["vpn"].pop("routing") == {"rules": []}
             assert previous == current
             login(previous["vpn"], True)
             run(ctl, "remove")
