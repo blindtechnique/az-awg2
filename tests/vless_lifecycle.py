@@ -104,7 +104,12 @@ def exercise(tmp, ips, sessions, app_dns):
         else:
             xhttp = cfg["outbounds"][0]["streamSettings"]["network"] == "xhttp"
             endpoint.update(address=backend, port=14444 if xhttp else 14443)
-        mode = "az" if "routing" in cfg else "vpn"
+        # v2rayNG needs a routing object even for full VPN. Only AZ has a
+        # direct outbound and a rule selecting it. Check both independently.
+        split = any(o.get("tag") == "direct" for o in cfg["outbounds"])
+        rules = cfg.get("routing", {}).get("rules", [])
+        assert split == any(rule.get("outboundTag") == "direct" for rule in rules)
+        mode = "az" if split else "vpn"
         target = target or ("blocked.test" if mode == "az" else "93.184.216.34")
         expected_source = expected_source or str(ipaddress.ip_network(settings[mode])[2])
         cfg["inbounds"][0]["port"] = 10811
@@ -235,12 +240,18 @@ def exercise(tmp, ips, sessions, app_dns):
     mobile, = json.loads(get(key).split(b"\r\n\r\n", 1)[1])
     assert mobile == json.loads(run(ctl, "export", "dual", "--android", "happ", "--xhttp"))
     assert len(json.loads(get(pair).split(b"\r\n\r\n", 1)[1])) == 2
+    ng_links = [key_for(json.loads(run(ctl, "subscriptions", "dual", "--xhttp", "--v2rayng", scope))["v2rayng"])
+                for scope in ("both", "vpn")]
+    ng_pair, ng_vpn = [json.loads(get(k).split(b"\r\n\r\n", 1)[1]) for k in ng_links]
+    assert ng_pair[1] == ng_vpn == dual["vpn"]
+    assert ng_pair[0] == json.loads(get(key_for(urls["v2rayng"])).split(b"\r\n\r\n", 1)[1])
     login(mobile, True)
     login(plain["az"], True, download=True)
     run(ctl, "sync")
     login(dual["vpn"], True, download=True)
     run(ctl, "sync")
     assert b"404" in get(key) and b"404" in get(pair)
+    assert all(b"404" in get(k) for k in ng_links)
     login(plain["az"], False)
     login(dual["vpn"], False)
     run(ctl, "reset-quota", "dual")
